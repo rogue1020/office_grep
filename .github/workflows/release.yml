@@ -31,7 +31,7 @@ jobs:
       - name: Generate license.html
         run: |
           cargo install cargo-about --locked --features cli
-          cargo about generate about.hbs --workspace > license.html
+          cargo about generate about.hbs --workspace --output-file license.html
 
       - name: Upload to GitHub Releases
         uses: softprops/action-gh-release@v2

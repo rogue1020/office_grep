@@ -14,7 +14,7 @@
 
 **CI:** cargo-deny の工程は Docker コンテナ型のアクションで Linux でしか動かないため、`ubuntu-latest` の別ジョブに分けた。
 
-**リリース:** タグ `v0.1.0-rc1` の Release ワークフローが「Generate license.html」で失敗し、exe が添付されなかった。最近の cargo-about は CLI を `cli` feature の後ろに置いており、`cargo install cargo-about --locked` だけではバイナリが入らない（ログでは警告が出たあと、次の行の `cargo about` が「no such command」で失敗した）。`.github/workflows/release.yml` のインストール行に `--features cli` を足した。修正後のワークフローは、タグを打ち直した実行でまだ確認していない。
+**リリース:** タグ `v0.1.0-rc1` の Release ワークフローが「Generate license.html」で失敗し、exe が添付されなかった。最近の cargo-about は CLI を `cli` feature の後ろに置いており、`cargo install cargo-about --locked` だけではバイナリが入らない（ログでは警告が出たあと、次の行の `cargo about` が「no such command」で失敗した）。`.github/workflows/release.yml` のインストール行に `--features cli` を足した。打ち直した実行では次に、`cargo about generate ... > license.html` が「PowerShell でのリダイレクトは文字コードが壊れるので `-o, --output-file` を使うこと」というエラーで失敗した（Windows ランナーの `run:` は PowerShell で動く）。リダイレクトをやめて `--output-file license.html` に変えた。修正後のワークフローは、タグを打ち直した実行でまだ確認していない。
 
 ## 2026-10-20 分解形（NFD）の本文や結合文字を含む本文が、全角半角を無視する検索で見つからなかったのを直した
 
