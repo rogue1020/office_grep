@@ -1,0 +1,40 @@
+# ---------------------------------------------------------------------------
+# GUI 層
+#
+# パッケージ名は office_grep_gui だが、bin 名は office_grep のままにする。
+# .github/workflows/release.yml が target/release/office_grep.exe を
+# 固定パスで参照しているため。
+#
+# lib ターゲットは作らない。作ると `cargo test --lib` の意味と
+# .cargo/mutants.toml の前提が変わるが、得るものがない。
+# ---------------------------------------------------------------------------
+[package]
+name         = "office_grep_gui"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+description  = "OfficeGrep の egui デスクトップ UI"
+publish      = false
+
+[[bin]]
+name = "office_grep"
+path = "src/main.rs"
+
+[dependencies]
+office_grep = { path = "../.." }
+
+egui        = { workspace = true }
+eframe      = { workspace = true }
+egui_extras = { workspace = true }
+egui-notify = { workspace = true }
+egui_inbox  = { workspace = true }
+egui_table  = { workspace = true }
+rfd         = { workspace = true }
+open        = { workspace = true }
+chrono      = { workspace = true }
+
+[dev-dependencies]
+egui_kittest = { workspace = true }
+tempfile     = { workspace = true }

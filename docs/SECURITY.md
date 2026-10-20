@@ -1,0 +1,23 @@
+# OfficeGrep — セキュリティ制約
+
+新しい制約を追加した場合は S-N を採番してここに記録する。
+
+| コード | 場所 | 内容 |
+|--------|------|------|
+| S-1 | `zip_util.rs: normalize_zip_path()` | `..` トラバーサル防止（pop() 前に空チェック） |
+| S-2 | `zip_util.rs: read_zip_entry_result()`（上限注入版 `..._with_limit()`） | ZIP bomb 対策: 展開サイズ 50MB 上限（ヘッダー宣言値と実読み取り量の二重防御。詳細: `ARCHITECTURE.md` DP-PARSER-11） |
+| S-3 | `result.rs: sanitize_csv()` | CSV フォーミュラインジェクション対策（`=+-@`・タブ・CR 先頭にシングルクォート）。`results.csv` の文字列列（ファイルパス・ファイル名・シート/セクション・場所・ヒットした語・該当箇所・完全な値）と `skipped.csv` の両列に適用。ファイル名は第三者が自由に付けられるためパス系の列も対象 |
+| S-4 | `matcher.rs: build_pattern()` / `build_combined_pattern()` | ReDoS 対策: パターン長 1000文字（パターン 1 本ごと）・DFA サイズ 10MB 上限（`file_not_contains` は結合後の 1 本にも適用） |
+| S-5 | `xlsx.rs` / `docx.rs` / `pptx.rs`: rels 解決 | 各形式の期待ディレクトリ（`xl/` / `word/` / `ppt/`）外へのパスを拒否（rels 経由の任意パス読み取り防止） |
+| S-6 | `searcher.rs: files.retain()` | ファイルサイズ上限（OS メタデータで判定し、本体は読まない。上限超過の未知拡張子ファイルに限り、対象外の理由を決めるため先頭 512 バイトだけ読む: `ARCHITECTURE.md` DP-PARSER-12） |
+| S-7 | `searcher.rs: glob フィルタ` | パターン長 200文字上限、無効パターンはエラー通知して続行 |
+| S-8 | `office_opener.rs` | AV誤検知リスク: `process::Command` で excel.exe/POWERPNT.EXE を直接起動（シェル経由でない）+ HKLM レジストリ読み取り専用アクセス。`windows` クレートはコメントアウトで回避済み |
+| S-9 | `app.rs: start_search()` | UNC パス拒否: `\\server\share` および `//server/share` 形式を検索開始前に拒否。先頭 2 文字が `\` か `/` であれば、`\/server/share` のような区切りの混在も拒否する（SMB 認証によるNTLMハッシュ漏洩防止） |
+| S-10 | `app.rs: apply_session()` | JSON ロード後に `max_search_threads` を CPU 数上限でクランプ（過大値による rayon プール枯渇防止） |
+| S-11 | `app_logic.rs: build_criteria()` | `max_file_size_mb` / `search_timeout_secs` のパース失敗時フォールバックを安全なデフォルト値（50MB / 60秒）に設定し、上限（10240MB / 86400秒）でクランプ（フェイルオープン防止） |
+| S-12 | `searcher.rs: S-7 チェック` | `exclude_folder_pattern` を S-7 の長さ上限チェック（200文字）に追加 |
+| S-13 | `searcher.rs: search_file()` | 未知拡張子のバイナリ判定を `fs::read`（全体読み込み）から先頭 512 バイトのみの `File::read` に変更（メモリ枯渇防止） |
+| S-14 | `searcher.rs: enumerate_target_files()` | 検索ルート配下のシンボリックリンク・ジャンクションを追跡しない（リンク先の UNC による S-9 迂回防止）。追跡しないリンクは対象外として通知。**例外**: 検索ルート自体がリンクの場合は追跡される（walkdir 既定 `follow_root_links(true)`）ため、UNC を指すリンクをルートに指定されると S-9 を迂回しうる。シンボリックリンク作成に特権が要るため未対処（`ARCHITECTURE.md` DP-PARSER-13） |
+| S-15 | `results_view.rs: open_file()` / `app_logic.rs: is_executable_file()` | 実行系ファイル（`.bat` `.cmd` `.ps1` `.vbs` `.js` `.exe` `.lnk` など）は、結果のダブルクリック・Enter・詳細ペインの「ファイルを開く」で OS の関連付けに渡さず、親フォルダを開く（他人から受け取ったフォルダの検索結果から意図せず実行される事故の防止）。末尾の `.` と空白は Windows が無視するため取り除いて判定する。実行系の拡張子の一覧は `app_logic.rs` の `EXECUTABLE_EXTENSIONS`（網羅的ではない。関連付け次第で実行されうる種類が増えたら追記する） |
+
+**注:** S-4/S-9/S-11/S-12 は検索実行時に `SearchCriteria` を構築する経路（`build_criteria()` / `start_search()`）で適用され、値の入力元（フォーム直接入力かセッション JSON 読み込みか）を区別しない。S-10（`max_search_threads` のクランプ）はこれらと異なり `apply_session()`（セッション JSON 読み込み時点）でのみ適用される。詳細: `docs/KNOWN_LIMITATIONS.md`「セッション JSON 読み込み時の値は検索実行時のガード・読み込み時点のクランプに依存する」。

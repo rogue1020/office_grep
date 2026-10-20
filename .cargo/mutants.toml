@@ -1,0 +1,32 @@
+# cargo-mutants 設定
+#
+#     cargo mutants --list --in-diff /tmp/d.diff        # 候補の列挙（1 秒）
+#     cargo mutants --in-diff /tmp/d.diff -f src/xxx.rs # 実行
+#
+# コスト・結果の読み方・手順は docs/TESTING.md「ミューテーション検査」
+# （ここには数値を再掲しない）。
+#
+# --in-diff で差分に絞り、さらに -f / -F でファイル・関数を絞るのが基本。
+# 全体スキャンはしない。
+
+exclude_globs = [
+    # GUI クレート。lib ターゲットを意図的に持たない（crates/gui/Cargo.toml 冒頭参照）ため
+    # cargo test --lib の対象外であり、残すとテストの質と無関係に必ず missed になる。
+    # また egui のビルドを伴うため単価も上がるはずだが、こちらは未計測。
+    # UI の検証方針は docs/TESTING.md「6. UI レイアウト・操作テスト」。
+    "crates/gui/src/app.rs",
+    "crates/gui/src/theme.rs",
+    "crates/gui/src/widgets.rs",
+    # COM スタブ（意図的な未実装。理由は docs/KNOWN_LIMITATIONS.md）
+    "src/word/doc.rs",
+    "src/powerpoint/ppt.rs",
+]
+
+# ミューテーションの判定を lib テストの範囲に固定する。
+additional_cargo_test_args = ["--lib"]
+
+# ビルドが遅い環境向けの安全側マージン
+timeout_multiplier = 3.0
+
+# -j は指定しない。ジョブごとに独立したビルドディレクトリが作られるため
+# 必要な一時領域が N 倍になる。絞り込みは -f / -F で行う。

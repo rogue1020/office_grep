@@ -1,0 +1,987 @@
+use quick_xml::events::{BytesEnd, BytesStart};
+
+/// 属性値の XML エスケープを解除して String に変換する。
+/// Reader が手元にない場面（`XmlParseHandler` コールバック内など）向けの共通ヘルパー。
+/// free 関数 `quick_xml::escape::unescape` を使う（`Attribute::unescape_value()` 系は
+/// quick-xml 0.40 で非推奨。Reader がある箇所は `normalized_value` を使用する）。
+///
+/// quick-xml 0.42 で `Attribute::value` が `Cow<str>` になったため UTF-8 検証は不要になった。
+pub(crate) fn attr_str(value: &str) -> String {
+    quick_xml::escape::unescape(value)
+        .map(|s| s.into_owned())
+        .unwrap_or_default()
+}
+
+/// WordprocessingML の ST_OnOff 属性を持つ要素（`<w:strike>` / `<w:vanish>` 等）から
+/// ON/OFF を判定する。
+/// `val="0"` / `val="false"` → `false`（明示的 OFF）、それ以外（属性なし・無効値含む）→ `true`
+///
+/// WML 仕様では `val` 属性省略時は ON を意味するため、`None` も `true` を返す。
+/// 無効な属性値も同様に ON として扱う（仕様外の値を無効化属性とは見なさない）。
+pub(crate) fn wml_is_on(e: &BytesStart) -> bool {
+    !e.attributes()
+        .flatten()
+        .find(|a| a.key.local_name().as_ref() == "val")
+        .is_some_and(|a| a.value == "0" || a.value == "false")
+}
+
+/// DrawingML の `<a:rPr>` 要素から取り消し線フラグを返す。
+/// `strike="sngStrike"` / `strike="dblStrike"` → `true`、それ以外（属性なし含む）→ `false`
+pub(crate) fn dml_is_strike(e: &BytesStart) -> bool {
+    e.attributes()
+        .flatten()
+        .find(|a| a.key.local_name().as_ref() == "strike")
+        .map(|a| a.value == "sngStrike" || a.value == "dblStrike")
+        .unwrap_or(false)
+}
+
+/// run 単位のテキスト除外条件。
+///
+/// bool を複数並べて引数で渡すと呼び出し側で取り違えても型エラーにならないため、
+/// 名前付きフィールドを持つ構造体で渡す。
+///
+/// `pub`（`pub(crate)` ではない）: `word::docx::extract_paragraphs()` が `pub fn` で
+/// 統合テストから呼ばれており、`pub(crate)` だと E0446 になる。
+#[derive(Default, Clone, Copy)]
+pub struct RunFilter {
+    /// `<w:strike>` を持つ run のテキストを除外する
+    pub skip_strikethrough: bool,
+    /// `<w:vanish>`（隠し文字）を持つ run のテキストを除外する
+    pub exclude_hidden: bool,
+}
+
+/// WML run-level テキスト収集ヘルパー（`<w:r>` / `<w:rPr>` / `<w:strike>` / `<w:vanish>` / `<w:t>`）。
+///
+/// # 使い方
+/// ```ignore
+/// let mut run = WmlRunState::new(filter);
+/// // Start/Empty イベント: コンテナ有効フラグを渡す
+/// run.on_start(&e, in_para);
+/// // Text イベント: run.in_t が true のときのみ呼ぶ
+/// if run.in_t { run.on_text(&text); }
+/// // End イベント: Some(text) が返ったときバッファに追記する
+/// if let Some(t) = run.on_end(&e) { buf.push_str(&t); }
+/// ```
+#[derive(Default)]
+pub(crate) struct WmlRunState {
+    filter: RunFilter,
+    in_r: bool,
+    in_rpr: bool,
+    run_strike: bool,
+    run_vanish: bool,
+    pub in_t: bool,
+    t_buf: String,
+}
+
+impl WmlRunState {
+    /// 除外条件を保持した状態を作る。
+    pub fn new(filter: RunFilter) -> Self {
+        Self {
+            filter,
+            ..Default::default()
+        }
+    }
+
+    /// Start/Empty イベントを処理する。`in_container` は呼び出し元コンテナの有効フラグ。
+    pub fn on_start(&mut self, e: &BytesStart, in_container: bool) {
+        match e.local_name().as_ref() {
+            "r" if in_container => {
+                self.in_r = true;
+                self.run_strike = false;
+                self.run_vanish = false;
+            }
+            "rPr" if self.in_r => {
+                self.in_rpr = true;
+            }
+            "strike" if self.in_rpr => {
+                self.run_strike = wml_is_on(e);
+            }
+            "vanish" if self.in_rpr => {
+                self.run_vanish = wml_is_on(e);
+            }
+            "t" if in_container => {
+                self.in_t = true;
+                self.t_buf.clear();
+            }
+            _ => {}
+        }
+    }
+
+    /// Text イベントのデータを蓄積する（`in_t` が true のときのみ呼ぶこと）。
+    pub fn on_text(&mut self, text: &str) {
+        self.t_buf.push_str(text);
+    }
+
+    /// End イベントを処理する。
+    /// `</t>` でテキストが確定したとき `Some(text)` を返す。
+    /// `RunFilter` の条件に該当する run（取り消し線・隠し文字）は `None` を返す。
+    pub fn on_end(&mut self, e: &BytesEnd) -> Option<String> {
+        match e.local_name().as_ref() {
+            "rPr" => {
+                self.in_rpr = false;
+                None
+            }
+            "t" => {
+                self.in_t = false;
+                let excluded = (self.filter.skip_strikethrough && self.run_strike)
+                    || (self.filter.exclude_hidden && self.run_vanish);
+                if excluded {
+                    None
+                } else {
+                    Some(self.t_buf.clone())
+                }
+            }
+            "r" if self.in_r => {
+                self.in_r = false;
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
+/// DML run-level テキスト収集ヘルパー（`<a:r>` / `<a:rPr>` / `<a:t>`）。
+///
+/// WML と異なり、取り消し線フラグは `<a:rPr>` の `strike` 属性で直接判定する
+/// (`in_rpr` フィールド不要)。
+///
+/// `RunFilter` を取らないのは意図的: DrawingML に隠し文字（`w:vanish` 相当）の
+/// 概念がなく、未使用フィールドを持つだけになるため。
+#[derive(Default)]
+pub(crate) struct DmlRunState {
+    pub in_r: bool,
+    pub run_strike: bool,
+    pub in_t: bool,
+    t_buf: String,
+}
+
+impl DmlRunState {
+    pub fn on_start(&mut self, e: &BytesStart, in_container: bool) {
+        match e.local_name().as_ref() {
+            "r" if in_container => {
+                self.in_r = true;
+                self.run_strike = false;
+            }
+            "rPr" if self.in_r => {
+                self.run_strike = dml_is_strike(e);
+            }
+            "t" if in_container => {
+                self.in_t = true;
+                self.t_buf.clear();
+            }
+            _ => {}
+        }
+    }
+
+    pub fn on_text(&mut self, text: &str) {
+        self.t_buf.push_str(text);
+    }
+
+    pub fn on_end(&mut self, e: &BytesEnd, skip_strikethrough: bool) -> Option<String> {
+        match e.local_name().as_ref() {
+            "t" => {
+                self.in_t = false;
+                if skip_strikethrough && self.run_strike {
+                    None
+                } else {
+                    Some(self.t_buf.clone())
+                }
+            }
+            "r" if self.in_r => {
+                self.in_r = false;
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quick_xml::Reader;
+    use quick_xml::events::Event;
+
+    /// XML 文字列から最初の Empty/Start イベントを取り出す
+    fn first_elem(xml: &str) -> quick_xml::events::BytesStart<'static> {
+        let mut reader = Reader::from_str(xml);
+        loop {
+            match reader.read_event() {
+                Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                    return e.into_owned();
+                }
+                Ok(Event::Eof) | Err(_) => panic!("要素が見つかりません: {}", xml),
+                _ => {}
+            }
+        }
+    }
+
+    // ─── wml_is_on ──────────────────────────────────────
+
+    #[test]
+    fn wml_on_no_attr_is_true() {
+        assert!(wml_is_on(&first_elem("<strike/>")), "属性なし → ON");
+    }
+
+    #[test]
+    fn wml_on_val_0_is_false() {
+        assert!(
+            !wml_is_on(&first_elem("<strike val=\"0\"/>")),
+            "val=0 → OFF"
+        );
+    }
+
+    #[test]
+    fn wml_on_val_false_is_false() {
+        assert!(
+            !wml_is_on(&first_elem("<strike val=\"false\"/>")),
+            "val=false → OFF"
+        );
+    }
+
+    #[test]
+    fn wml_on_val_1_is_true() {
+        assert!(wml_is_on(&first_elem("<strike val=\"1\"/>")), "val=1 → ON");
+    }
+
+    // ─── dml_is_strike ──────────────────────────────────
+
+    #[test]
+    fn dml_no_strike_attr_is_false() {
+        assert!(
+            !dml_is_strike(&first_elem("<rPr/>")),
+            "strike 属性なし → false"
+        );
+    }
+
+    #[test]
+    fn dml_sng_strike_is_true() {
+        assert!(
+            dml_is_strike(&first_elem("<rPr strike=\"sngStrike\"/>")),
+            "sngStrike → true"
+        );
+    }
+
+    #[test]
+    fn dml_dbl_strike_is_true() {
+        assert!(
+            dml_is_strike(&first_elem("<rPr strike=\"dblStrike\"/>")),
+            "dblStrike → true"
+        );
+    }
+
+    #[test]
+    fn dml_nostrike_is_false() {
+        assert!(
+            !dml_is_strike(&first_elem("<rPr strike=\"noStrike\"/>")),
+            "noStrike → false"
+        );
+    }
+
+    // ─── WmlRunState ────────────────────────────────────
+
+    /// 取り消し線を除外する `RunFilter`
+    fn skip_strike() -> RunFilter {
+        RunFilter {
+            skip_strikethrough: true,
+            ..Default::default()
+        }
+    }
+
+    /// 隠し文字（`<w:vanish>`）を除外する `RunFilter`
+    fn exclude_hidden() -> RunFilter {
+        RunFilter {
+            exclude_hidden: true,
+            ..Default::default()
+        }
+    }
+
+    /// `<w:p>` を段落コンテナとして `WmlRunState` を駆動する。
+    /// `RunFilter` をそのまま受け取る（片方のフラグだけ露出させると
+    /// もう片方の分岐が lib テストから一度も踏まれない）。
+    fn run_wml_para(xml: &str, filter: RunFilter) -> Vec<String> {
+        let mut reader = Reader::from_str(xml);
+        reader.config_mut().trim_text(false);
+        let mut paras = Vec::new();
+        let mut in_para = false;
+        let mut run = WmlRunState::new(filter);
+        let mut buf = String::new();
+        loop {
+            match reader.read_event() {
+                Ok(Event::Start(e)) | Ok(Event::Empty(e)) => match e.local_name().as_ref() {
+                    "p" => {
+                        in_para = true;
+                        buf.clear();
+                    }
+                    _ => {
+                        run.on_start(&e, in_para);
+                    }
+                },
+                Ok(Event::Text(e)) if run.in_t => {
+                    run.on_text(&e);
+                }
+                Ok(Event::End(e)) => match e.local_name().as_ref() {
+                    "p" => {
+                        in_para = false;
+                        let s = buf.trim().to_string();
+                        if !s.is_empty() {
+                            paras.push(s);
+                        }
+                    }
+                    _ => {
+                        if let Some(t) = run.on_end(&e) {
+                            buf.push_str(&t);
+                        }
+                    }
+                },
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
+            }
+        }
+        paras
+    }
+
+    #[test]
+    fn wml_run_state_basic_text() {
+        let xml = r#"<w:document xmlns:w="...">
+          <w:p><w:r><w:t>Hello</w:t></w:r></w:p>
+        </w:document>"#;
+        assert_eq!(run_wml_para(xml, RunFilter::default()), vec!["Hello"]);
+    }
+
+    #[test]
+    fn wml_run_state_skip_strikethrough() {
+        let xml = r#"<w:document xmlns:w="...">
+          <w:p>
+            <w:r><w:rPr><w:strike/></w:rPr><w:t>削除</w:t></w:r>
+            <w:r><w:t>残存</w:t></w:r>
+          </w:p>
+        </w:document>"#;
+        assert_eq!(run_wml_para(xml, skip_strike()), vec!["残存"]);
+    }
+
+    #[test]
+    fn wml_run_state_val_false_keeps_text() {
+        let xml = r#"<w:document xmlns:w="...">
+          <w:p>
+            <w:r><w:rPr><w:strike w:val="false"/></w:rPr><w:t>保持</w:t></w:r>
+          </w:p>
+        </w:document>"#;
+        assert_eq!(run_wml_para(xml, skip_strike()), vec!["保持"]);
+    }
+
+    #[test]
+    fn wml_run_state_vanish_excluded_when_exclude_hidden() {
+        let xml = r#"<w:document xmlns:w="...">
+          <w:p>
+            <w:r><w:rPr><w:vanish/></w:rPr><w:t>隠し</w:t></w:r>
+            <w:r><w:t>表示</w:t></w:r>
+          </w:p>
+        </w:document>"#;
+        assert_eq!(run_wml_para(xml, exclude_hidden()), vec!["表示"]);
+    }
+
+    // ─── run 状態機械のガード条件 ────────────────────────
+    //
+    // 「条件を満たさないときに状態を書き換えない」側は、文書レベルのドライバでは
+    // 検出できない。`<w:r>` / `<a:r>` の開始が run_strike / run_vanish をリセットするため、
+    // 誤って立ったフラグが次のテキストに届く前に消えてしまうため。
+    // ここだけ状態機械を直接叩いて、フラグそのものを検証する。
+
+    /// End イベントを名前から組み立てる（`local_name()` だけを見るため属性は不要）
+    fn end_elem(name: &str) -> BytesEnd<'static> {
+        BytesEnd::new(name.to_string())
+    }
+
+    #[test]
+    fn wml_r_outside_container_does_not_open_run() {
+        let mut run = WmlRunState::new(RunFilter::default());
+        run.on_start(&first_elem("<w:r/>"), false);
+        assert!(!run.in_r, "コンテナ外の <w:r> は run を開始しない");
+    }
+
+    #[test]
+    fn wml_rpr_outside_run_is_ignored() {
+        let mut run = WmlRunState::new(RunFilter::default());
+        run.on_start(&first_elem("<w:rPr/>"), true);
+        assert!(
+            !run.in_rpr,
+            "run 外の <w:rPr>（<w:pPr> 直下の段落マーク書式など）は rPr 状態を開かない"
+        );
+    }
+
+    #[test]
+    fn wml_strike_outside_rpr_is_ignored() {
+        // 検証対象は run_strike フラグそのものなので RunFilter は既定でよい
+        // （`on_start` は filter を参照しない）
+        let mut run = WmlRunState::new(RunFilter::default());
+        run.on_start(&first_elem("<w:r/>"), true);
+        // <w:rPr> を通していないので in_rpr は false のまま
+        run.on_start(&first_elem("<w:strike/>"), true);
+        assert!(!run.run_strike, "rPr 外の <w:strike> は取り消し線にしない");
+    }
+
+    #[test]
+    fn wml_vanish_outside_rpr_is_ignored() {
+        let mut run = WmlRunState::new(RunFilter::default());
+        run.on_start(&first_elem("<w:r/>"), true);
+        run.on_start(&first_elem("<w:vanish/>"), true);
+        assert!(!run.run_vanish, "rPr 外の <w:vanish> は隠し文字にしない");
+    }
+
+    #[test]
+    fn wml_t_outside_container_does_not_open_text() {
+        let mut run = WmlRunState::new(RunFilter::default());
+        run.on_start(&first_elem("<w:t/>"), false);
+        assert!(!run.in_t, "コンテナ外の <w:t> はテキスト収集を開始しない");
+    }
+
+    #[test]
+    fn wml_rpr_end_closes_rpr_state() {
+        let mut run = WmlRunState::new(RunFilter::default());
+        run.on_start(&first_elem("<w:r/>"), true);
+        run.on_start(&first_elem("<w:rPr/>"), true);
+        assert!(run.in_rpr, "前提: <w:rPr> で rPr 状態が開く");
+        run.on_end(&end_elem("w:rPr"));
+        assert!(!run.in_rpr, "</w:rPr> で rPr 状態が閉じる");
+    }
+
+    #[test]
+    fn wml_r_end_closes_run_state() {
+        let mut run = WmlRunState::new(RunFilter::default());
+        run.on_start(&first_elem("<w:r/>"), true);
+        assert!(run.in_r, "前提: <w:r> で run 状態が開く");
+        run.on_end(&end_elem("w:r"));
+        assert!(!run.in_r, "</w:r> で run 状態が閉じる");
+    }
+
+    // ─── DmlRunState ────────────────────────────────────
+
+    /// `<a:p>` を段落コンテナとして `DmlRunState` を駆動する。
+    /// `pptx::ParagraphHandler` と同じ形（`in_container` = 段落内かどうか）。
+    fn run_dml_para(xml: &str, skip_st: bool) -> Vec<String> {
+        let mut reader = Reader::from_str(xml);
+        reader.config_mut().trim_text(false);
+        let mut paras = Vec::new();
+        let mut in_para = false;
+        let mut run = DmlRunState::default();
+        let mut buf = String::new();
+        loop {
+            match reader.read_event() {
+                Ok(Event::Start(e)) | Ok(Event::Empty(e)) => match e.local_name().as_ref() {
+                    "p" => {
+                        in_para = true;
+                        buf.clear();
+                    }
+                    _ => {
+                        run.on_start(&e, in_para);
+                    }
+                },
+                Ok(Event::Text(e)) if run.in_t => {
+                    run.on_text(&e);
+                }
+                Ok(Event::End(e)) => match e.local_name().as_ref() {
+                    "p" => {
+                        in_para = false;
+                        let s = buf.trim().to_string();
+                        if !s.is_empty() {
+                            paras.push(s);
+                        }
+                    }
+                    _ => {
+                        if let Some(t) = run.on_end(&e, skip_st) {
+                            buf.push_str(&t);
+                        }
+                    }
+                },
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
+            }
+        }
+        paras
+    }
+
+    #[test]
+    fn dml_run_state_basic_text() {
+        let xml = r#"<a:txBody xmlns:a="...">
+          <a:p><a:r><a:t>Hello</a:t></a:r></a:p>
+        </a:txBody>"#;
+        assert_eq!(run_dml_para(xml, false), vec!["Hello"]);
+    }
+
+    #[test]
+    fn dml_run_state_skip_strikethrough() {
+        let xml = r#"<a:txBody xmlns:a="...">
+          <a:p>
+            <a:r><a:rPr strike="sngStrike"/><a:t>削除</a:t></a:r>
+            <a:r><a:t>残存</a:t></a:r>
+          </a:p>
+        </a:txBody>"#;
+        assert_eq!(run_dml_para(xml, true), vec!["残存"]);
+    }
+
+    #[test]
+    fn dml_fld_rpr_is_not_run_formatting() {
+        // <a:fld>（スライド番号などのフィールド）は <a:r> を挟まずに
+        // <a:rPr> と <a:t> を直接持つ。現在の実装は `"rPr" if self.in_r` で
+        // ガードしているため、この rPr は取り消し線判定に使われない。
+        //
+        // 現挙動の固定であり、意図した仕様ではない: DrawingML の EG_TextRun は
+        // a:r / a:br / a:fld の 3 つで、a:fld も text run なので strike が付けば
+        // PowerPoint 上では取り消し線が表示される。つまり skip_strikethrough の
+        // 取りこぼしにあたる。修正するならこのテストの期待値も変わる。
+        let xml = r#"<a:txBody xmlns:a="...">
+          <a:p>
+            <a:r><a:t>本文</a:t></a:r>
+            <a:fld id="{1}" type="slidenum"><a:rPr strike="sngStrike"/><a:t>3</a:t></a:fld>
+          </a:p>
+        </a:txBody>"#;
+        assert_eq!(run_dml_para(xml, true), vec!["本文3"]);
+    }
+
+    #[test]
+    fn dml_r_outside_container_does_not_open_run() {
+        let mut run = DmlRunState::default();
+        run.on_start(&first_elem("<a:r/>"), false);
+        assert!(!run.in_r, "コンテナ外の <a:r> は run を開始しない");
+    }
+
+    #[test]
+    fn dml_t_outside_container_does_not_open_text() {
+        let mut run = DmlRunState::default();
+        run.on_start(&first_elem("<a:t/>"), false);
+        assert!(!run.in_t, "コンテナ外の <a:t> はテキスト収集を開始しない");
+    }
+}
+
+// ─── XML パース共通ユーティリティ ───────────────────────────────────────
+
+/// XMLパーサーの標準初期化（trim_text = false）。
+/// 各パーサーで繰り返される2行の初期化を一元化する。
+pub(crate) fn make_xml_reader(xml: &str) -> quick_xml::Reader<&[u8]> {
+    let mut r = quick_xml::Reader::from_str(xml);
+    r.config_mut().trim_text(false);
+    r
+}
+
+/// XMLテキストノードの収集・トリム・クリアを一元管理するバッファ。
+#[derive(Default)]
+pub(crate) struct TextBuffer(String);
+
+impl TextBuffer {
+    /// テキストをバッファに追記する。
+    pub fn push(&mut self, s: &str) {
+        self.0.push_str(s);
+    }
+
+    /// バッファをトリムして返し、内部をクリアする。空なら `None`。
+    pub fn take(&mut self) -> Option<String> {
+        let s = std::mem::take(&mut self.0);
+        let s = s.trim().to_string();
+        if s.is_empty() { None } else { Some(s) }
+    }
+
+    /// バッファを明示的にクリアする（`take()` なしでリセットしたいとき）。
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
+/// XMLイベントを受け取るハンドラ trait（属性対応版）。
+/// `run_xml_loop()` と組み合わせてイベントループを共通化する。
+///
+/// `WmlRunState::on_start` / `DmlRunState::on_start` はすでに `&BytesStart` を受け取るため
+/// これらのヘルパーを `on_start` 内で直接呼び出せる。
+pub(crate) trait XmlParseHandler {
+    fn on_start(&mut self, e: &BytesStart<'_>);
+    fn on_empty(&mut self, e: &BytesStart<'_>);
+    fn on_text(&mut self, text: &str);
+    fn on_end(&mut self, e: &BytesEnd<'_>);
+    /// XML 実体参照（`&amp;` 等）をデコードした文字列を受け取る。
+    ///
+    /// デフォルトは `on_text` へ委譲する（安全側）。`quick-xml` は実体参照を
+    /// `Event::Text` ではなく `Event::GeneralRef` として独立に配るため、何もしない
+    /// デフォルトだと `&` を含む語がコンパイルエラーにもテスト失敗にもならず
+    /// 静かに欠落する。属性しか読まないハンドラは `on_text` 自体が no-op なので影響しない。
+    ///
+    /// テキストとして扱ってはいけないハンドラだけがオーバーライドする。
+    fn on_general_ref(&mut self, text: &str) {
+        self.on_text(text);
+    }
+}
+
+struct CollectAttrValuesHandler<'a> {
+    tag_names: &'a [&'a str],
+    attr_name: &'a str,
+    results: Vec<String>,
+}
+
+impl CollectAttrValuesHandler<'_> {
+    fn maybe_collect(&mut self, e: &BytesStart<'_>) {
+        if self.tag_names.contains(&e.local_name().as_ref())
+            && let Some(a) = e
+                .attributes()
+                .flatten()
+                .find(|a| a.key.local_name().as_ref() == self.attr_name)
+        {
+            let v = attr_str(&a.value);
+            if !v.is_empty() {
+                self.results.push(v);
+            }
+        }
+    }
+}
+
+impl XmlParseHandler for CollectAttrValuesHandler<'_> {
+    fn on_start(&mut self, e: &BytesStart<'_>) {
+        self.maybe_collect(e);
+    }
+    fn on_empty(&mut self, e: &BytesStart<'_>) {
+        self.maybe_collect(e);
+    }
+    fn on_text(&mut self, _text: &str) {}
+    fn on_end(&mut self, _e: &BytesEnd<'_>) {}
+}
+
+/// 指定したローカルタグ名（複数可）のいずれかを持つ要素から、指定属性の値を収集する。
+/// 例: xlsx テーブル名 `<table name="...">`、スライサー名 `<slicer name="...">`、
+/// 図形の代替テキスト（xlsx `xdr:cNvPr` / docx `wp:docPr` / pptx `p:cNvPr` の `descr` 属性）、
+/// pptx セクション名 `<p:section name="...">`。
+/// 空文字列の属性値は結果から除外する。
+pub(crate) fn collect_attr_values(xml: &str, tag_names: &[&str], attr_name: &str) -> Vec<String> {
+    let mut handler = CollectAttrValuesHandler {
+        tag_names,
+        attr_name,
+        results: Vec::new(),
+    };
+    run_xml_loop(xml, &mut handler);
+    handler.results
+}
+
+struct CollectTagTextsHandler<'a> {
+    tag: &'a str,
+    inside: bool,
+    buf: TextBuffer,
+    texts: Vec<String>,
+}
+
+impl XmlParseHandler for CollectTagTextsHandler<'_> {
+    fn on_start(&mut self, e: &BytesStart<'_>) {
+        if e.local_name().as_ref() == self.tag {
+            self.inside = true;
+            self.buf.clear();
+        }
+    }
+    fn on_empty(&mut self, _e: &BytesStart<'_>) {}
+    fn on_text(&mut self, text: &str) {
+        if self.inside {
+            self.buf.push(text);
+        }
+    }
+    fn on_end(&mut self, e: &BytesEnd<'_>) {
+        if e.local_name().as_ref() == self.tag {
+            self.inside = false;
+            if let Some(s) = self.buf.take() {
+                self.texts.push(s);
+            }
+        }
+    }
+}
+
+/// XML から指定ローカル名タグの text 内容を収集する。
+///
+/// OOXML 共通のヘルパー。xlsx / docx / pptx が使う。
+pub(crate) fn collect_tag_texts(xml: &str, local_name: &str) -> Vec<String> {
+    let mut handler = CollectTagTextsHandler {
+        tag: local_name,
+        inside: false,
+        buf: TextBuffer::default(),
+        texts: Vec::new(),
+    };
+    run_xml_loop(xml, &mut handler);
+    handler.texts
+}
+
+/// グラフ XML からテキストを抽出する
+/// - DrawingML テキスト (a:t): グラフタイトル・軸タイトル
+/// - 値テキスト (c:v): 系列名・カテゴリラベル（数値は除外）
+///
+/// xlsx / docx / pptx が共通で使う（Excel 固有ではない）。
+pub(crate) fn extract_chart_texts(xml: &str) -> Vec<String> {
+    let mut texts: Vec<String> = collect_tag_texts(xml, "t")
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let values: Vec<String> = collect_tag_texts(xml, "v")
+        .into_iter()
+        .filter(|s| !s.is_empty() && s.parse::<f64>().is_err())
+        .collect();
+
+    texts.extend(values);
+    texts
+}
+
+/// SmartArt データモデル XML（diagrams/data*.xml）からテキストを抽出する
+/// - DrawingML テキスト (a:t) のみ対象
+/// - diagrams/drawing*.xml（プリレンダ済みフォールバック）は data*.xml と完全に重複するデータのため、
+///   呼び出し側で対象外にすること（実ファイルで <a:t> 件数の完全一致を確認済み）
+///
+/// docx / pptx が使う（xlsx は SmartArt 非対応）。
+pub(crate) fn extract_diagram_texts(xml: &str) -> Vec<String> {
+    collect_tag_texts(xml, "t")
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// 統一XMLイベントループ（属性対応版）。`XmlParseHandler` の実装を受け取ってXMLを処理する。
+///
+/// `on_general_ref` は `zip_util::resolve_ref()` でデコードした文字列として渡す。
+/// `trim_text(false)` で初期化するため、テキストノードの先頭/末尾空白は保持される。
+pub(crate) fn run_xml_loop(xml: &str, handler: &mut impl XmlParseHandler) {
+    use quick_xml::events::Event;
+    let mut reader = make_xml_reader(xml);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => handler.on_start(&e),
+            Ok(Event::Empty(e)) => handler.on_empty(&e),
+            Ok(Event::Text(e)) => handler.on_text(&e),
+            Ok(Event::End(e)) => handler.on_end(&e),
+            Ok(Event::GeneralRef(e)) => {
+                if let Some(s) = crate::zip_util::resolve_ref(&e) {
+                    handler.on_general_ref(&s);
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod text_buffer_tests {
+    use super::*;
+    use quick_xml::events::{BytesEnd, BytesStart};
+
+    #[test]
+    fn take_returns_trimmed_text() {
+        let mut buf = TextBuffer::default();
+        buf.push("  hello  ");
+        assert_eq!(buf.take(), Some("hello".to_string()));
+    }
+
+    #[test]
+    fn take_clears_buffer() {
+        let mut buf = TextBuffer::default();
+        buf.push("hello");
+        let _ = buf.take();
+        assert_eq!(buf.take(), None);
+    }
+
+    #[test]
+    fn take_returns_none_for_empty() {
+        let mut buf = TextBuffer::default();
+        assert_eq!(buf.take(), None);
+    }
+
+    #[test]
+    fn take_returns_none_for_whitespace_only() {
+        let mut buf = TextBuffer::default();
+        buf.push("   \n  ");
+        assert_eq!(buf.take(), None);
+    }
+
+    #[test]
+    fn clear_empties_buffer() {
+        let mut buf = TextBuffer::default();
+        buf.push("data");
+        buf.clear();
+        assert_eq!(buf.take(), None);
+    }
+
+    #[test]
+    fn make_xml_reader_sets_trim_text_false() {
+        let xml = "<r> hello </r>";
+        let mut reader = make_xml_reader(xml);
+        use quick_xml::events::Event;
+        // <r> をスキップ
+        let _ = reader.read_event();
+        // テキストノードは trim されないはず
+        match reader.read_event() {
+            Ok(Event::Text(e)) => {
+                assert_eq!(e.as_ref(), " hello ");
+            }
+            other => panic!("expected Text, got {:?}", other),
+        }
+    }
+
+    // ─── run_xml_loop ─────────────────────────────────────────────────
+
+    /// run_xml_loop の動作確認用シンプルハンドラ
+    struct EventCollector {
+        events: Vec<String>,
+    }
+
+    impl XmlParseHandler for EventCollector {
+        fn on_start(&mut self, e: &BytesStart<'_>) {
+            self.events
+                .push(format!("start:{}", e.local_name().as_ref()));
+        }
+        fn on_empty(&mut self, e: &BytesStart<'_>) {
+            self.events
+                .push(format!("empty:{}", e.local_name().as_ref()));
+        }
+        fn on_text(&mut self, text: &str) {
+            self.events.push(format!("text:{}", text));
+        }
+        fn on_end(&mut self, e: &BytesEnd<'_>) {
+            self.events.push(format!("end:{}", e.local_name().as_ref()));
+        }
+    }
+
+    #[test]
+    fn run_xml_loop_fires_start_text_end() {
+        let xml = "<root><item>hello</item></root>";
+        let mut h = EventCollector { events: Vec::new() };
+        run_xml_loop(xml, &mut h);
+        assert_eq!(
+            h.events,
+            vec![
+                "start:root",
+                "start:item",
+                "text:hello",
+                "end:item",
+                "end:root",
+            ]
+        );
+    }
+
+    /// 空要素は `on_empty` だけを発火し、`on_end` は発火しない。
+    ///
+    /// `contains` ではなく完全一致で固定するのは、`end:br` が**来ないこと**まで
+    /// 主張するため。ハンドラー側で「空要素では End が来ない前提」の状態管理
+    /// （`ParseSheetCellsHandler` の `in_v` / `in_t`、`ParseCellFormulasHandler` の
+    /// `in_f`）を組んでいるので、この前提はテストで固定しておく必要がある。
+    /// `make_xml_reader` が `expand_empty_elements` を有効にすると RED になる。
+    #[test]
+    fn run_xml_loop_fires_empty_element_without_end() {
+        let xml = "<root><br/></root>";
+        let mut h = EventCollector { events: Vec::new() };
+        run_xml_loop(xml, &mut h);
+        assert_eq!(h.events, vec!["start:root", "empty:br", "end:root"]);
+    }
+
+    #[test]
+    fn run_xml_loop_strips_namespace_prefix() {
+        // local_name() は名前空間プレフィックスを除去する
+        let xml = r#"<w:document xmlns:w="http://example.com"><w:p>text</w:p></w:document>"#;
+        let mut h = EventCollector { events: Vec::new() };
+        run_xml_loop(xml, &mut h);
+        // "start:document" が含まれること（w: プレフィックスが除去されている）
+        assert!(
+            h.events.contains(&"start:document".to_string()),
+            "名前空間プレフィックスが除去されていない: {:?}",
+            h.events
+        );
+    }
+
+    // ─── collect_attr_values ────────────────────────────────
+
+    #[test]
+    fn collect_attr_values_single_tag() {
+        let xml = r#"<table xmlns="ns" name="Sheet1Table"><tableColumns/></table>"#;
+        let result = collect_attr_values(xml, &["table"], "name");
+        assert_eq!(result, vec!["Sheet1Table".to_string()]);
+    }
+
+    #[test]
+    fn collect_attr_values_multiple_tag_names() {
+        let xml = r#"<root>
+            <docPr descr="A"/>
+            <cNvPr descr="B"/>
+            <other descr="ignored"/>
+        </root>"#;
+        let result = collect_attr_values(xml, &["docPr", "cNvPr"], "descr");
+        assert_eq!(result, vec!["A".to_string(), "B".to_string()]);
+    }
+
+    #[test]
+    fn collect_attr_values_skips_missing_and_empty_attr() {
+        let xml = r#"<root>
+            <slicer/>
+            <slicer name=""/>
+            <slicer name="Slicer_Region"/>
+        </root>"#;
+        let result = collect_attr_values(xml, &["slicer"], "name");
+        assert_eq!(result, vec!["Slicer_Region".to_string()]);
+    }
+
+    // ─── extract_chart_texts / extract_diagram_texts ────────
+    #[test]
+    fn extract_chart_texts_filters_numeric_values() {
+        // 数値の <c:v> は除外され、テキストのみ抽出される
+        let xml = r#"<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"
+                              xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+          <a:p><a:r><a:t>グラフタイトル</a:t></a:r></a:p>
+          <c:v>123.45</c:v>
+          <c:v>カテゴリA</c:v>
+        </c:chart>"#;
+        let texts = extract_chart_texts(xml);
+        assert!(texts.contains(&"グラフタイトル".to_string()));
+        assert!(texts.contains(&"カテゴリA".to_string()));
+        assert!(!texts.iter().any(|t| t == "123.45"), "数値は除外される");
+    }
+
+    #[test]
+    fn extract_diagram_texts_collects_a_t() {
+        // dgm:dataModel の簡略構造（実 fixture のスキーマに準拠）
+        let xml = r#"<dgm:dataModel xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram"
+                                     xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+          <dgm:ptLst>
+            <dgm:pt><dgm:t><a:p><a:r><a:t>仕様A</a:t></a:r></a:p></dgm:t></dgm:pt>
+            <dgm:pt><dgm:t><a:p><a:r><a:t>仕様B</a:t></a:r></a:p></dgm:t></dgm:pt>
+          </dgm:ptLst>
+        </dgm:dataModel>"#;
+        let texts = extract_diagram_texts(xml);
+        assert_eq!(texts, vec!["仕様A".to_string(), "仕様B".to_string()]);
+    }
+
+    #[test]
+    fn extract_diagram_texts_skips_empty() {
+        let xml = r#"<root xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+          <a:t></a:t>
+          <a:t>値</a:t>
+        </root>"#;
+        let texts = extract_diagram_texts(xml);
+        assert_eq!(texts, vec!["値".to_string()]);
+    }
+
+    // ─── collect_tag_texts ──────────────────────────────────────
+
+    #[test]
+    fn basic_collection() {
+        let xml = r#"<root><t>hello</t><t>world</t></root>"#;
+        let result = collect_tag_texts(xml, "t");
+        assert_eq!(result, vec!["hello", "world"]);
+    }
+
+    #[test]
+    fn self_closing_does_not_leak_text() {
+        // <t/> の後に続くテキストが誤収集されないこと
+        let xml = r#"<root><t/>orphan</root>"#;
+        let result = collect_tag_texts(xml, "t");
+        assert!(
+            result.is_empty(),
+            "自己閉じ <t/> の後のテキストは収集してはならない"
+        );
+    }
+
+    #[test]
+    fn entity_ref_concatenated() {
+        // &amp; はエンティティ参照として分離されても1エントリにまとまること
+        let xml = r#"<root><t>Sales &amp; Marketing</t></root>"#;
+        let result = collect_tag_texts(xml, "t");
+        assert_eq!(result, vec!["Sales & Marketing"]);
+    }
+}

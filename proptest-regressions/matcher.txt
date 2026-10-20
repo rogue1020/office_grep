@@ -1,0 +1,12 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc de82de3943c2a19ae75714e6f8184a86a90244054bb7df1acd1cc9df77d996d4 # shrinks to chars = ['a', 'a', 'a', 'a', 'a', 'a', ' ', 'ｶ', 'ﾞ'], range = (8, 1), case_sensitive = false, ignore_width = true
+cc 351b143f1ac8aa48828299112709552b6fb91266c3a853a63d337f0f937f8f8f # shrinks to chars = ['a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', '0', 'ﬁ', '\u{300}', 'a', 'a'], range = (21, 19), case_sensitive = false, ignore_width = true
+cc f4b88d1ec021fbf6440f24adc1eeb50dd306e0805a318da5d8987dd2e3634283 # shrinks to chars = ['a', 'a', 'a', 'a', 'a', 'b', 'ﾞ', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'a'], range = (30, 2), case_sensitive = false, ignore_width = true
+cc b98ea142fa126a71dabaafb99dddd31b52289088f2f6d1f3d0ab316457818774 # shrinks to chars = ['a', 'a', 'a', 'a', 'a', 'a', 'a', 'a', 'ﾞ', 'ﾞ'], range = (8, 1), case_sensitive = false, ignore_width = true
+cc 83b623ef7dad61d11c5fa99def7c23d9eef10441cce0385b7dc23d038ed87da2 # shrinks to chars = ['a', 'a', 'a', '\u{3099}', 'ﾞ'], range = (3, 1), case_sensitive = false, ignore_width = true
+cc 46cf77e13c7c873285218dfe92aa77efcba7eb34fcc54b0d38c572726828f2aa # shrinks to chars = ['가', 'ᆨ']

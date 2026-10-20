@@ -1,0 +1,632 @@
+use quick_xml::Reader;
+use quick_xml::XmlVersion;
+use quick_xml::events::{BytesRef, Event};
+use std::io::Read;
+
+/// quick-xml 0.39 では `&entity;` が `Event::GeneralRef` として分離される。
+/// 定義済みエンティティ名（`lt`, `gt`, `amp`, `quot`, `apos`）を解決して文字列を返す。
+/// 数値文字参照（`#65` 等）は未対応（通常オフィス XML には現れない）。
+pub(crate) fn resolve_ref(e: &BytesRef) -> Option<String> {
+    quick_xml::escape::resolve_predefined_entity(e).map(|s| s.to_owned())
+}
+
+/// S-2: ZIP エントリの最大展開サイズ（50 MB）
+pub const MAX_ENTRY_BYTES: u64 = 50 * 1024 * 1024;
+
+/// ZIP エントリを文字列として読み込む。
+/// エントリが存在しない場合、読み取りに失敗した場合、展開後サイズが上限を
+/// 超える場合はいずれも None を返す（理由を区別したい呼び出し側は
+/// [`read_zip_entry_result`] を使う）。
+pub fn read_zip_entry(zf: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Option<String> {
+    read_zip_entry_result(zf, name).ok().flatten()
+}
+
+/// [`read_zip_entry`] の、失敗理由を区別する版。
+///
+/// - `Ok(None)`  … エントリが存在しない
+/// - `Ok(Some)`  … 読み取り成功
+/// - `Err(msg)`  … 存在したが読めなかった／展開サイズが上限を超えた
+///
+/// 「不在」と「読み取り失敗」で処理を分けたいパートのために用意している。
+/// 例えば `xl/sharedStrings.xml` は不在なら空で続行してよい（文字列セルの
+/// 無い xlsx では正常）が、存在したうえでの失敗は検索ヒットが静かに漏れる
+/// ため中断させたい。この使い分けのために ZIP を直接開くと S-2 の防御を
+/// 各パーサーが自前で持つことになり、実読み取り量の制限を落とす事故が
+/// 起きる（実際に `xlsx.rs` で `take()` が落ちていた。2026-09-09 に解消）。
+pub fn read_zip_entry_result(
+    zf: &mut zip::ZipArchive<std::fs::File>,
+    name: &str,
+) -> Result<Option<String>, String> {
+    read_zip_entry_result_with_limit(zf, name, MAX_ENTRY_BYTES)
+}
+
+/// [`read_zip_entry_result`] の、上限を注入できる版。
+///
+/// 公開しているのは、S-2 の上限ロジックを 50MB のフィクスチャ無しで
+/// テストするためのシーム。プロダクションコードからは常に
+/// [`MAX_ENTRY_BYTES`] を渡す [`read_zip_entry_result`] を使う。
+#[doc(hidden)]
+pub fn read_zip_entry_result_with_limit(
+    zf: &mut zip::ZipArchive<std::fs::File>,
+    name: &str,
+    limit: u64,
+) -> Result<Option<String>, String> {
+    let entry = match zf.by_name(name) {
+        Ok(e) => e,
+        Err(_) => return Ok(None),
+    };
+    // `Read::take` は self を消費するため、宣言値は先に控えておく
+    let declared = entry.size();
+    // S-2: ZIP bomb 対策 — ヘッダーが宣言する展開後サイズで足切りする
+    if declared > limit {
+        return Err(format!(
+            "{} がサイズ制限を超えています（ZIP bomb 対策）",
+            name
+        ));
+    }
+    // S-2: 二重防御 — 宣言値は攻撃者が自由に書ける数値で、実際の deflate
+    // ストリーム長とは独立している。zip クレートの deflate 経路は展開後
+    // サイズを一切バウンドしない（`Decompressor::new()` は deflate 分岐で
+    // `uncompressed_size` を使わない）ため、実読み取りバイト数も制限する。
+    //
+    // limit + 1 バイト読んで超過を検出する。黙って切り詰めて成功扱いにすると
+    // 「一部だけ読めたパート」が正常な結果として流れ、検索ヒットが静かに
+    // 漏れる。上限に触れた時点で失敗として扱う。
+    let mut buf = Vec::new();
+    entry
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("{} の読み取りに失敗: {}", name, e))?;
+    if buf.len() as u64 > limit {
+        return Err(format!(
+            "{} がサイズ制限を超えています（ZIP bomb 対策: ヘッダー宣言値 {} バイトに対し実体が上限 {} バイトを超過）",
+            name, declared, limit
+        ));
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| format!("{} の読み取りに失敗: 不正な UTF-8: {}", name, e))
+}
+
+/// ZIP 内の全エントリ名を収集する
+pub fn zip_names(zf: &mut zip::ZipArchive<std::fs::File>) -> Vec<String> {
+    (0..zf.len())
+        .filter_map(|i| zf.by_index(i).ok().map(|e| e.name().to_string()))
+        .collect()
+}
+
+/// タグ名 → 表示ラベルの対応表に従って XML をパースし、(ラベル, 値) のリストを返す。
+/// core.xml / app.xml のように「決まった要素のテキストをそのまま拾う」パート専用。
+/// custom.xml は name 属性がキーになるため `parse_custom_props` が別実装を持つ。
+fn parse_labeled_props(xml: &str, labels: &[(&str, &str)]) -> Vec<(String, String)> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut results = Vec::new();
+    let mut current_label: Option<&str> = None;
+    let mut buf = String::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                let local = e.local_name();
+                if let Some(lbl) = labels
+                    .iter()
+                    .find(|(tag, _)| *tag == local.as_ref())
+                    .map(|(_, lbl)| *lbl)
+                {
+                    current_label = Some(lbl);
+                    buf.clear();
+                }
+            }
+            Ok(Event::Text(e)) => {
+                if current_label.is_some() {
+                    buf.push_str(&e);
+                }
+            }
+            Ok(Event::End(_)) => {
+                if let Some(lbl) = current_label.take() {
+                    let val = buf.trim().to_string();
+                    if !val.is_empty() {
+                        results.push((lbl.to_string(), val));
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    results
+}
+
+/// docProps/core.xml をパースして (フィールド名, 値) ペアのリストを返す
+fn parse_core_props(xml: &str) -> Vec<(String, String)> {
+    parse_labeled_props(
+        xml,
+        &[
+            ("title", "タイトル"),
+            ("subject", "サブジェクト"),
+            ("creator", "作成者"),
+            ("keywords", "キーワード"),
+            ("description", "説明"),
+        ],
+    )
+}
+
+/// docProps/custom.xml をパースして (プロパティ名, 値) ペアのリストを返す
+/// property 要素の name 属性をキー、子要素（vt:lpwstr 等、型は問わない）のテキストを値として返す
+fn parse_custom_props(xml: &str) -> Vec<(String, String)> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut results = Vec::new();
+    let mut current_name: Option<String> = None;
+    let mut buf = String::new();
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                if e.local_name().as_ref() == "property" {
+                    let mut name = String::new();
+                    for attr in e.attributes().flatten() {
+                        if attr.key.local_name().as_ref() == "name" {
+                            name = attr
+                                .normalized_value(XmlVersion::Implicit1_0)
+                                .unwrap_or_default()
+                                .to_string();
+                        }
+                    }
+                    current_name = if name.is_empty() { None } else { Some(name) };
+                    buf.clear();
+                }
+            }
+            Ok(Event::Text(e)) => {
+                if current_name.is_some() {
+                    buf.push_str(&e);
+                }
+            }
+            Ok(Event::End(e)) => {
+                if e.local_name().as_ref() == "property"
+                    && let Some(name) = current_name.take()
+                {
+                    let val = buf.trim().to_string();
+                    if !val.is_empty() {
+                        results.push((name, val));
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    results
+}
+
+/// docProps/app.xml をパースして (フィールド名, 値) ペアのリストを返す
+/// 取得対象: Company（会社名）/ Manager（管理者）。他の統計フィールドはテキスト検索価値がないため対象外
+fn parse_app_props(xml: &str) -> Vec<(String, String)> {
+    parse_labeled_props(xml, &[("Company", "会社名"), ("Manager", "管理者")])
+}
+
+/// docProps/{core,custom,app}.xml をまとめて (フィールド名, 値) のリストにする。
+/// 3パートすべてが省略可能なため、存在するものだけを core → custom → app の順で連結する
+/// （並び順を固定しないと検索結果の行順がファイルごとにぶれる）。
+pub fn read_doc_props(zf: &mut zip::ZipArchive<std::fs::File>) -> Vec<(String, String)> {
+    type PropParser = fn(&str) -> Vec<(String, String)>;
+    const PARTS: &[(&str, PropParser)] = &[
+        ("docProps/core.xml", parse_core_props),
+        ("docProps/custom.xml", parse_custom_props),
+        ("docProps/app.xml", parse_app_props),
+    ];
+    let mut out = Vec::new();
+    for (entry, parse) in PARTS {
+        if let Some(xml) = read_zip_entry(zf, entry) {
+            out.extend(parse(&xml));
+        }
+    }
+    out
+}
+
+/// rels XML をパースして (id, target) の HashMap を返す
+/// xlsx/docx/pptx の各 .rels ファイルに共通して使用する
+pub fn parse_rels(xml: &str) -> std::collections::HashMap<String, String> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut map = std::collections::HashMap::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e))
+                if e.local_name().as_ref() == "Relationship" =>
+            {
+                let mut id = String::new();
+                let mut target = String::new();
+                for attr in e.attributes().flatten() {
+                    match attr.key.local_name().as_ref() {
+                        "Id" => {
+                            id = attr
+                                .normalized_value(XmlVersion::Implicit1_0)
+                                .unwrap_or_default()
+                                .to_string()
+                        }
+                        "Target" => {
+                            target = attr
+                                .normalized_value(XmlVersion::Implicit1_0)
+                                .unwrap_or_default()
+                                .to_string()
+                        }
+                        _ => {}
+                    }
+                }
+                if !id.is_empty() {
+                    map.insert(id, target);
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    map
+}
+
+/// ZIP エントリパスから .rels ファイルパスを生成する
+/// 例: "xl/worksheets/sheet1.xml" → "xl/worksheets/_rels/sheet1.xml.rels"
+/// 例: "ppt/slides/slide3.xml"    → "ppt/slides/_rels/slide3.xml.rels"
+pub fn make_rels_path(entry_path: &str) -> String {
+    let parts: Vec<&str> = entry_path.rsplitn(2, '/').collect();
+    if parts.len() == 2 {
+        format!("{}/_rels/{}.rels", parts[1], parts[0])
+    } else {
+        String::new()
+    }
+}
+
+/// rels ファイルのパスを基準に相対 Target パスを絶対 ZIP パスに変換する
+/// rels_path 例: "xl/worksheets/_rels/sheet1.xml.rels"
+/// target 例: "../drawings/drawing1.xml"
+/// target が "/" で始まる場合（OPC スペック上の絶対パートURI）は base_dir を無視し、
+/// ZIP ルートからのパスとして扱う
+pub fn normalize_zip_path(rels_path: &str, target: &str) -> String {
+    let base_dir = rels_path
+        .rsplitn(2, "/_rels/")
+        .last()
+        .unwrap_or("")
+        .to_string();
+
+    let mut components: Vec<&str> = if target.starts_with('/') {
+        Vec::new()
+    } else {
+        base_dir.split('/').collect()
+    };
+    for part in target.split('/') {
+        match part {
+            // S-1: pop() 前に空チェックで過剰 .. トラバーサルを防止
+            ".." => {
+                if !components.is_empty() {
+                    components.pop();
+                }
+            }
+            "." | "" => {}
+            other => components.push(other),
+        }
+    }
+    components.join("/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ─── make_rels_path ─────────────────────────────────────
+
+    #[test]
+    fn make_rels_path_normal() {
+        // 標準的なシートパス
+        assert_eq!(
+            make_rels_path("xl/worksheets/sheet1.xml"),
+            "xl/worksheets/_rels/sheet1.xml.rels"
+        );
+    }
+
+    #[test]
+    fn make_rels_path_slide() {
+        // PowerPoint スライド
+        assert_eq!(
+            make_rels_path("ppt/slides/slide3.xml"),
+            "ppt/slides/_rels/slide3.xml.rels"
+        );
+    }
+
+    #[test]
+    fn make_rels_path_no_slash() {
+        // ルート直下（/ なし）→ 空文字列を返す
+        assert_eq!(make_rels_path("workbook.xml"), "");
+    }
+
+    // ─── normalize_zip_path（S-1: パストラバーサル防止）──────
+
+    #[test]
+    fn normalize_zip_path_relative_target() {
+        // 通常の相対パス解決
+        assert_eq!(
+            normalize_zip_path(
+                "xl/worksheets/_rels/sheet1.xml.rels",
+                "../drawings/drawing1.xml"
+            ),
+            "xl/drawings/drawing1.xml"
+        );
+    }
+
+    #[test]
+    fn normalize_zip_path_dot_segments() {
+        // . と空セグメントは無視される
+        assert_eq!(
+            normalize_zip_path("xl/worksheets/_rels/sheet1.xml.rels", "./test.xml"),
+            "xl/worksheets/test.xml"
+        );
+    }
+
+    #[test]
+    fn normalize_zip_path_excessive_dotdot_does_not_escape() {
+        // 過剰な .. でも ZIP ルートより上には出ない（S-1）
+        let result = normalize_zip_path(
+            "xl/worksheets/_rels/sheet1.xml.rels",
+            "../../../../etc/passwd",
+        );
+        assert!(
+            !result.contains(".."),
+            "過剰な .. がパスに残ってはいけない: {}",
+            result
+        );
+        // components が空になった後に etc/passwd が積まれる
+        assert_eq!(result, "etc/passwd");
+    }
+
+    #[test]
+    fn normalize_zip_path_double_dotdot() {
+        // 2段上がって別ディレクトリに入る
+        // base_dir="xl/worksheets" → .. で "xl" → .. で空 → "charts/chart1.xml"
+        assert_eq!(
+            normalize_zip_path(
+                "xl/worksheets/_rels/sheet1.xml.rels",
+                "../../charts/chart1.xml"
+            ),
+            "charts/chart1.xml"
+        );
+    }
+
+    #[test]
+    fn normalize_zip_path_absolute_target_ignores_base_dir() {
+        // OPC スペック上、Target が "/" で始まる場合は base_dir を無視し
+        // ZIP ルートからの絶対パートURIとして扱う
+        // （修正前は "word/word/charts/chart1.xml" になり、該当パートが見つからなかった）
+        assert_eq!(
+            normalize_zip_path("word/_rels/document.xml.rels", "/word/charts/chart1.xml"),
+            "word/charts/chart1.xml"
+        );
+    }
+
+    #[test]
+    fn normalize_zip_path_absolute_target_dotdot_does_not_escape() {
+        // 絶対パスTargetでも .. によるルートより上への脱出は防止される（S-1）
+        let result = normalize_zip_path("word/_rels/document.xml.rels", "/../../etc/passwd");
+        assert!(
+            !result.contains(".."),
+            "過剰な .. がパスに残ってはいけない: {}",
+            result
+        );
+        assert_eq!(result, "etc/passwd");
+    }
+
+    // ─── parse_core_props ───────────────────────────────────
+
+    #[test]
+    fn parse_core_props_all_fields() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"
+                           xmlns:dc="http://purl.org/dc/elements/1.1/">
+          <dc:title>テストタイトル</dc:title>
+          <dc:subject>テストサブジェクト</dc:subject>
+          <dc:creator>テスト作成者</dc:creator>
+          <cp:keywords>キーワード1</cp:keywords>
+          <dc:description>テスト説明</dc:description>
+        </cp:coreProperties>"#;
+        let props = parse_core_props(xml);
+        assert_eq!(props.len(), 5);
+        assert_eq!(
+            props[0],
+            ("タイトル".to_string(), "テストタイトル".to_string())
+        );
+        assert_eq!(
+            props[1],
+            ("サブジェクト".to_string(), "テストサブジェクト".to_string())
+        );
+        assert_eq!(props[2], ("作成者".to_string(), "テスト作成者".to_string()));
+        assert_eq!(
+            props[3],
+            ("キーワード".to_string(), "キーワード1".to_string())
+        );
+        assert_eq!(props[4], ("説明".to_string(), "テスト説明".to_string()));
+    }
+
+    #[test]
+    fn parse_core_props_partial_fields() {
+        // title のみ存在
+        let xml = r#"<coreProperties xmlns="http://schemas.openxmlformats.org/package/2006/metadata/core-properties"
+                                     xmlns:dc="http://purl.org/dc/elements/1.1/">
+          <dc:title>Only Title</dc:title>
+        </coreProperties>"#;
+        let props = parse_core_props(xml);
+        assert_eq!(props.len(), 1);
+        assert_eq!(props[0].0, "タイトル");
+    }
+
+    #[test]
+    fn parse_core_props_empty_value_skipped() {
+        // 空の title は結果に含まれない
+        let xml = r#"<coreProperties xmlns:dc="http://purl.org/dc/elements/1.1/">
+          <dc:title>  </dc:title>
+        </coreProperties>"#;
+        let props = parse_core_props(xml);
+        assert_eq!(props.len(), 0, "空白のみの値はスキップされる");
+    }
+
+    // ─── parse_rels ─────────────────────────────────────────
+
+    #[test]
+    fn parse_rels_multiple_relationships() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="rId1" Target="worksheets/sheet1.xml"/>
+          <Relationship Id="rId2" Target="worksheets/sheet2.xml"/>
+        </Relationships>"#;
+        let map = parse_rels(xml);
+        assert_eq!(map.len(), 2);
+        assert_eq!(map["rId1"], "worksheets/sheet1.xml");
+        assert_eq!(map["rId2"], "worksheets/sheet2.xml");
+    }
+
+    #[test]
+    fn parse_rels_empty() {
+        let xml = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#;
+        let map = parse_rels(xml);
+        assert!(map.is_empty());
+    }
+
+    #[test]
+    fn parse_rels_ignores_non_relationship_elements() {
+        // 要素名フィルタの保証。実 .rels に他要素は現れないため入力は合成だが、
+        // 「Relationship 要素だけを収集する」という契約そのものを固定する。
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="rId1" Target="worksheets/sheet1.xml"/>
+          <Other Id="rId9" Target="should/not/appear.xml"/>
+        </Relationships>"#;
+        let map = parse_rels(xml);
+        assert_eq!(map.len(), 1, "Relationship 以外の要素は収集しない");
+        assert_eq!(map["rId1"], "worksheets/sheet1.xml");
+    }
+
+    // ─── parse_rels: 実体参照（特性テスト）──────────────────
+    // 移行前後で &amp; 等の XML 実体参照が正しく解除されることを保証する
+    #[test]
+    fn parse_rels_target_entity_ref_decoded() {
+        // Target に &amp; を含む URL（クエリパラメータ区切り）
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="rId1" Target="http://a.example/?x=1&amp;y=2"/>
+        </Relationships>"#;
+        let map = parse_rels(xml);
+        // &amp; → & が解除されて返ること
+        assert_eq!(
+            map.get("rId1").map(|s| s.as_str()),
+            Some("http://a.example/?x=1&y=2"),
+            "Target の &amp; は & に解除される（実体参照解除の現挙動を固定）"
+        );
+    }
+
+    // ─── parse_custom_props ─────────────────────────────────
+
+    #[test]
+    fn parse_custom_props_multiple_properties_type_agnostic() {
+        // 実 fixture のスキーマを模した XML。型タグ (vt:lpwstr / vt:i4) を問わずテキストを抽出する
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties"
+                    xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">
+          <property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="文書番号">
+            <vt:lpwstr>DOC-2026-001</vt:lpwstr>
+          </property>
+          <property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="3" name="版数">
+            <vt:i4>3</vt:i4>
+          </property>
+        </Properties>"#;
+        let props = parse_custom_props(xml);
+        assert_eq!(props.len(), 2);
+        assert_eq!(
+            props[0],
+            ("文書番号".to_string(), "DOC-2026-001".to_string())
+        );
+        assert_eq!(props[1], ("版数".to_string(), "3".to_string()));
+    }
+
+    #[test]
+    fn parse_custom_props_value_committed_at_property_end() {
+        // 子要素が複数ある型（vt:vector）の property。値が確定するのは </property> であって
+        // 内側の要素の End ではないことを固定する。
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties"
+                    xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">
+          <property fmtid="{D5CDD505-2E9C-101B-9397-08002B2CF9AE}" pid="2" name="配布先">
+            <vt:vector size="2" baseType="lpstr">
+              <vt:lpstr>営業部</vt:lpstr>
+              <vt:lpstr>開発部</vt:lpstr>
+            </vt:vector>
+          </property>
+        </Properties>"#;
+        let props = parse_custom_props(xml);
+        // 区切り文字なしで連結されるのは現挙動の固定であり、意図した仕様ではない
+        assert_eq!(
+            props,
+            vec![("配布先".to_string(), "営業部開発部".to_string())],
+            "property 単位で 1 値にまとまる（内側要素の End では確定しない）"
+        );
+    }
+
+    #[test]
+    fn parse_custom_props_missing_name_attribute_skipped() {
+        let xml = r#"<Properties xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">
+          <property fmtid="{...}" pid="2"><vt:lpwstr>名前なし</vt:lpwstr></property>
+        </Properties>"#;
+        let props = parse_custom_props(xml);
+        assert!(
+            props.is_empty(),
+            "name 属性が無い property はスキップされる"
+        );
+    }
+
+    #[test]
+    fn parse_custom_props_empty_value_skipped() {
+        let xml = r#"<Properties xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">
+          <property fmtid="{...}" pid="2" name="空欄"><vt:lpwstr>  </vt:lpwstr></property>
+        </Properties>"#;
+        let props = parse_custom_props(xml);
+        assert!(props.is_empty(), "空白のみの値はスキップされる");
+    }
+
+    // ─── parse_app_props ────────────────────────────────────
+
+    #[test]
+    fn parse_app_props_company_and_manager() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">
+          <Application>Microsoft Office Word</Application>
+          <Company>OfficeGrep株式会社</Company>
+          <Manager>山田太郎</Manager>
+          <Pages>1</Pages>
+        </Properties>"#;
+        let props = parse_app_props(xml);
+        assert_eq!(props.len(), 2, "Company/Manager 以外は対象外");
+        assert_eq!(
+            props[0],
+            ("会社名".to_string(), "OfficeGrep株式会社".to_string())
+        );
+        assert_eq!(props[1], ("管理者".to_string(), "山田太郎".to_string()));
+    }
+
+    #[test]
+    fn parse_app_props_empty_value_skipped() {
+        let xml = r#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">
+          <Company></Company>
+          <Manager>担当者A</Manager>
+        </Properties>"#;
+        let props = parse_app_props(xml);
+        assert_eq!(props.len(), 1);
+        assert_eq!(props[0].0, "管理者");
+    }
+
+    #[test]
+    fn parse_app_props_neither_present() {
+        let xml = r#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">
+          <Application>Microsoft Office Excel</Application>
+        </Properties>"#;
+        let props = parse_app_props(xml);
+        assert!(props.is_empty());
+    }
+}

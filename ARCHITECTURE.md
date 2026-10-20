@@ -1,0 +1,1459 @@
+# OfficeGrep アーキテクチャ
+
+パーサー別対応範囲: `docs/PARSERS.md` / セキュリティ制約: `docs/SECURITY.md` / 変更履歴: `CHANGELOG.md`
+
+---
+
+## 解析パイプライン概要
+
+OfficeGrep はファイル形式に依存しない統一結果モデル（`MatchResult`）への変換を中心に設計されている。各パーサーはフォーマット固有のアダプター層として機能し、最終的に同一のモデルへ正規化する。
+
+```mermaid
+flowchart LR
+    subgraph input[" 入力層 "]
+        FS["ファイルシステム\n(WalkDir)"]
+        FMT["FileFormat\n(拡張子判定)"]
+    end
+    subgraph parsers[" パーサー層 "]
+        XL["xlsx_xml.rs\n(Excel OOXML)"]
+        WD["docx.rs\n(Word OOXML)"]
+        PP["pptx.rs\n(PowerPoint OOXML)"]
+        OD["ods/odt/odp.rs\n(ODF)"]
+        PD["pdf.rs\n(PDF)"]
+        TX["text.rs\n(テキスト)"]
+    end
+    subgraph state[" 状態管理層 "]
+        WS["WmlRunState / DmlRunState\n(xml_util.rs)"]
+        OS["ParagraphState\n(odf/context.rs)"]
+    end
+    subgraph output[" 出力層 "]
+        MR["MatchResult\n(統一結果モデル)"]
+        CH["mpsc channel\n(SearchMsg)"]
+        UI["egui UI\n(結果テーブル)"]
+    end
+    FS --> FMT
+    FMT --> XL & WD & PP & OD & PD & TX
+    XL & WD & PP --> WS
+    OD --> OS
+    WS --> MR
+    OS --> MR
+    PD & TX --> MR
+    MR --> CH --> UI
+```
+
+### 設計の核：状態管理層
+
+各フォーマットの XML 構造は互いに異なるが、いずれも「ネスト深さに基づく文脈（コンテキスト）の追跡」という共通の課題を持つ。
+
+| 状態管理クラス | 担当フォーマット | 追跡する文脈 |
+|--------------|--------------|------------|
+| `WmlRunState`（xml_util.rs） | .docx（WordprocessingML） | `<w:r>` 単位のテキスト収集・取り消し線状態・隠し文字状態（`RunFilter`） |
+| `DmlRunState`（xml_util.rs） | .xlsx / .pptx（DrawingML） | `<a:r>` 単位のテキスト収集・取り消し線状態 |
+| `ParagraphState`（odf/context.rs） | .odt / .ods / .odp（ODF） | 脚注インライン要素の退避/復元・段落コンテキスト |
+
+これらは「単純なタグ列挙」ではなく、ドキュメント構造内での**絶対位置**（どの要素の中にいるか）を保持することで、正確なコンテキスト付き結果を生成する。
+
+---
+
+## クレート構成（ワークスペース）
+
+パーサー層と GUI 層は 2 つのクレートに分かれている。
+
+| クレート | パス | ターゲット | 役割 |
+|---------|------|-----------|------|
+| `office_grep` | リポジトリルート | lib | パーサー層。egui / eframe に一切依存しない |
+| `office_grep_gui` | `crates/gui/` | bin（exe 名は `office_grep`） | egui による UI 層 |
+
+```
+office_grep/                  ← workspace root ＝ office_grep (lib)
+  src/lib.rs                  18 モジュール
+  tests/integration/          統合テスト（main.rs が束ねる 1 バイナリ。共通ヘルパーは common.rs）
+  assets/                     埋め込みフォント
+  crates/gui/src/             main.rs / app.rs / input_panel.rs / results_toolbar.rs /
+                              results_view.rs / detail_pane.rs / theme.rs / widgets.rs /
+                              test_support.rs（#[cfg(test)]）
+```
+
+**分割の理由**（2026-08-28 実測、数値は今後の変更で増減する）: 分割前は `src/main.rs` が `src/lib.rs` と同じ全モジュールを `mod` で
+再宣言しており、同じ 15,000 行が lib 用と bin 用で 2 回コンパイルされ、core の
+319 テストが bin ターゲットでも二重実行されていた。統合テスト統合後の実測で、
+パーサー 1 ファイル変更後の `cargo test` は分割なし 16〜18 秒（979 テスト）に対し
+分割あり 11 秒（660 テスト）で、**約 35% の短縮**（数値の詳細は `CHANGELOG.md`）。
+パーサー作業時はさらに `cargo test -p office_grep` で GUI をビルド対象から外せるが、
+**定常状態の節約は約 1.6 秒（6.5 秒 → 4.9 秒）で、初回だけ 60〜120 秒かかる**
+（2026-08-29 実測）。feature unification は「そのビルドで選択されたパッケージ集合」に
+対してのみ働き、その集合には各メンバーの dev-dependencies も含まれる。ワークスペース側は
+egui / eframe / egui_kittest 経由で `serde`（`alloc`/`rc`）・`syn`（`extra-traits`/`fold`/`visit`）・
+`windows-sys`（Win32 系 約30 feature）・`smallvec`（`serde`）・`image`（`bmp`）を追加で
+有効化する。`serde` と `syn` は依存グラフのハブなので、`-p` でこれらが外れると
+**228 ユニットが再ビルド**される（2026-08-28 実測。うちコンパイル時間が非ゼロなのは約 60。`pdf_oxide` 68 秒を含む）。
+両 feature 版がキャッシュされたあとの行き来は 5〜6 秒で済むが、新しい worktree では
+毎回この初回コストを払う。元を取るには約 40 回の反復が必要。
+なお `cargo tree -e features` は**既定で dev-dependencies を含まない**ため、この差分は
+見えない（`image/bmp` しか出ない）。feature 起因のビルド差を調べるときは `-e all` を使うこと。
+
+**この構成で守るべき制約:**
+
+- `office_grep`（core）の `[dependencies]` / `[dev-dependencies]` に egui 系を入れない。
+  dev-dependency に `egui_kittest` が混入すると、テストは全部通るのに core の
+  テストビルドだけが egui を引き、分割の効果だけが消える。検証は
+  `cargo tree -p office_grep -e all` で egui / eframe / egui_kittest がゼロ件であること
+- `crates/gui` は bin のみで lib ターゲットを持たない（`--lib` の意味と
+  `.cargo/mutants.toml` の前提を変えないため）
+- bin 名は `office_grep` のまま維持する（`.github/workflows/release.yml` が
+  `target/release/office_grep.exe` を固定パスで参照している）
+- ルート `Cargo.toml` は `[workspace]` と `[package]` を両方持つため、
+  `default-members` を明示しないとルートで叩いた `cargo test` / `cargo build` /
+  `cargo clippy` が gui を対象外にする
+- `#[cfg(test)]` はクレート単位で評価される。gui のテストから使う core の
+  テスト用ヘルパは `#[doc(hidden)] pub` で公開する（feature で出し分けると
+  `cargo test` と `cargo test -p office_grep` で core のフィンガープリントが変わり、
+  行き来のたびに再ビルドが走って分割の目的と衝突する）
+- `tests/fixtures/` は core 側に置いたまま動かさない。`tests/fixtures/GIF/` は
+  git 管理外なので、`git mv tests/` すると `--ignored` スモークテスト 9 件が
+  エラーにならず「0 件実行」になる
+
+---
+
+## モジュール依存関係
+
+```
+[office_grep_gui]
+main.rs
+  └─ app.rs [AppState, draw_app(), eframe::App::ui()]
+       ├─ input_panel.rs / results_toolbar.rs / results_view.rs / detail_pane.rs  ← 画面の各領域（`draw_app` が呼ぶ）
+       ├─ theme.rs / widgets.rs                        ← gui クレート内
+       │
+       │  ── クレート境界（ここから下は office_grep）──
+       │
+       ├─ app_logic.rs [build_criteria(), cancel_message(), sort_keys() / compare_sort_keys(), shorten_path(), location_copy_text(), location_label(), format_badge(), is_body_item(), chip_summary() / reset_chip_groups() / apply_regex_toggle(), compute_folder_order() / bundle_grouped_rows() / build_grouped_rows(), parse_naive_date()] ← egui非依存純粋関数
+       ├─ search_controller.rs [SearchController]（全文の印で matcher.rs・parser_registry.rs も直接使う）
+       │    └─ searcher.rs [start_search() → compile_patterns()（主検索は main_search_patterns()） / enumerate_target_files() / build_thread_pool() / process_files(), search_file_with_timeout(), FileSearchError]
+       │         ├─ criteria.rs [SearchCriteria]
+       │         ├─ matcher.rs [build_pattern(), highlight()]
+       │         ├─ result.rs [MatchResult, save_results_to_folder()]
+       │         ├─ zip_util.rs [read_zip_entry(), read_zip_entry_result(), zip_names(), read_doc_props(), parse_rels(), make_rels_path(), normalize_zip_path()]
+       │         ├─ xml_util.rs [wml_is_on, dml_is_strike, RunFilter, WmlRunState, DmlRunState, make_xml_reader, TextBuffer, XmlParseHandler, run_xml_loop, collect_tag_texts, extract_chart_texts, extract_diagram_texts]
+       │         ├─ parser_registry.rs [FileSearcher trait, all_parsers(), dispatch_with_warnings(), dispatch()]
+       │         ├─ excel/ [xlsx.rs → xlsx_xml.rs, xls.rs, date_text.rs（xlsx.rs・xls.rs 共通。DP-PARSER-14）]
+       │         ├─ word/ [docx.rs, doc.rs(stub)]
+       │         ├─ powerpoint/ [pptx.rs, ppt.rs(stub)]
+       │         ├─ pdf.rs
+       │         └─ text.rs
+       ├─ office_opener.rs [OfficeOpener]
+       └─ session.rs [FormState, save/load]
+```
+
+**依存の方向（重要）:**
+
+- クレート境界は gui の各モジュールと `app_logic.rs` / `search_controller.rs` の間に引かれている。
+  依存は gui → core の一方向のみで、core から gui への参照は存在しない
+- gui のモジュールが core から使うのは `app_logic.rs`（egui 非依存の純粋関数・変換関数）/
+  `search_controller.rs` / `session.rs` / `office_opener.rs` / `result.rs`。チップの要約・場所ラベル・
+  グループ行モデルなど「GUI に依存しない判定」は `app_logic.rs` に置き、画面側は描くだけにする（DP-UI-3）
+- パーサー群は `parser_registry::dispatch_with_warnings()` / `dispatch()` 経由で呼ばれる（`searcher.rs` はこれらを呼ぶだけ）
+- 新形式・新拡張子追加時の変更範囲は DP-PARSER-1 を参照
+- `criteria.rs` / `result.rs` は全モジュールから参照される共通型
+
+---
+
+## 外部依存クレート一覧
+
+| クレート | 用途 |
+|---------|------|
+| egui / eframe / egui_extras | 即時モードGUIフレームワーク・ウィンドウランナー（`default-features=false, glow+persistence`）・画像ローダー登録 |
+| egui_inbox | UI スレッドへの非同期通知チャネル（CSV 保存結果の安全な受渡）。実体は mpsc + repaint 要求のラッパーで自前実装コストは低いが、置き換え動機は egui マイナー版結合の解消のみで緊急性なし（2026-07-23 検討・現状維持） |
+| egui-notify | トースト通知ウィジェット（保存成功・エラー・条件保存結果）。自前実装はアニメーション/スタッキング実装コストが高く、外部クレートに委ねる方が合理的（2026-07-23 検討・現状維持） |
+| egui_table | 仮想スクロールテーブル（rerun-io 製。結果テーブル・全件連続表示）。仮想スクロールの自作は高コストで代替クレートも実質デファクトのため代替なし（2026-07-23 検討・現状維持） |
+| rfd | ネイティブファイル/フォルダ選択ダイアログ |
+| walkdir | ディレクトリ再帰探索。並列版の `jwalk` を検討したが、crates.io の説明文が「`dua-core` を使うこと」に置き換わった事実上の非推奨クレートで、後継の `dua-core` も特定アプリ（dua CLI）専用の内部クレート（公開ドキュメントなし）のため不採用。`ignore`（ripgrep傘下、`WalkBuilder::build_parallel` で並列化可能）も検討した。ただし内部で walkdir 自体に依存しており「置き換え」にはならない。`crossbeam-deque`（rayon-core 経由）・`same-file`/`winapi-util`（walkdir 経由）は既にツリーに存在するため、実際の純増は `globset`（とその依存）のみに留まる。その効果もネットワーク共有等 I/O レイテンシが高い環境に限られ実測なしには見込めず、`enumerate_target_files`（`searcher.rs`）のコールバック方式への書き換えコストに見合わないため不採用（2026-09-14 検討） |
+| zip | ZIP展開（Office形式はすべてZIPベース） |
+| open | ファイル/URLを外部アプリで開く |
+| quick-xml | XLSX/DOCX/PPTX の XMLストリーム解析（属性値は `normalized_value`）。直接依存は `encoding` feature なし。0.42 で全 API が `&[u8]` から `&str` ベースへ移行したため、タグ名比較は `local_name().as_ref() == "tag"`（文字列リテラル）で書く。0.41 以前の `b"tag"` 形式は使わない。`fastxml`（DOM/XPath/XSD検証ライブラリ）・`anyxml`（SAX/StAX/DOM/XPathを備えるフル仕様準拠パーサー）への置き換えを検討したが、fastxml は内部で `quick-xml ^0.37` をラップしているだけで quick-xml 依存自体は解消されず（直接依存の0.42・間接依存の0.41に続く3世代目の quick-xml が増えるだけ）、anyxml は初版公開が2025年と日が浅い新興クレート（最新の0.15.0も2026-08-31公開。累計DL数が quick-xml の桁違いに少なく実績なし）かつ `anyxml-datetime`/`anyxml-base64` 等 office_grep の用途に不要な子クレート群を引き込むため、いずれも不採用。`libxml`（libxml2 への FFI バインディング）も検討したが、C言語実装のため `.cargo/config.toml` の `crt-static` によるセットアップ不要のシングルバイナリ配布方針と衝突し、ビルドに `vcpkg`/`bindgen`(Clang/LLVM) が新たに必要になる上、safe Rust で得ていたメモリ安全性の保証も弱まるため不採用（2026-09-14 検討） |
+| calamine | .xls (BIFF) 読み取り。0.36 で zip 8系に統一され、calamine 起因の zip 重複共存は解消。現在 quick-xml は直接依存の 0.42 と間接依存の 0.41 が併存する（0.41 の依存元は calamine / pdf_oxide / その配下の office_oxide、および wayland-scanner（Linux/Wayland 限定チェーンのため Windows ビルドでは未使用）。各クレートの 0.42 追従待ち。2026-08-27 時点）。かつて wayland-scanner 経由で残存していた quick-xml 0.39.4（RUSTSEC-2026-0194/0195 の対象）はツリーから消えており、`deny.toml` の ignore も不要になっている |
+| pdf_oxide | PDF テキスト抽出（テキストベースのみ）。純Rust実装で、CID埋め込み日本語フォント（ToUnicode CMap欠落）も抽出可能。純Rustの代替クレート `oxidize-pdf` はより軽量だが同条件下で抽出時に文字欠落・誤変換が確認されたため不採用（2026-07-23）。同クレートの `search` モジュール（`TextSearcher`）による検索置き換えも検討したが、`extract_spans()` を空白連結したテキストへの `find_iter` にすぎず語の分断は解消しない。加えて `SearchResult` の `start_index`/`end_index` が指す連結後テキストは `pub(crate)`（`SearchPageIndex`）で公開されておらず、文脈付きハイライトと `full_value` を組み立てられないため不採用（2026-08-18）。将来 PDF プレビュー上の矩形ハイライトを実装する場合のみ `bbox`/`span_boxes` 目的で再評価する |
+| regex | 正規表現エンジン（DFA、ReDoSに強い）。後読み対応の `fancy-regex` はバックトラック型で ReDoS 耐性が低く不採用（2026-07-23 再確認） |
+| encoding_rs / chardetng | Shift-JIS/EUC-JP/UTF-16 デコード・エンコーディング自動推定 |
+| unicode-normalization | NFKC 正規化（全角半角統一） |
+| glob | 除外パターンのグロブマッチ。`globset`（セット一括マッチ）への置き換えを検討したが、想定パターン数が少数で恩恵は薄いため現状維持（2026-07-23） |
+| rayon | データ並列処理（other_files の par_iter） |
+| csv | CSV 出力（フォーミュラインジェクション対策含む、S-3） |
+| serde / serde_json | セッション JSON シリアライズ |
+| chrono | タイムスタンプ（CSV出力ファイル名等）・日付範囲フィルタ（`modified_after`/`modified_before`）の `NaiveDate` 解析。`time` クレートへの置き換えを検討したが、`zip` 経由で依存ツリーに既に存在する点以外に明確な利点がなく、`calamine` も `chrono` feature を指定しているため置き換えれば calamine 側の構成変更も要る上、日付解析・ローカルタイムゾーン変換のコード書き換えコストにも見合わないため現状維持（2026-09-14 検討） |
+| winreg（Windows専用） | レジストリからExcel/PowerPointパス取得。使用箇所は1関数のみで移行コストは低い。将来 `.doc` COM 対応時に有効化予定の `windows` クレートと同一エコシステムの `windows-registry`（Microsoft公式メンテ）への統一は検討価値があるが優先度低のため未実施（2026-07-23） |
+
+**エコシステム結合の注意点**: `egui-notify` / `egui_table` / `egui_inbox` はいずれも `egui` の特定マイナーバージョンへ個別に固定する傾向がある。`egui` を単体でマイナー更新すると周辺クレートの依存要求と衝突し得るため、更新前に `cargo tree -i <crate>` または crates.io の `/dependencies` API で周辺クレートの対応バージョンを確認してから一括更新する。
+
+### dev-dependencies
+
+上表は実行時依存のみを列挙する方針のため、開発時専用の依存は別表にする（`tempfile` / `filetime` も同じ理由で上表には出てこない）。
+
+| クレート | バージョン | 所属 | 用途 |
+|---------|-----------|------|------|
+| `egui_kittest` | 0.36.2 | **`office_grep_gui` のみ** | UI テストハーネス。**egui とバージョン完全結合**（0.36.2 ↔ 0.36.2）。feature 未指定で使うこと — `wgpu` / `snapshot` / `eframe` を付けると wgpu 29・image・dify・eframe を引き込む。**`office_grep`（core）の dev-dependencies には絶対に入れない** — 入れると core のテストビルドだけが egui を引き、テストは全部通るのにクレート分割の効果だけが消える |
+| `tempfile` | 3 | `office_grep` | 動的生成した一時ファイル・一時ディレクトリのテスト用（`docs/TESTING.md`「tempfile クレート」） |
+| `filetime` | 0.2 | `office_grep` | ファイルの更新日時（mtime）を明示的に設定するテスト用 |
+| `proptest` | 1 | `office_grep` | 性質テスト（`matcher::property_tests`）。`default-features = false, features = ["std"]` で、既定の `fork` / `timeout`（`rusty-fork`）は引き込まない。失敗した入力は `proptest-regressions/` に保存されるので git 管理に含める |
+
+上表（実行時依存）のうち GUI 層に属するのは egui / eframe / egui_extras / egui-notify /
+egui_inbox / egui_table / rfd で、それ以外はすべてパーサー層。`open` と `chrono` は
+両方から参照される。バージョンはルート `Cargo.toml` の `[workspace.dependencies]` に集約。
+
+---
+
+## 準拠仕様
+
+各パーサーは以下の公開仕様書に基づいて実装されている。処理順序・データ構造はそれぞれの仕様書が規定するものに従っている。
+
+| 仕様 | 対象フォーマット | 主な参照箇所 |
+|-----|---------------|------------|
+| **ECMA-376 / ISO IEC 29500**（Office Open XML） | .xlsx / .xlsm / .xltx / .xltm / .docx / .docm / .dotx / .dotm / .pptx / .ppsx / .pptm / .ppsm / .potx / .potm | SpreadsheetML（セル・共有文字列・スタイル定義）、WordprocessingML（段落・表・ランプロパティ）、PresentationML（スライド・ノート・マスター構造）、DrawingML（テキストボックス・図形） |
+| **OASIS ODF 1.2**（OpenDocument Format） | .ods / .odt / .odp | テキストコンテンツ（`text:p`・`text:span`）、表構造（`table:table`・`table:table-cell`）、スタイル参照（取り消し線の `text-line-through-style` 判定） |
+| **BIFF8**（Excel Binary Interchange File Format） | .xls | calamine クレートに委託。セル値・共有文字列の取り出しのみ使用 |
+
+### 仕様由来の主要な処理パターン
+
+以下の処理は仕様書が規定するデータ構造に従っており、各節の根拠を記録する。
+
+- **xlsx 取り消し線判定**: `xl/styles.xml` の `<cellXfs>` → `fontId` → `<fonts>` の連鎖参照（ECMA-376 §18.8.10 / §18.8.23）
+- **xlsx 共有文字列**: セルの `t="s"` 属性時に `<v>` の値を共有文字列インデックスとして解決（ECMA-376 §18.3.1.96）
+- **docx ランテキスト**: `<w:r>` 内の `<w:rPr>/<w:strike>` によるテキスト単位の取り消し線判定（ECMA-376 §17.3.2.37）
+- **pptx スライド順**: `ppt/slides/slideN.xml` のファイル名の数値部分でソート。発表者ノート（`notesSlideM.xml`）はパート番号 `M` がスライド番号と一致しないため、対応スライドを rels 経由で逆引きする（詳細: 本ドキュメント「PPTX（pptx.rs）」）（ECMA-376 §19.2.1.33 / §19.2.1.34）
+- **ODF 脚注インライン**: `<text:note>` が `<text:p>` 内インライン要素として出現するため、外側段落のコンテキストを退避・復元（ODF 1.3 Part 3 §6.3.2）
+
+---
+
+## 主要な型・構造体
+
+### `AppState`（app.rs）
+
+UI フォーム入力・表示制御・ファイル保存通知のみを保持する。検索ライフサイクルは `search: SearchController` に委譲。
+
+| フィールド | 型 | 意味 |
+|-----------|---|------|
+| `search` | `SearchController` | 検索ライフサイクル全体（状態・進捗・結果）を委譲 |
+| `form` | `FormState` | 検索フォームの全入力値（永続化可能なスナップショット）。詳細は `session.rs` 参照 |
+| `drilldown_files` | `Vec<PathBuf>` | ドリルダウン対象ファイルリスト（空=通常検索）。結果ツールバーの「この N ファイルで再検索」が `cached_drilldown_files` から設定し、その場で再検索する（`start_drilldown_search`） |
+| `regex_error` | `Option<String>` | 正規表現のコンパイルエラー文言（`input_panel::regex_error_band` が表示） |
+| `input_error` | `Option<InputErrorField>` | 検索開始の検証で弾かれた欄（`Folder` / `Pattern`）。該当欄の枠を警告色にする。その欄を編集するか検索が始まるとクリア |
+| `view_mode` | `ViewMode` | 結果の表示形式の希望（`Grouped` が既定 / `List`）。実際に描く表示は `results_view::effective_view`（DP-SORT-10） |
+| `selected` | `Option<usize>` | 選択中のヒット（`results` のインデックス）。絞り込み・折りたたみで見えなくなっても保持し、新しい検索でクリア（DP-UI-6） |
+| `collapsed` / `collapsed_rev` | `HashSet<String>` / `u64` | 折りたたんだグループの `file_path`、およびその変更のたびに増やす版番号（第3段キャッシュのキー）。ランタイムのみ・新しい検索でクリア |
+| `sort_column` | `Option<ResultColumn>` | ソート列（`None`=ソートなし）。`app_logic.rs` の enum で、素の `usize` ではない。一覧表示のヘッダークリックだけが変える |
+| `sort_ascending` | `bool` | 選択列の昇順/降順。タイブレークキーは常に昇順（DP-SORT-3 参照） |
+| `ime_composing` | `bool` | IME 変換中フラグ（Enter 誤起動防止） |
+| `ime_committed_this_frame` | `bool` | IME 確定が今フレームで発生したフラグ |
+| `field_left_by_click_this_frame` / `field_left_by_click_last_frame` | `Option<egui::Id>` | 今 / 直前のフレームに、マウスの押下かクリックでフォーカスを失った入力欄（「IME 制御」参照） |
+| `skipped_tab` | `SkippedTab` | スキップ一覧ポップオーバーのタブの記憶（⚠ エラー / 📁 対象外）。開閉は egui が持つので開閉フラグは無い |
+| `search_elapsed_secs` | `Option<f64>` | 検索にかかった秒数（完了・中断の時点で確定）。結果ツールバーの表示用 |
+| `result_filename_filter` | `String` | 結果のファイル名絞り込み文字列（結果ツールバーの欄） |
+| `open_path` / `open_office` | `fn` ポインタ | ファイル・フォルダ／Office を開く処理。テストが記録用の関数に差し替える（`test_support`） |
+| `csv_inbox` | `egui_inbox::UiInbox<CsvResult>` | CSV 保存スレッドからの通知チャネル（成功/エラー/条件保存）。旧 `Arc<Mutex>` 2本を統合 |
+| `toasts` | `egui_notify::Toasts` | トースト通知ウィジェット（CSV保存成功・エラー、条件保存結果など） |
+| `office_opener` | `OfficeOpener` | Excel/PowerPoint 起動ヘルパー（起動時に初期化済み） |
+| `background_mode` | `bool` | バックグラウンドモード（CPU優先度低下）。毎起動 true・セッション保存なし |
+| `cached_sort_key` | `Option<SortOrderKey>` | 第1段（並べ替え）のキャッシュキー。ランタイムのみ・セッション保存なし |
+| `cached_sorted_order` | `Vec<usize>` | 第1段: 全結果をソートした並び順（絞り込み前） |
+| `cached_filter_key` | `Option<FilterOrderKey>` | 第2段（絞り込み）のキャッシュキー。`SortOrderKey` を構造として含む |
+| `cached_filtered_indices` | `Vec<usize>` | キャッシュ済みフィルタ済みインデックス列。キーが変化したフレームのみ再計算 |
+| `cached_drilldown_files` | `Vec<PathBuf>` | フィルタ変化時のみ再計算するドリルダウン対象ファイルセット。ランタイムのみ・セッション保存なし |
+| `cached_group_key` / `cached_rows` | `Option<GroupCacheKey>` / `Vec<ResultRow>` | 第3段: ファイル別表示の行（見出し行とヒット行）とそのキャッシュキー。ファイル別で描くときだけ計算し、一覧では空に戻す（DP-SORT-10）。ランタイムのみ |
+
+条件チップの開閉状態を表すフィールドは無い。「詳細設定」を折りたたみで開閉する仕組み
+（旧 `FormState::show_advanced`）は廃止した（DP-SESSION-3）。
+
+### `SearchController`（search_controller.rs）
+
+egui に非依存の検索ライフサイクル管理層。単体テスト可能（`tests/integration/search_controller.rs`）。
+
+| フィールド/メソッド | 意味 |
+|-------------------|------|
+| `results` | 表示中の検索結果（絞り込み前） |
+| `is_running()` | バックグラウンド検索実行中かどうか |
+| `start(criteria)` | バックグラウンド検索を開始（新 cancel_flag 生成・チャネル作成・スレッド起動） |
+| `cancel()` | cancel_flag を true に + is_searching = false（status_message は AppState 側でセット） |
+| `poll()` | try_recv() でメッセージ回収・内部状態更新（results に蓄積） |
+| `reset()` | 次の検索に備えて結果・進捗をクリア（is_searching/cancel_flag は start() が管理） |
+| `current_file` | 処理中ファイルの生パス（shorten_path は UI 側で呼ぶ） |
+| `skipped_files` / `not_target_files` | エラー・対象外ファイル一覧 |
+| `status_message` | 現在のステータス文字列（エラー・完了メッセージ含む） |
+| `summary()` | 結果ツールバー用の集計（`SearchSummary`: 総ヒット・ファイル数・形式別内訳・スキップ数・`term_hits`）。`results` から毎回導出する |
+| `term_hits`（`SearchSummary`） | 検索パターンが `;` 区切りで 2 語以上のとき、語ごとの「その語を `matched_terms` に含む結果行数」（語の入力順、0 件の語も含む）。1 語以下では空。語一覧は `start()` が `matcher::split_search_terms` で保持する（searcher と同じ関数・同じ入力なので `TermPattern.text` と同一文字列。DP-SEARCH-1） |
+| `full_text_markup(r)` | 詳細ペインの全文に、直近の `start()` で保存した主検索パターン（`searcher::main_search_patterns`）で印を付ける。PDF かどうかは `parser_registry::format_of` で選ぶ（DP-UI-7） |
+| `was_cancelled()` | 直近の検索がキャンセルされたか（cancel_flag を読む。`start()` で新しいフラグに差し替わる） |
+
+### `SearchCriteria`（criteria.rs）
+
+検索実行時にバックグラウンドスレッドへクローンして渡す全条件。
+`restrict_to_files` のみ `#[serde(skip)]` — ドリルダウン専用、JSON 保存対象外。
+
+**データ契約**: `search_pattern` / `exclude_pattern` / `file_not_contains` は常に**生の入力値**（エスケープなし）を格納する。エスケープ・正規化は `matcher::build_pattern`（`use_regex=false` 時に normalize → `regex::escape` → compile）が内部で担う。`app.rs` でエスケープしてから格納してはならない。
+
+**`exclude_pattern` vs `file_not_contains`**: `exclude_pattern` は**行レベル除外**（マッチした個々のセル・段落を除去）、`file_not_contains` は**ファイルレベル除外**（パターンにヒットするファイルの全結果を破棄）。用途: `exclude_pattern` は「同じ行にワードBを含む結果を非表示」、`file_not_contains` は「ワードBをどこかに含むファイルを結果から除外」。
+
+### `MatchResult`（result.rs）
+
+| フィールド | 意味 |
+|-----------|------|
+| `file_path` | 絶対パス（CSV 出力・ファイルオープン用） |
+| `file_name` | 検索ルートからの相対パス（テーブル表示用）※ searcher.rs が書き換える |
+| `sheet_or_section` | シート名 / "本文" / "スライドN" / "スライドNノート" / "スライドNコメント" / "スライドマスター" / "レイアウト" / "ノートマスター" / "配布資料マスター" / "マスター" / "テキストボックス" / "コメント" / "脚注" / "文末脚注" / "ページN" / "-" |
+| `location` | セル参照 / 段落番号 / 行番号 など |
+| `item_type` | `ItemType` enum（`src/result.rs`）。`as_str()` で CSV 出力・UI 表示用日本語文字列を返す。主な variant: `Cell` / `Paragraph` / `Comment` / `TextLine` / `Footer` / `Header` / `HeaderFooter` / `TableCell` / `TextBox` / `Footnote` / `Endnote` / `RevisionDeleted` / `Text` / `Note` / `Chart` / `Property` / `SheetName` / `PdfContent` / `Diagram`（SmartArt） / `NamedRange`（名前付き範囲） / `DataValidation`（入力規則） / `FieldCode`（フィールドコード、HYPERLINK/XE のみ） / `ShapeName`（図形名、xlsx/docx/pptx の `cNvPr`/`docPr` の `name` 属性） |
+| `highlighted` | マッチ箇所を「\x01...\x02」で囲んだ内部文字列（画面表示時にハイライトスパンへ、CSV出力時に【...】へ変換） |
+| `full_value` | マッチした元テキスト全体（CSV 出力用） |
+| `matched_terms` | A2（複数キーワード一括検索）: `;` 区切りで指定した語のうちこの行にヒットした語の `Vec<String>`（入力順）。表示・ソート・CSV 用の `"; "` 連結文字列は `matched_terms_label()` に一本化。各パーサーは `Vec::new()` で初期化するのみで、値の計算は `searcher.rs::search_file`（`compute_matched_terms`）だけが行う（DP-SEARCH-1） |
+
+### `SearchMsg`（searcher.rs）
+
+```
+Result(MatchResult)          — 結果1件
+Progress(usize, usize)       — (完了ファイル数, 総ファイル数)
+CurrentFile(String)          — 現在処理中のファイルパス
+Skipped(String, String)      — スキップ: (パス, 理由)（パースエラー等）
+NotTarget(String, String)    — 対象外: (パス, 理由)（バイナリ拡張子・内容検出・対象外拡張子）
+Done                         — 検索完了
+Error(String)                — エラー通知（Done の前後に来る）
+```
+
+---
+
+## パーサー内部フロー
+
+### 呼び出しルーティング（parser_registry.rs）
+
+```
+searcher.rs::search_file()
+  → parser_registry::dispatch(ext, path, criteria, patterns: &PatternSet)
+       → all_parsers() を線形スキャン → FileSearcher::extensions() で一致を探す
+       一致した場合: parser.format() == Pdf なら patterns.pdf、それ以外は patterns.general を
+                     FileSearcher::search_with_warnings() に渡す（既定は search() を呼んで警告なし。
+                     各パーサーの search_*_file() に委譲。PDF だけ警告を返す。DP-PDF-4・DP-PDF-5）
+       ※ searcher.rs が使うのは dispatch_with_warnings()。dispatch() は警告を捨てるラッパー
+       一致しなかった場合: binary_or_text_fallback()（patterns.general を使う）
+         → head_looks_binary()（先頭512バイト。DP-PARSER-12）
+             先頭が UTF-16 BOM（UTF-32LE BOM `FF FE 00 00` を除く） → text::search_text_file()
+             NULLバイトあり                                        → Binary（対象外）
+             NULLバイトなし                                        → text::search_text_file()
+
+登録パーサー（all_parsers() 配列順）:
+  ExcelXlsxParser  → .xlsx/.xlsm/.xltx/.xltm      → excel::xlsx::search_xlsx_file()
+  ExcelXlsParser   → .xls                          → excel::xls::search_xls_file()
+  DocxParser       → .docx/.docm/.dotx/.dotm       → word::docx::search_docx_file()
+  DocParser        → .doc                          → word::doc::search_doc_file()   ← stub (空結果)
+  OdtParser        → .odt                          → odf::odt::search_odt_file()
+  OdsParser        → .ods                          → odf::ods::search_ods_file()
+  OdpParser        → .odp                          → odf::odp::search_odp_file()
+  PptxParser       → .pptx/.ppsx/.pptm/.ppsm/.potx/.potm → powerpoint::pptx::search_pptx_file()
+  PptParser        → .ppt                          → powerpoint::ppt::search_ppt_file() ← stub (空結果)
+  PdfParser        → .pdf                          → pdf::search_pdf_file()
+  TextParser       → .txt/.md/.markdown/.log/.csv  → text::search_text_file()
+
+  ※ 拡張子の定義は各パーサーの extensions() が単一の真実源。
+     FileFormat の分類は FileSearcher::format() から parser_registry::format_of() が導出する。
+```
+
+### XLSX（xlsx.rs + xlsx_xml.rs）
+
+```
+search_xlsx(path)
+  → zip::ZipArchive を開く（各パートは zip_util 経由で読む。パーサー側での
+    by_name / by_index の直読みは無く、src/ で呼ぶのは zip_util.rs 自身だけ。
+    S-2 / DP-PARSER-11）
+    ※ xl/sharedStrings.xml だけは read_zip_entry ではなく read_zip_entry_result を使う。
+      不在（Ok(None)）は「文字列セルなし xlsx」で正常なので空で続行し、存在した
+      うえでの失敗（Err）は共有文字列が欠けて検索ヒットが静かに漏れるため中断する。
+      Option ではこの2つを区別できない（None でスキップするか Err に変換するかは
+      呼び出し側の方針であって read_zip_entry の性質ではない。read_zip_entry を使う
+      xl/workbook.xml も None を Err にしている）
+  → xl/workbook.xml → シート名リスト取得
+      [include_formulas=true のとき] <definedNames> → parse_defined_names() → ItemType::NamedRange
+          （sheet_or_section: ローカル名ならその参照先シート名、ブック全体スコープなら "(ブック全体)"、location: 参照範囲文字列）
+  → xl/sharedStrings.xml → 共有文字列テーブル構築（ふりがな `<rPh>` は除外）
+  → xl/styles.xml → 取り消し線スタイルインデックス収集（skip_strikethrough のとき）
+  → xl/styles.xml → parse_date_xf_indices()（常に）、xl/workbook.xml → parse_date1904()
+  → 各シート xl/worksheets/sheetN.xml:
+      セル値 parse_sheet_cells_with_dates() → 取り消し線スキップ判定
+        → date_text::cell_texts()（日付の書式の数値セルは日付の書き方の候補。DP-PARSER-14）
+        → date_text::first_match() → MatchResult
+        （inlineStr `<is>` 配下のふりがな `<rPh>` は sharedStrings と同様に除外）
+      ハイパーリンク除外
+      コメント xl/comments/commentN.xml
+      図形テキスト xl/drawings/drawingN.xml
+        図形の代替テキスト（<xdr:cNvPr descr="...">）→ collect_attr_values() → ItemType::AltText（location: "図形(代替テキスト)"）
+        図形名（<xdr:cNvPr name="...">）→ collect_attr_values() → ItemType::ShapeName（location: "図形"）
+      シート rels の Target に "tables/table" を含む → xl/tables/tableN.xml → parse_table_name() → ItemType::TableName（location: "(テーブル名)"）
+      シート rels の Target に "slicers/slicer" を含む → xl/slicers/slicerN.xml → parse_slicer_names() → ItemType::Slicer（location: "(スライサー名)"）
+      [include_formulas=true のとき]
+        セル数式 <f> → parse_cell_formulas() → ItemType::Formula
+        条件付き書式 <conditionalFormatting> → parse_conditional_formats() → ItemType::ConditionalFormat
+        入力規則 <dataValidation> → parse_data_validations() → ItemType::DataValidation（location: sqref。数式（`<formula1>`等）を持つ要素のみ対象）
+  → ヘッダー/フッター xl/worksheets/sheetN.xml 内 <headerFooter>
+      oddHeader / oddFooter / evenHeader / evenFooter / firstHeader / firstFooter
+      → split_hf_sections()（書式コードを除き左・中央・右に分割）→ 区画ごとに ItemType::HeaderFooter
+        （location: "ヘッダー(左)" / "フッター(偶数ページ・中央)" 等。DP-XLSX-5）
+  → docProps/{core,custom,app}.xml → read_doc_props()
+      → タイトル/サブジェクト/作成者/キーワード/説明・カスタムプロパティ（ユーザー定義）・会社名/管理者
+      ※ 実装では本文より先に処理する。3パートの連結順は DP-PARSER-10
+```
+
+### DOCX（docx.rs）
+
+```
+search_docx(path)
+  → word/document.xml → 本文段落・表セル
+      図形の代替テキスト（<wp:docPr descr="...">）→ collect_attr_values() → ItemType::AltText（location: "図形(代替テキスト)"）
+      図形名（<wp:docPr name="...">）→ collect_attr_values() → ItemType::ShapeName（location: "図形"）
+      ※ docx は `docPr`（外側のDrawing要素）のみ対象。内側の `pic:cNvPr` は対象外（同一図形で descr/name が重複しうるため二重ヒット回避。xlsx/pptx は逆に `cNvPr` のみが descr/name を持つため対称的に正しい）
+  → word/header*.xml, footer*.xml → H&F
+  → word/comments.xml → コメント
+  → word/footnotes.xml → 脚注（表セルも extract_table_cells() で ItemType::TableCell として配線）
+  → word/endnotes.xml → 文末脚注（同上）
+  → word/glossary/document.xml → 文書パーツ（ビルディングブロック）
+      本文と同一スキーマとして extract_paragraphs()/extract_table_cells() を再利用 → ItemType::BuildingBlock（location: "文書パーツ[N]" / "文書パーツ/表N[行R列C]"）
+  → word/document.xml <w:instrText> → extract_field_code_texts() → ItemType::FieldCode（location: "フィールドコード"）
+      HYPERLINK/XE のみ対象。TOC/PAGEREF/SEQ/REF 等の構造用フィールドコードは対象外
+      （実データ調査（fixture 29件・instrText 861件）で無価値なノイズと確認済み。
+      tests/integration/gif_realworld.rs::gif_smoke_docx_pagerefs_are_not_indexed_as_field_code で実fixture回帰検知）
+      ※ word/document.xml の本文のみ走査（ヘッダー/フッターは対象外。コスト抑制のための意図的な非対応）
+      ※ RunFilter（隠し文字/取り消し線スキップ）は適用されない。extract_tracked_deletions と同じ既存パターン
+      ※ Word の編集履歴により複数 run に分割された instrText（例: URL が run 途中で分割）は、
+        各 run を独立に解析するため閉じ引用符が同一 run 内に無いと抽出漏れになる（既知の制限。クラッシュはしない）
+  → word/document.xml.rels（word/_rels/document.xml.rels）を解決し、rels の Target を走査:
+      Target に "chart" を含む → word/charts/chartN.xml → extract_chart_texts() → ItemType::Chart（location: "グラフ"）
+      Target に "diagrams/data" を含む → word/diagrams/dataN.xml → extract_diagram_texts() → ItemType::Diagram（location: "図表"、SmartArt）
+      ※ S-5: normalize_zip_path() 後のパスが "word/" 始まりでない場合は拒否（docs/SECURITY.md 参照）
+      ※ グラフの rels 構造（document.xml.rels に直接 chart 関係）は合成フィクスチャでのみ検証済み。実際に Word で作成したグラフ入り docx での確認は未実施（SmartArt は tests/integration/gif_realworld.rs の gif_smoke_pptx_smartart_is_searchable / gif_smoke_docx_smartart_is_searchable で実ファイル確認済み）
+  → docProps/{core,custom,app}.xml → read_doc_props()
+      → タイトル/サブジェクト/作成者/キーワード/説明・カスタムプロパティ（ユーザー定義）・会社名/管理者
+      ※ 実装では本文より先に処理する。3パートの連結順は DP-PARSER-10
+  ※ テキストボックス: <mc:AlternateContent> 内 <w:txbxContent>
+  ※ 隠し文字（<w:vanish>）: RunFilter.exclude_hidden が真のとき run 単位で除外（WmlRunState が判定）。
+    コメント（extract_comments）・変更履歴の削除テキスト（extract_tracked_deletions）は対象外（意図的な非対応）
+  ※ extract_paragraphs() は <w:tbl> 内の <w:p> を段落として扱わない（in_table カウンタで判定）。
+    表セルは extract_table_cells() が別途担当するため、本文/H&F/脚注/文末脚注/グロッサリーの
+    全呼び出し箇所で両関数を対で呼ぶ（片方だけ呼ぶとテーブル内容が欠落する）。
+    extract_table_cells() 側は <w:tbl> のネスト（表の中の表）を frames（TableCellFrame の
+    スタック）で追跡し、ネスト表に入る前の外側セルの状態（in_row/row_idx/col_idx/in_cell/cell_buf）
+    を退避・復元する。これによりネストしたテーブルを含むセルでも、ネスト前後の外側テキストが
+    失われない（frames がない場合、ネスト表の開始/終了で外側セルの蓄積が破棄・未 push になる）。
+  ※ w:moveFrom/w:moveTo（変更履歴の移動）は通常の <w:t>（<w:delText> ではない）を使うため、
+    特別扱いなしに extract_paragraphs() で拾われる。移動元・移動先の両方に同じテキストが
+    出現するため、検索結果には同じ移動文が2箇所（移動元段落・移動先段落）でヒットする
+    （Word 自体が変更履歴表示時に両方表示する挙動と一致するため意図的に変更していない）。
+```
+
+### PPTX（pptx.rs）
+
+```
+search_pptx(path)
+  → ppt/presentation.xml → <p:sectionLst>/<p:section> の name 属性 → collect_attr_values() → ItemType::SectionName（sheet_or_section: "プレゼンテーション", location: "セクション名"）
+  → ppt/slides/slideN.xml → スライド本文（ファイル名の番号順ソート）
+      exclude_hidden=true のとき <p:sld show="0"|"false"> のスライドを除外（is_slide_hidden()）
+      除外したスライド番号を hidden_slides に記録
+      図形の代替テキスト（<p:cNvPr descr="...">）→ collect_attr_values() → ItemType::AltText（location: "図形(代替テキスト)"）
+      図形名（<p:cNvPr name="...">）→ collect_attr_values() → ItemType::ShapeName（location: "図形"）
+      → 各スライドの rels（ppt/slides/_rels/slideN.xml.rels）の Target を走査（既存のグラフ配線を拡張）:
+          Target に "chart" を含む → extract_chart_texts() → ItemType::Chart（location: "グラフ"）
+          Target に "diagrams/data" を含む → extract_diagram_texts() → ItemType::Diagram（location: "図表"、SmartArt）
+          Target に "comment" を含む → extract_pptx_comment_texts() → ItemType::Comment（location: "コメント"）
+              レガシー形式（ppt/comments/commentN.xml、`<p:text>`）・モダン/365スレッド形式
+              （ppt/commentThreads/commentN.xml、`<txBody>` 内 `<a:t>`、返信 `<p188:replyLst>` を含む）の
+              両方に対応。両形式ともタグ名 "text"/"t" を無条件に両方試す実装のため、rels Target の
+              部分一致（"comment"）だけで形式を判別しておらず、relationship Type URI も参照していない
+              （2形式のどちらであっても同一関数が両対応する設計）
+              ※ パート名（ppt/comments/, ppt/commentThreads/）は MS-PPTX 仕様に基づく実装であり、
+                実際に Office で作成したコメント付き pptx での検証は未実施（詳細: docs/KNOWN_LIMITATIONS.md）
+          ※ S-5: normalize_zip_path() 後のパスが "ppt/" 始まりでない場合は拒否（docs/SECURITY.md 参照）
+  → ppt/notesSlides/notesSlideN.xml → 発表者ノート
+      notesSlideN.xml の N は「N番目に作成されたノートパート」の番号でありスライド番号ではない
+      （OOXML ではパート名は不透明）。対応スライドは notesSlideN.xml.rels の
+      slides/slide への Target を逆引きして解決する（rels 欠損時のみファイル名の N にフォールバック）。
+      結果の順序はノートパートの番号順であり、対応スライドの番号順とは限らない。
+      hidden_slides に含まれる（＝対応スライドが非表示の）ノートも除外する
+  → ppt/slideLayouts/slideLayoutN.xml → スライドレイアウト
+  → ppt/slideMasters/slideMasterN.xml → スライドマスター
+  → ppt/notesMasters/notesMasterN.xml → ノートマスター
+  → ppt/handoutMasters/handoutMasterN.xml → 配布資料マスター
+  → docProps/{core,custom,app}.xml → read_doc_props()
+      → タイトル/サブジェクト/作成者/キーワード/説明・カスタムプロパティ（ユーザー定義）・会社名/管理者
+      ※ 実装では本文より先に処理する。3パートの連結順は DP-PARSER-10
+```
+
+### テキスト/エンコーディング（text.rs）
+
+```
+search_text(path)
+  → ファイル全体読み込み (bytes)
+  → UTF-16 BOM 手動判定 (FF FE / FE FF)
+  → それ以外: chardetng::EncodingDetector で推定
+  → encoding_rs でデコード
+  → 行単位で matcher に渡す
+```
+
+### ODF（odf/）
+
+```
+search_odt_file(path)        search_ods_file(path)         search_odp_file(path)
+  → content.xml 解析           → content.xml 解析             → content.xml 解析
+    本文段落                     シートのセル（A1記法）             <draw:page> 要素ごとに
+    表セル（行R列C形式）           コメント                          presentation:visibility="hidden"
+    テキストボックス               非表示シート/行/列スキップ           を確認 → 非表示スライドスキップ
+    コメント・脚注/文末脚注         取り消し線スキップ                  スライド本文・ノート・コメント
+    取り消し線スキップ                                             → styles.xml 解析
+    隠しセクション/隠し段落/                                          マスタースライド
+    隠しテキストフィールドスキップ
+  ※ 脚注/文末脚注は <text:p> 内インライン → 外側段落コンテキスト退避/復元
+  ※ 隠しセクション: <text:section text:display="none"> を hidden_section_stack（Vec<bool>）で
+    入れ子追跡。exclude_hidden=true のとき、スタックに true が1つでもあれば配下のテキストを
+    strike_depth と同じ仕組みで抑制する（odt.rs のみ。ods/odp には該当概念なし）
+  ※ 隠し段落: <text:hidden-paragraph> は ODF 仕様上、段落レベル要素ではなく
+    段落に埋め込まれるインラインフィールド（正しい構造: <text:p><text:hidden-paragraph
+    text:is-hidden="true"/>本文</text:p>）。段落開始トリガーとしては扱わず、
+    Start/Empty いずれのイベントでも「現在開いている外側段落」（outer.depth > 0）に対して
+    exclude_hidden=true かつ text:is-hidden="true" のとき hidden_para_suppressed フラグを立て、
+    段落終了時に push_if_match を抑制するかどうかに使う。text:condition（条件式）自体は評価しない。
+    text:is-hidden はアプリが保存時に条件式を評価した結果のキャッシュ値であり、
+    属性が無ければ非表示と判断しない（安全側デフォルト。実際の LibreOffice 出力で
+    text:is-hidden が付与されるかどうかは未検証、詳細: docs/KNOWN_LIMITATIONS.md）。
+  ※ 隠しテキストフィールド: <text:hidden-text> は ODF 仕様（§7.7.4）上、hidden-paragraph とは
+    異なり <text:span> と同様に開始/終了タグで囲まれた文字データ内容を持つインライン要素
+    （"has character data content"。text:string-value 属性は条件が偽のときの表示テキストを
+    任意に上書きするだけで、主な格納場所ではない。ODF 1.2/1.3 仕様書で直接確認済み）。
+    hidden_text_skip_depth（u32）で Start/End を対称にカウントし、exclude_hidden=true かつ
+    text:is-hidden="true" の間だけ on_text/on_empty での取り込みを止める。hidden-paragraph と
+    異なり段落全体ではなくインラインの一部だけを隠す。属性が無ければ非表示と判断しない点、
+    text:condition を評価しない点は hidden-paragraph と同じ。text:string-value は未使用
+    （インデックス対象は要素の文字データ内容のみ）
+  → styles.xml → collect_strike_styles()  ← 共通ユーティリティ（mod.rs）
+  ※ 3形式とも ZIP を開く→content.xml/styles.xml 読み出し→取り消し線スタイル収集→
+    結果へのパス埋め込み までは search_odf_file()（mod.rs）が担い、各 search_od?_file() は
+    形式別の解析クロージャを渡すだけ（DP-XML-7）
+  col_to_label(): 列番号 → A1記法（ODS 用。col 1→"A", 26→"Z", 27→"AA"）
+```
+
+### ZIP セキュリティヘルパー（zip_util.rs）
+
+ZIP まわりの防御は **2つの独立した関数**が担う。片方は ZIP エントリの中身を、
+もう片方は rels の Target パス文字列を対象にしており、責務は重ならない。
+
+```
+read_zip_entry_result(archive, name) -> Result<Option<String>, String>  ← ZIP エントリを読む
+  → エントリが存在しない                       → Ok(None)
+  → ヘッダー宣言の展開後サイズ > 50MB          → Err (S-2 の1段目)
+  → take(50MB + 1) で読み、長さが 50MB 超      → Err (S-2 の2段目＝二重防御)
+  → 読めた場合のみ Ok(Some(String))（メモリ上）を返す
+
+read_zip_entry(archive, name) -> Option<String>   ← 上の薄いラッパー
+  → 失敗理由を区別しない呼び出し側向け（Err も不在も None に潰す）
+
+normalize_zip_path(rels_path, target) -> String   ← ZIP 内パス文字列を正規化する
+  → ".." は components が空でないときだけ pop する (S-1)
+  → 結果が ZIP ルートより上に出ることはない
+```
+
+`normalize_zip_path()` が扱うのは **ZIP アーカイブ内のパス文字列**であって、
+ファイルシステムのパスではない。**パート読み出しに使う**呼び出し元（xlsx / docx / pptx
+の rels 解決）は、正規化した結果をさらに期待ディレクトリ配下かどうかで弾く（S-5）。
+例外は `pptx.rs` のスライド番号抽出で、正規化結果を ZIP 読み出しに渡さない
+（`slide_number()` に渡すだけ）ためガードを持たない。
+
+**シンボリックリンクの検査は無い（設計上の帰結であって漏れではない）。** ZIP エントリを
+ファイルシステムへ展開する処理が存在しないため、リンクを辿る経路自体が無い
+（`read_zip_entry` は `read_to_end` + `String::from_utf8` でメモリに読むだけ。**ZIP エントリ名を出力先パスに
+使ってファイルを作る処理はどこにも無い** ── `result.rs` の CSV 保存も `session.rs` の
+セッション保存も、出力先は利用者が選んだパスである。ここで数えているのは OfficeGrep
+自身のコードによる書き出しだけで、eframe の `persistence` フィーチャ（`Cargo.toml` で
+有効）が eframe/egui 側で行う状態永続化は含まない）。
+
+### 対応コンテンツ早見表
+
+| フォーマット | 本文 | H&F | コメント | 図形 | グラフ | SmartArt | 注釈 | 数式(opt) |
+|------------|:---:|:---:|:-------:|:---:|:---:|:---:|:---:|:--------:|
+| .xlsx | ✓ | ✓ | ✓ | ✓ | ✓ | — | — | ✓ |
+| .xls | ✓ | — | — | — | — | — | — | — |
+| .ods | ✓ | — | ✓ | — | — | — | — | — |
+| .docx | ✓ | ✓ | ✓ | ✓(TB) | ✓ | ✓ | ✓(脚注) | — |
+| .doc | stub | — | — | — | — | — | — | — |
+| .odt | ✓ | — | ✓ | ✓(TB) | — | — | ✓(脚注) | — |
+| .pptx | ✓ | ✓(master) | ✓ | ✓ | ✓ | ✓ | ✓(notes) | — |
+| .ppt | stub | — | — | — | — | — | — | — |
+| .odp | ✓ | ✓(master) | ✓ | — | — | — | ✓(notes) | — |
+| .pdf | text-only | — | — | — | — | — | — | — |
+| .txt等 | ✓ | — | — | — | — | — | — | — |
+
+※ 図形 `✓(TB)` はテキストボックス（`<w:txbxContent>` / ODF `<draw:text-box>`）のみ対応（図形全般ではない）。.pptx はスライド本文抽出がテキストを持つ図形を区別せず一律に拾うため注釈なし。
+※ .xlsx の 数式(opt) 列には数式・条件付き書式に加え、名前付き範囲（`ItemType::NamedRange`）・入力規則（`ItemType::DataValidation`）を含む（いずれも `include_formulas` オプション ON が前提）。
+※ .xlsx の 本文 列にふりがな（`<rPh>`）は含まない（意図的な除外。判断根拠: DP-XLSX-4）。
+※ .docx の 本文 列にはフィールドコード（`ItemType::FieldCode`、HYPERLINK/XE のみ）を含む。
+※ .pptx の コメント `✓` はレガシー・モダン/365スレッド両形式に対応（詳細: 「PPTX（pptx.rs）」）。実 Office ファイルでの検証状況は `docs/KNOWN_LIMITATIONS.md` 参照。
+※ .xlsx / .docx / .pptx の 図形 列には、代替テキスト（`ItemType::AltText`）に加え図形名（`ItemType::ShapeName`、`cNvPr`/`docPr` の `name` 属性）を含む。ODF（.odt/.ods/.odp）は対象外。
+
+---
+
+## データフロー
+
+```
+ユーザー操作（「▶ 検索」ボタン / 入力欄の Enter キー / 「この N ファイルで再検索」）
+  └─ AppState::start_search()
+       ├─ AtomicBool をリセット
+       ├─ mpsc::channel を新規作成
+       └─ start_search(criteria, sender, cancel) でバックグラウンドスレッド起動
+
+バックグラウンドスレッド（searcher.rs）
+  ├─ WalkDir（走査エラーは Skipped、リンクは追跡せず NotTarget: DP-PARSER-13）→ 拡張子フィルタ（3層）→ サイズフィルタ（S-6。超過した未知拡張子は先頭でバイナリ判定: DP-PARSER-12）→ グロブフィルタ（S-7）
+  │   拡張子フィルタ3層: ①既知Office→収集 ②BINARY_EXTS→「対象外」スキップ ③未知+target_text→収集（NULL判定は後段）
+  ├─ .doc/.ppt を seq_files、それ以外を other_files に分離
+  ├─ other_files: rayon par_iter → search_file_with_timeout()
+  └─ seq_files: 逐次ループ → search_file_with_timeout()
+       各ファイルごと: CurrentFile → [Result...] または Skipped → Progress
+       完了時: Done
+
+eframe::App::update() 毎フレーム
+  └─ AppState::poll_receiver()
+       ├─ SearchController::poll() に委譲（SearchMsg 処理・results 蓄積）
+       ├─ search_done 後に完了ステータスメッセージを組み立て
+       └─ csv_inbox.read(ui) で CSV 保存通知を回収 → toasts でトースト表示
+
+結果操作
+  ├─ 並べ替え（sort_column）→ dirty flag キャッシュ第1段（cached_sort_key）→ cached_sorted_order
+  ├─ 絞り込み（result_filename_filter）→ dirty flag キャッシュ第2段（cached_filter_key）→ cached_filtered_indices
+  │   ※ 二段に分ける理由は DP-SORT-5 参照
+  │   → ファイル別表示のときだけ第3段（cached_group_key → cached_rows）: DP-SORT-10
+  │   → egui_table の仮想スクロールで全件を連続描画（ページ送りなし）
+  ├─ ドリルダウン: drilldown_files にファイルリストをセット → その場で再検索（start_drilldown_search）
+  ├─ 検索結果保存: save_results_to_folder() を別スレッドで実行、egui_inbox::Sender<CsvResult> で結果通知
+  │   results.csv + skipped.csv（スキップあり時） + 条件 JSON を同一フォルダに出力
+  └─ 条件保存: save_session() / load_session()（FormState ↔ JSON）
+```
+
+---
+
+## 非同期処理の仕組み
+
+- **スレッド構成**: UI スレッド + 検索バックグラウンドスレッド（1本）。タイムアウト有効時はさらにファイルごとにワーカースレッドを追加生成。
+- **チャネル**: `mpsc::channel`。バックグラウンドは `tx.send()` を逐次呼び出し（Rayon 内から並列送信）。
+- **ポーリング**: `update()` 冒頭で `try_recv()` をノンブロッキングに呼ぶ。
+- **中断**: `cancel_flag: Arc<AtomicBool>` を `true` にセット。searcher は `Ordering::Relaxed` でポーリングしてリターン。中断後も取得済みの結果は `results` に保持される。
+- **タイムアウト**: `search_file_with_timeout()` が `run_with_bounded_timeout()`（ワーカースレッド + `recv_timeout`）で実装。タイムアウト時はスレッドを放棄（join しない）。放棄されたスレッドはプロセス全体で共有する `static LEAKED_TIMEOUT_THREAD_COUNT`（`AtomicUsize`）でカウントされ、`MAX_LEAKED_TIMEOUT_THREADS`（既定 64、仮値）に達している間は新規スレッドを生成せず呼び出し元スレッドで同期実行する（結果は失われないが、その呼び出しはタイムアウト保護を受けない）。カウンタの解放は spawn したスレッド内の `Drop` ガードで行うため、スレッドが実際に終了するまで枠は空かない。応答しないファイル I/O・外部クレート（`pdf_oxide`/`calamine`）の異常系が連続しても OS スレッドが際限なく増え続けないためのセーフティネット（詳細: `docs/KNOWN_LIMITATIONS.md`「タイムアウト時にスレッドが残留する可能性がある」）。
+- **`file_not_contains` の第2パス**: `search_file()` 内で主検索が非空のときのみ実行する。`;` 区切りの N パターンは `matcher::build_combined_pattern()` が `(?:pat1)|(?:pat2)|...` の形で 1 本の正規表現に結合し、`dispatch()` の再呼び出しは N によらず常に 1 回になる（旧実装はパターンごとに `dispatch()` を再呼び出しし、N パターン指定時は主検索+最大N回のパース呼び出しが発生していた）。結合にあたっては次の制約が効く。
+  - 各パターンは個別に `matcher::build_pattern()` で検証してから結合するため、無効な正規表現に対するエラーメッセージの帰属（どのパターンが原因かの粒度）は変わらない
+  - パターン長上限（`docs/SECURITY.md` S-4、1000文字）は「パターン1本ごと」にのみ適用し、結合後の文字列には再適用しない（N パターンで人為的に超過させないため）
+  - DFAサイズ上限（`docs/SECURITY.md` S-4）は結合前の各パターンに加えて「結合後の1本」に対しても適用される（個々のパターンが上限内でも、合計すると上限超過でエラーになりうる）
+  - `use_regex=true` で複数パターンに同名の名前付きキャプチャグループ（例: `(?P<x>a);(?P<x>b)`）を指定した場合、個別コンパイル時は問題なくても結合後は名前重複でコンパイルエラーになる
+
+  `exclude_pattern`（行レベル除外）は結合の対象外で独立して動作し、`exclude_pattern` でフィルター済みの行も第2パスの判定対象に含まれる（第2パスは生の `dispatch()` 結果を使う）。PDF は主検索・第2パスとも `parser_registry::PatternSet`（`general` + `pdf`）経由で渡され、`pdf_fuzzy_whitespace` 有効時は `pdf` 側に `matcher::build_combined_fuzzy_pdf_pattern()` の結果が乗る（DP-PDF-5 対応、詳細は同 DP 参照）。
+
+---
+
+## UI 構造
+
+```
+eframe::App::ui(ui, frame)  [app.rs]  ※ egui 0.34: update→ui に移行
+  └─ draw_app(ui, state)   ※ eframe::Frame に public コンストラクタが無く
+                              テストから駆動できないため本体を分離している
+       ├─ text_edit_focused_at_frame_start の記録（結果テーブルのキー操作用。DP-UI-8。enforce_min_window_size の直後）
+       ├─ poll_receiver()             [毎フレーム: SearchMsg 回収]
+       ├─ Esc キー: 検索中断 / IME イベント処理（ime_composing・ime_committed_this_frame）
+       │
+       ├─ Panel::top("input_panel_v2")  ※ min_size / max_size を付けない（内容の高さに追従）
+       │      ※ パネル直下に ScrollArea は置かない（下記「永続化される UI 状態に注意」）
+       │   └─ input_panel::show()                     [input_panel.rs]
+       │        ├─ folder_row()      📁 TextEdit: 検索フォルダ / Button: 参照... [rfd] / ☰ メニュー
+       │        │                    （フォルダ変更時にドリルダウン自動クリア・input_error の枠）
+       │        ├─ menu()            ☰: 結果を保存（CSV＋条件）… / 条件を保存 / 条件を読み込み / テーマ切替
+       │        ├─ pattern_row()     🔍 TextEdit: 検索パターン [Enter検索。検索中は起動しない]
+       │        │                    / `.*` 正規表現トグル / Button: ▶ 検索
+       │        ├─ chip_row()        条件チップ 4 つ（種別 / 除外 / オプション / 詳細）＋「既定に戻す」
+       │        │    │               ＋正規表現 ON 中の「ℹ 正規表現」（ホバーで補足）。
+       │        │    │               表示文言は `app_logic::chip_summary`、既定へのリセットは `reset_chip_groups`
+       │        │    └─ 各チップは `Popup::from_toggle_button_response`（CloseOnClickOutside）のポップオーバー。
+       │        │       中身（types_popover / exclude_popover / options_popover / advanced_popover）は
+       │        │       Area に出るのでパネルの高さに影響しない。旧「詳細設定」の高さ制限・床打ちの問題は構造的に無い
+       │        └─ regex_error_band() Frame+Label: 正規表現エラー（エラー時のみ・自前の背景色）
+       │
+       ├─ Panel::top("results_toolbar")  [exact_size = TOOLBAR_HEIGHT 28px。has_progress_content() が
+       │      │                           false のときはパネルごと描かない]
+       │      └─ results_toolbar::show()                [results_toolbar.rs]
+       │           ├─ 検索中 running_row(): ProgressBar（塗りのみ、テキストは乗せない → DP-UI-4）
+       │           │    + Label: 件数（N / M ファイル・K件ヒット）+ 処理中ファイル名（幅に余裕があるときだけ）
+       │           │    + Button: キャンセル (Esc)（右寄せの子 Ui を `UiBuilder::id` で id 固定。前の件数・処理中が出入りするため）
+       │           └─ 完了後 done_row()（左から）: [🔍 N ファイルに限定中｜解除（ドリルダウン中）]
+       │                件数 / 「N ファイル · X.X 秒」/ 語別の「⚠ ヒットなし N 語」「✔ 全 N 語ヒット」
+       │                （term_hits_note()）/ 形式別内訳バッジ（XLS 84 …。表示のみ）/ 「⚠ スキップ N 件」
+       │                （ボタンは `UiBuilder::id` で id 固定。前の形式バッジ・語別表示が幅で出入りするため。
+       │                `push_id` は子の自動 id に親のカウンタが混ざるので効かない）
+       │                （ポップオーバー: 2タブ（⚠ エラー / 📁 対象外）。`show_skipped_list` は
+       │                `ScrollArea::show_rows` + `egui::Grid` で行仮想化 → DP-UI-1。上限 SKIPPED_LIST_MAX_HEIGHT）
+       │                右寄せ: 絞り込み欄（widgets::ime_text_field_with_id で id 固定。前に出入りする × で自動 id がずれないため）/ × / 「ファイル別｜一覧」トグル /
+       │                「この N ファイルで再検索」。右寄せの子 Ui ごと `UiBuilder::id` で id 固定（左の部品が幅で出入りしても
+       │                トグル・再検索のフォーカスが外れないため）。
+       │                幅が足りないときの省略は純粋関数 `toolbar_plan`（`ToolbarWidths` は layout_no_wrap の実測）:
+       │                形式バッジ → 語別表示 → 絞り込み欄を 110pt に縮める → 再検索をアイコン化の順。
+       │                省いた情報は件数ラベルのホバーに回す。「⚠ スキップ」と件数は省かない
+       │
+       ├─ Panel::bottom("status_bar")  Label: ステータス（⚠ 始まりは warn_fg_color）。件数は出さない
+       │
+       ├─ Panel::right("detail_pane")  ウィンドウ内寸の幅 ≥ 1000pt のときだけ（`ctx.content_rect()`。
+       │    │                          既定幅 300・resizable・200〜600）。→ DP-UI-7
+       │    └─ detail_pane::show()                      [detail_pane.rs]
+       │         ├─ 見出し: 形式バッジ + ファイル名 → ScrollArea（フォルダ・場所・該当箇所の抜粋と全文）
+       │         └─ Panel::bottom("detail_pane_buttons")（入れ子）: ファイルを開く / フォルダを開く / 場所をコピー
+       │
+       ├─ CentralPanel  → results_view::show()          [results_view.rs]
+       │    ├─ 未検索/0件は中央にガイダンス表示（U-4）で早期 return
+       │    ├─ 描く直前にも refresh_view_order() を呼び、`effective_view()` で表示を決める（DP-SORT-10）
+       │    ├─ キー操作（↑↓・PageUp/PageDown・Home/End・Enter・Ctrl+C・Ctrl+E）の処理と `scroll_to_row` の指定（DP-UI-8）
+       │    └─ egui_table::Table（egui_table 0.10 仮想スクロール、ResultsDelegate。見出し行とヒット行は同じ行高 24）
+       │         （セル・見出し行の中身は `with_stable_id` で結果の番号から作った明示 id の子 Ui に描く。egui_table の
+       │         行・セルの Ui は `id_salt` なので、中の自動 id が表示範囲の先頭からの位置でずれ、Tab で寄せたセルの
+       │         フォーカスがスクロールや詳細ペインの出入りで外れるため。同じ理由で、一覧の並べ替えボタンは列から、
+       │         ファイル別の一括トグルは固定の名前から明示 id を作る。見出し行のファイル名は、直前のフォルダが幅で
+       │         出入りするので、見出し行の中でさらに結果の番号の明示 id に描く）
+       │         （Tab で止まるセルの部品は、キーボードでフォーカスを受けたら `scroll_into_view_on_key_focus` で上下 1 行
+       │         ＋上端の見出し行の高さを足した矩形までスクロールする。egui_table は見えている行しか描かず、描かれない行は
+       │         Tab の候補にならないため。表のスクロール領域は見出し行の裏まで含むので、上側に見出しの高さを足さないと
+       │         Shift+Tab が見出しの裏の行へ進んで表の外へ抜ける。ポインタのボタンが押されているフレームは動かさない
+       │         （ダブルクリックの 2 回目が別の行に当たるため）。マウスのクリックでは egui が Label にフォーカスを渡さない。
+       │         矩形の横幅は部品そのものなので、表が横にはみ出しているときは横方向にも部品が見える位置へスクロールする。
+       │         egui_table は列も見えている分しか描かない（`table.rs` の `col_range`）ので、描かれていない列の部品へは
+       │         同じ理由で Tab が届かないはずだが、横方向の Tab 送りはテストで確かめていない。部品が表示幅より広く
+       │         両端がはみ出しているときは横には動かない。
+       │         上下 1 行の余白は、Tab を押しっぱなしにしたときにアニメーション中でも次の行が描かれているためにも要る。
+       │         60fps で 2 フレームに 1 回のリピートまでは追いつく（テストで固定）。1 フレームに 1 回（30fps 前後）では抜ける
+       │         （一時的な試験で観測。テストには固定していない））
+       │         ├─ 一覧（id_salt "results_list_v2"）: 6列 = 種別（形式バッジ）/ フォルダ / ファイル / 場所 /
+       │         │   ヒットした語 / 該当箇所。ヘッダークリックでソート切替（Match 以外。header_cell_ui()）。
+       │         │   選択列を先頭に固定順のタイブレーク連鎖が効く（sort_keys / compare_sort_keys）。
+       │         │   検索中は並べ替えを保留するため到着順 → 詳細: DP-SORT-1・DP-SORT-5
+       │         ├─ ファイル別（id_salt "results_grouped_v2"）: 2列 = 場所 / 該当箇所。ヘッダーのソートは無い。
+       │         │   行は `ResultRow`（見出し行 `FileHeader` とヒット行 `Hit`）。見出し行は row_ui() が全列に
+       │         │   またがって描く: ▼/▶ ・形式バッジ・フォルダ`\`（控えめな色。DP-UI-5）・ファイル名・右寄せの「N 件」
+       │         │   （基準は表の表示領域の右端。長い該当箇所で列が広がっても見える）。
+       │         │   フォルダは「どこのファイルか」を先に読ませるためファイル名の左に置く。区切りの `\` はフォルダ側の文字列に含め、
+       │         │   ファイル名との間に隙間を空けない。幅が足りないときはファイル名を優先する（`Label::truncate` は残りの幅を
+       │         │   使い切るので、ファイル名の幅を先に測り、フォルダには残りだけを与えて省略。残りが `FOLDER_MIN_WIDTH` 未満なら
+       │         │   フォルダを出さない）。検索ルート直下のファイルはフォルダを出さない
+       │         │   「該当箇所」列のヘッダー右端に一括トグル（`bulk_toggle_ui`）。ラベルは `app_logic::any_group_expanded(cached_rows)`
+       │         │   （開いた見出し行が 1 つでもあれば「▼ すべて折りたたむ」、全部閉じていれば「▶ すべて展開」）。折りたたみは
+       │         │   `results` の全 `file_path` を `collapsed` に入れる（絞り込みで見えないファイルも含む。`AppState::collapse_all_groups`）、
+       │         │   展開は `collapsed.clear()`（`expand_all_groups`）。どちらも `collapsed_rev` を進めるだけで全件ソートは走らず、`selected` も変えない
+       │         │   該当箇所列の下限は `grouped_preview_min_width`（列名 + 一括トグルの広い方のラベル + 余白。`max(120, 実測)`）。一括トグルと列名が重ならないため（egui_table は初回に列を中身へ縮めて下限で止め、ヘッダーは幅を要求しない）。一覧の列は変えない
+       │         └─ ファイル別のヒット行（一覧の行ではない。仮想スクロール・全件表示、cell_ui() で描画）
+       │              ├─ 場所:     `location_label()`（例 `Sheet1!C14`・`スライド12`）。本文以外の種別（`is_body_item`
+       │              │            が偽）は控えめな色のタグを添える（ファイル別のヒット行は `subdued_text_color`、詳細ペインは weak。DP-UI-5。タグはファイル別のヒット行 results_view.rs と詳細ペイン
+       │              │            detail_pane.rs だけ。一覧の場所列は location_cell のみでタグなし）。クリック=location_copy_text() をコピー（全行）。
+       │              │            Excel のセル番地に紐づく種別（item_type の許可リスト）で場所がセル番地・範囲の行は
+       │              │            「シート名!場所」、それ以外は「ファイル名 区分 場所」（空欄と "-" は省く）。
+       │              │            ラベルが空の行は斜体の「コピー」（色指定なし、DP-UI-5）を押し場所として表示
+       │              ├─ 該当箇所: build_row_highlight_job() で改行を空白にしてから \x01 \x02 マーカーを背景色ハイライトに変換
+       │              │            （LayoutJob。下の「ハイライト描画パイプライン」）
+       │              └─ クリックの意味づけ（選択・ダブルクリック・▼/▶）: DP-UI-5、選択の判定: DP-UI-6
+       │
+       └─ Toasts（egui-notify）
+```
+
+### ウィンドウ寸法は `app.rs` の定数が単一の真実源
+
+`DEFAULT_WINDOW_SIZE`（1100×720）と `MIN_WINDOW_SIZE`（700×420）を `app.rs` に置き、
+`main.rs` の `with_inner_size` / `with_min_inner_size` はこれを参照する。
+レイアウトテストが同じ定数でハーネスを組むため、`main.rs` に literal を書くと
+「テストが検証している寸法」と「実際に起動する寸法」が黙って乖離する。
+
+**`with_min_inner_size` だけでは下限は保証されない**（2026-09-29 実画面で確認）。OS が
+下限を守るのはマウスでのリサイズ（端のドラッグ）だけで、外部からのプログラム的な
+サイズ変更（Win32 `SetWindowPos`、ウィンドウ配置ツール等）では内寸 684×381 まで縮み、
+その状態で終了すると eframe の persistence が保存したサイズで次回も最小値未満で起動した。
+そこで `app.rs::enforce_min_window_size` が `draw_app` の先頭で毎フレーム内寸を確認し、
+不足している軸だけ `ViewportCommand::InnerSize` で最小値まで広げる（判定は純粋関数
+`min_size_correction`）。安全装置: 最小化・最大化・フルスクリーン中と内寸不明時は何もしない
+（最小化中の内寸 0×0 を補正すると復元を妨げる）／補正要求が無視されて同じ内寸が観測され
+続ける場合は再送しない（`AppState::last_min_size_request`。補正が成功すれば保持はクリアされ、
+外部が縮め直せばその都度再補正する。回数上限は設けていない）／再描画は要求しない
+（egui はイベント時のみ描画するので常時の負荷はない）／DPI 換算の丸めを誤検知しないよう
+0.5 ポイントの許容（`MIN_SIZE_EPSILON`）を置く。
+
+**単位はズーム込みのポイントで、egui のズーム（Ctrl+=）に追従する**（ユーザー決定、2026-09-29）。
+どの倍率でも 700×420 ポイント＝結果テーブルの 1 行目を保証する代わりに、拡大するとウィンドウが
+広がり、倍率を戻しても縮めない（高倍率では画面外にはみ出しうる。承知のうえ）。
+`with_min_inner_size` が OS に渡す下限は生成時の倍率で固定される（egui-winit 0.36.2
+`lib.rs` の `LogicalSize(zoom_factor * size)`）ため、そのままだと倍率 ≠ 1 で OS の下限と補正の
+目標がずれ、端のドラッグを補正が押し返し続ける（レビューで指摘・実画面で再現）。そこで
+`ctx.pixels_per_point()`（＝zoom × DPI の scale_factor）が前回送信時（初回は未送信扱い）と異なる
+フレームだけ `ViewportCommand::MinInnerSize(MIN_WINDOW_SIZE)` を送り直す。egui-winit はこれを
+その時点の `pixels_per_point` 倍の物理 px として `set_min_inner_size` に渡し、winit は物理 px のまま
+保存する（DPI が変わっても換算し直さない）。このため、きっかけを zoom だけにすると、DPI の異なる
+モニタへ移したときに OS の下限が旧 DPI の物理 px のまま残り、倍率 1 でも同じ押し返しが起きる
+（レビュー指摘）。ズームが変わったフレームは `viewport().inner_rect` が旧倍率のポイントのまま
+残る（egui `context.rs` のズーム反映処理）ので、`pixels_per_point` が変わったフレームは
+`InnerSize` の判定を見送り、`MinInnerSize` の送り直しだけを行う（DPI 変化では単位は混ざらないが、
+一律に見送る。初回フレームも同じで、egui は起動直後に入力なしで次フレームを描くため補正は遅れない）。実画面（単一モニタ）: 倍率 2.0 で 1400×840 px に広がり、
+その状態で端をドラッグしても 1400×840 で安定して止まる。倍率 1.0 に戻すと 700×420 まで縮められる。
+DPI の異なるモニタ間の移動は、実機では検証していない（kittest とソースの読みで担保）。
+
+`MIN_WINDOW_SIZE` の高さ 420 は、UI 再設計（2026-10）後に測り直した次の値から確認している。
+
+**結果テーブルより上の積み上げはウィンドウ高に依存しない。** 結果 20 件・1 ファイルの状態を
+700×420 と 1100×720 で測ると、入力部・結果ツールバー・テーブルのヘッダー・1 行目の縦座標は
+同じ値になる（下表。kittest のテキストラベルの rect で、セルの rect ではない。入力部の下端は
+専用ノードがないため「詳細」チップの rect で代用しており、実際のパネル下端はそれより少し下にある）。
+
+| 部位 | 700×420 | 1100×720 |
+|---|---|---|
+| 入力部（「詳細」チップ行）下端 | 78.2 | 78.2 |
+| 結果ツールバー（「20 件」ラベル） | 上端 86.8 / 下端 102.8 | 同じ |
+| テーブルヘッダー（「該当箇所」ラベル） | 上端 121.2 / 下端 137.2 | 同じ |
+| 一覧の 1 行目（「本文 1」） | y = 145.0〜161.0 | 同じ |
+| ファイル別の見出し行（`f1.docx`） | y = 145.0〜161.0 | 同じ |
+| ファイル別の 1 つ目のヒット行 | y = 169.0〜185.0 | 同じ |
+| ステータスバー（ラベル）上端 | 393.0（下端 409.0） | 693.0（下端 709.0） |
+| 行ピッチ | 24 | 24 |
+
+動くのは下部パネルのステータスバーだけで、その上端はウィンドウ高 − 27（393 = 420 − 27、
+693 = 720 − 27）。ウィンドウを縦に広げた分がそのまま結果テーブルのビューポートになる。
+700×420 では、一覧の 1 行目の下端 161 からステータスバー上端 393 までに行ピッチ 24 で
+（1 行目を含めて）10 行が入る。egui_table は**ビューポートに行が入らないとヘッダーだけを描き、行を 1 件も
+構築しない**（検索結果があるのに表が空に見える）ので、1 行目が出る条件は
+「行下端 ≦ ステータスバー上端」で、最小ウィンドウでの余裕は 232px。
+
+最悪ケースは、上に積まれるものが伸びる経路を同時に出した状態（正規表現エラー帯・
+ドリルダウン中の表示・「ℹ 正規表現」）でも固定している。
+`min_window_list_view_shows_enough_hit_rows` は一覧でヒット行 8 行以上（同時に出した状態では
+7 行以上）、`min_window_grouped_view_shows_header_and_seven_hits` はファイル別で見出し 1 行 +
+ヒット 7 行以上（両状態とも）を要求する。`first_result_row_is_rendered_in_the_minimum_window` が
+1 行目の描画を固定する。
+スキップ一覧と条件チップのポップオーバーは Area に出るのでレイアウトを押さず、
+これらの積み上げには入らない（`skipped_popover_does_not_move_the_first_row` が 1 行目の
+位置の不変を固定する）。
+
+入力部の高さがウィンドウ高に依存しないことは `input_panel_height_does_not_depend_on_window_height`、
+チップ行の下端が予算 `INPUT_PANEL_BUDGET`（100px。spec の見込みに余裕を足した予算値で、
+パネルの境界ではない）以内であることは `input_panel_fits_its_budget_in_the_minimum_window` が固定する。
+
+この表の値は 20 件・1 ファイル・既定のフォームという測った状態のもので、境界値ではない。
+上の「最悪ケース」の状態でも 1 行目が出ることはテストが固定するが、余裕の大きさ
+（232px）は最悪ケースでは小さくなる（その値は測っていない）。見出し行の「N 件」は、
+該当箇所が長くて列が広がっても表の表示領域の右端に置く
+（`min_window_grouped_view_keeps_the_count_visible_*` が 700 幅で表示領域内に見えることを固定する）。
+
+旧レイアウト（折りたたみ「詳細設定」とインラインのスキップ一覧がパネルの高さを押す構成）で
+あった入力パネルの `max_size` と、結果テーブルの取り分を守るための予約定数
+（`RESULTS_MIN_HEIGHT` など）は、入力部がポップオーバーに移って内容の高さが固定になったため
+削除した。以前の「1 行目 y=363〜379」「405px で不成立・410px で成立」といった値は旧レイアウトの
+ものであり、上表で置き換えた。
+
+### 永続化される UI 状態に注意
+
+egui は「前フレームの実測値」を `insert_persisted` で保存し、次フレームの入力にする箇所が
+複数ある。eframe の `persistence` feature が有効なため、これらは**アプリを再起動しても残る**。
+
+| 状態 | 保存元 | 影響 |
+|------|--------|------|
+| パネルの高さ・幅 | `PanelState`（`panel.rs`）。パネルの ID がキー | 既定値を変えても既存ユーザーには反映されない。詳細ペイン（`resizable`）の幅も再起動後に残る |
+| 結果テーブルの列幅 | `egui_table::Table`（`table.rs`）。`id_salt` がキー | 同上。`LIST_COLUMNS` / `GROUPED_COLUMNS` の既定幅の変更は、ID が同じなら新規ユーザーのみ |
+
+**UI 再設計（2026-10）で、パネルとテーブルの ID を付け替えた。** 古い高さや列幅を新しいレイアウトに
+引き継がないため（列の構成が 8 列から 6 列／2 列に変わり、入力部の高さの決め方も変わった）。
+未公開のアプリなので移行は考えず、旧 ID の保存値は読まれないまま残る。
+
+| 対象 | 現在の ID | 旧 ID |
+|---|---|---|
+| 入力パネル | `input_panel_v2` | `input_panel` |
+| 結果ツールバー | `results_toolbar` | `progress_panel`（役割が違うので別物） |
+| 詳細ペイン（右）／その下端のボタン | `detail_pane` / `detail_pane_buttons` | なし（新規） |
+| 結果テーブル（一覧） | `id_salt` = `results_list_v2` | `id_salt` なし（既定の ID） |
+| 結果テーブル（ファイル別） | `id_salt` = `results_grouped_v2` | なし（新規） |
+
+今後、列の構成やパネルの高さの決め方を変えるときも同じ手順で ID の接尾辞を上げる。`status_bar` は
+高さの決め方を変えていないので ID を変えていない。
+
+**パネル直下に `ScrollArea` を置いてはいけない。** パネルの高さは内容の実測 rect から決まる
+ため、`ScrollArea` が可用領域を埋めると「内容の高さ = パネルの高さ」となり、パネルが
+自分の現在の高さを再生産し続ける不動点にハマる。`set_clip_rect` ではみ出しが見えないので
+症状が出ないまま、パネルが永久に伸びなくなる。高さを抑えたい場合は、
+**内側の特定セクションだけ**を上限付き `ScrollArea` にし、その上限はパネルの外で算出して渡す。
+
+その上限の計算に使う「ここまでに積まれた高さ」は**定数で見積もらず実測する**
+（`ui.cursor().top() - panel_top`）。かつ**測定点は `ScrollArea` を作る直前**に置く
+（呼び出し元で測ると、見出しなどの上に積まれる部品を取りこぼして、後続のボタン行が
+パネル上限の外へ押し出されて消える）。`ScrollArea` より上に積まれるものは
+その高さに依存しないため、同一フレームで実測してもループにはならない。
+（現行で上限付き `ScrollArea` を内側に置くのは、詳細ペインとスキップ一覧のポップオーバーだけ。
+入力パネルには置かない。）
+
+**`ScrollArea` の `max_height` は `min_scrolled_size`（既定 `Vec2::splat(64.0)`）に床打ちされる。**
+`inner_size[d].max(min_scrolled_size[d])`（`scroll_area.rs:345, 750`）により、`max_height` に
+どれだけ小さい値を渡しても実際の高さは 64px を下回らない。かつてインラインで開いていた
+「詳細設定」の中身の `ScrollArea` は、この床のせいで上限を絞ってもボタン行の到達不能を
+解消できなかった（`.max(0.0)` は無効だった）。上限を 0 近くまで絞りたい場合は
+`min_scrolled_height(0.0)` を明示する必要がある。現行の実例は詳細ペイン（`detail_pane.rs`）で、
+ボタンを入れ子の下端パネルに固定したうえで、残りの領域の `ScrollArea` に
+`min_scrolled_height(0.0)` を付けている。付けないと、低いウィンドウでこの床の 64px が
+ボタンを下へ押し出す（`detail_pane_buttons_stay_above_the_status_bar_in_a_short_window`）。
+（インラインの詳細設定そのものは、ポップオーバーへ移して廃止した。低いウィンドウで
+中身の高さが 0 になる制限も、構造的に起きなくなった。）
+
+**この床は「効かない上限」を症状なしで覆い隠す。** かつてのスキップ一覧（進捗パネルの中身）は
+`max_height(120.0)` を渡していたが、`ScrollArea` が可用領域を埋める → パネル高が内容から
+決まる、という上記の不動点にハマっており、実際の高さは常に床の 64px だった。ウィンドウを
+どれだけ広げても 3 行しか出ず、`max_height(120.0)` は一度も効いていない。床が「それらしい
+高さ」を与えるため、症状が「壊れている」ではなく「そういう仕様」に見えるのが厄介なところ。
+現在のスキップ一覧はポップオーバー（Area）の中にあり、パネルの高さを決めないので
+この不動点は無い。それでも上限（`SKIPPED_LIST_MAX_HEIGHT` = 240）が効くよう、次の手で
+高さを固定している。
+
+**内容の高さが自分で計算できるなら、可用領域に委ねず上下限を同じ値で挟んで固定する。**
+`show_rows` を使う一覧は行高 × 件数が既知なので、
+
+```
+height = ((row_height + item_spacing.y) * len - item_spacing.y).min(上限)
+```
+
+を `max_height` と `min_scrolled_height` の両方へ渡せば、可用領域を参照しなくなって
+不動点が消える。**行間（`item_spacing.y`）を必ず含めること。** これは `show_rows` が
+内部で確定させる内容高そのもの（`scroll_area.rs:966`）で、`row_height * len` で
+済ませるとビューポートが内容より `item_spacing.y * (len - 1)` px 短くなり、
+上限に当たらない件数でも常にスクロールバーが出て最終行が切れる。
+
+詳細ペインの本文のように内容高が事前に分からない場合はこの手が使えず、
+`min_scrolled_height(0.0)` で床を外して、領域が小さければスクロールで読む形にするしかない。
+
+**クリック可能な Label には `sense(Sense::click())` が必須。** egui の `Label` は既定 sense が
+`Sense::hover()` なので、`sense` を付けないと `response.clicked()` は恒久的に false になる。
+
+`selectable(true)` の場合は挙動が違う。select_sense として `click_and_drag` が OR される
+ため `clicked()` / `double_clicked()` は**マウスでは成立する**が、`select_sense -= FOCUSABLE`
+（`widgets/label.rs`）により Tab で到達できない。つまり欠けるのは**キーボード経路だけ**。
+
+### 配色とコントラスト
+
+配色の単一の真実源は `crates/gui/src/theme.rs`。egui 既定の上書き（`light_visuals()` / `dark_visuals()`）と、
+呼び出し側に直書きされていた配色（ハイライト・検索ボタン・進捗バー・正規表現エラー枠など）を
+すべてここに集約している。
+
+`theme::configure_context()` が本番の `Context` 初期設定（フォント・配色）を集約する。
+`OfficeGrepApp::new` とテストハーネスの双方から呼ぶことで、両者が同じ設定を積むことを保証する。
+
+UI の記号は、同梱フォント（`assets/NotoSansJP.ttf`）か egui の既定フォントに字形のあるものに限る（無い字は □ で描かれる）。`theme.rs` のテスト `ui_symbols_have_glyphs` が、本番コードの文字列リテラルから記号を集めて字形の有無を検査する。
+
+`theme.rs` の `#[cfg(test)]` テストが WCAG（Web Content Accessibility Guidelines）のコントラスト比基準を検証する（通常テキスト 4.5:1、
+UI コンポーネント境界 3:1）。半透明色は `blend_over()` で背景と合成してから測る。
+交互行の縞については、本文コントラストを稼ぐために縞を消す方向へ逃げないよう
+`MIN_STRIPE` のガードテストを併置している。
+
+**色を呼び出し側に直書きしないこと。** テストから見えなくなり、
+「テストは緑だが実画面は不合格」という状態になる。
+
+なお、テストが検証するのは `theme.rs` が返す**値**であって、呼び出し側がその値を
+実際に使っているかは検証していない。`search_button_colors()` の文字色を
+`RichText::color()` に渡す配線が将来外れても、テストは緑のままになる。
+配線を変えるときは実画面で確認すること。
+
+自前で複合的に描画するウィジェット（egui の `ProgressBar` など）は、文字が乗る
+下地が 1 つとは限らない点にも注意（DP-UI-4）。
+
+### IME 制御
+
+- `ime_composing: bool` — IME変換中フラグ（Enter誤起動防止 / Tab抑制）
+- `ime_committed_this_frame: bool` — 確定フレームのみ検索トリガー
+
+**Tab抑制の仕組み**: TextEdit に `.lock_focus(ime_composing)` を設定。IME変換中は `EventFilter { tab: true }` が有効になり、egui の `Focus::begin_pass()` が Tab をフォーカス移動として処理しなくなる。`ctx.input_mut` による InputState 操作は RawInput に届かないため無効（2026-04-08 根本修正済み）。
+
+**確定直後のフォーカス引き戻しと、クリックで離れたときの例外**: `handle_input_field_enter`（`app.rs`）は、確定と同じフレームに欄がフォーカスを失ったら `request_focus()` で引き戻す（lock_focus 漏れへのフォールバック）。ただし欄の外をクリックして離れたときは引き戻さない。クリック先で、フォーカスが外れるフレームが違う。
+- **空白・ボタンなど（フォーカスを奪わない所）**: egui 0.36 の既定（`SurrenderFocusOn::Clicks`）では、押下ではなく**クリック成立（解放）のフレーム**で外れる。`lost_focus()` は失った**次のフレームまで**真のまま（`id_two_frames_ago` の窓）。そこで、`lost_focus()` が真のフレームに押下かクリックがあったらその欄の `Id` を `field_left_by_click_this_frame` に記録し、フレーム先頭で `field_left_by_click_last_frame` へ送って 2 フレーム分見る。記録は欄ごとで、「直近のクリックの有無」では判定しない。そうすると、欄の中や別の欄をクリックした次のフレームに Enter で失った `lost_focus()` を「マウスで離れた」と取り違え、確定と同時の Enter で検索が起動する。また、クリックで離れた欄は引き戻さないだけで、確定のフレームの Enter では検索しない。離れた欄も次のフレームまで `lost_focus()` が真なので、移った先の欄で確定と Enter が同時に届くと、離れた欄の側が検索を起動してしまうため。
+- **別のテキスト欄**: TextEdit は押下のフレームでフォーカスを奪う（`text_cursor_state.rs` の `pointer_interaction`）。移った先が離れる欄より**先に描かれる**なら、離れる欄はそのフレームで `lost_focus()` が真になり、押下があったので上の記録に載る。移った先が `ime_text_field` なら、その `gained_focus()` も `ime_committed_this_frame` を false に戻す（`widgets.rs`）が、`text_field`（日付・サイズ・タイムアウト）は戻さないので、押下の記録が要る。
+- **守っていない並び**: 移った先が離れる欄より**後に描かれ**、確定が押下の**次のフレーム**に届き、解放がそれより後になる場合。離れる欄は押下のフレームではまだフォーカスを持っていて `lost_focus()` が立たず、記録されない（解放が次のフレームに届けば、そこでクリックとして記録される）。次のフレームの確定で引き戻される（解放のフレームで移った先がフォーカスを取り直すので一時的と見込むが、未確認）。2026-10-13 より前の押下での判定でも同じだった。
+
+### ハイライト描画パイプライン
+
+```
+MatchResult.highlighted  (\x01 match \x02 形式)
+  → 結果の行（ファイル別・一覧とも。match_cell）: build_row_highlight_job()
+       → \r\n・\n・\r を空白 1 つに置き換える（行の高さは 1 行分なので、2 行目が下端で切れないように）
+       → build_highlight_job() へ
+  → 詳細ペインの抜粋（detail_pane.rs）: build_highlight_job() をそのまま使い、改行を残す
+build_highlight_job()
+       → テキストを分割（マーカー位置で）
+       → 通常部分: デフォルトフォント色
+       → マッチ部分: 背景色（黄系）を LayoutJob に追加
+       → egui::Label::new(LayoutJob) で表示
+```
+
+---
+
+## 注意事項・設計判断
+
+各項目に `DP-<サブシステム>-<連番>` の ID を振る。他ドキュメントからは
+`` `ARCHITECTURE.md` DP-SORT-2 `` の形で参照し、説明は再掲しない。連番はサブシステム内で
+閉じるため、項目を追加しても他サブシステムの番号は動かない。**ID は再利用しない**
+（項目を削除しても欠番のまま残す）。
+
+約800字を超える項目には `**結論**` / `**壊れ方**` / `**トレードオフ**` / `**回帰テスト**` /
+`**関連**` の要約行を先頭に置く。頭の語は固定し、変化は括弧内に逃がす
+（`grep '\*\*壊れ方'` で全件拾えるようにするため）。**800字は必須となる下限であり、それ以下の項目に要約行を置いてもよい**（本文の逐語コピーにならないことが条件）。
+
+### セッション・検索条件の永続化
+
+#### DP-SESSION-1: **`restrict_to_files` は `#[serde(skip)]`**
+
+ドリルダウンはセッション保存の対象外。フォルダパス変更時に自動クリアする。
+
+#### DP-SESSION-2: **`background_mode` は `#[serde(skip, default)]`**
+
+動作環境設定であり検索条件ではない。セッション保存なし・毎起動 ON（`background_mode: true` が初期値）。`SetThreadPriority(BELOW_NORMAL)` を外側スレッドと rayon `spawn_handler` の両方で呼ぶことで全スレッドに伝播。`windows-sys` クレート不使用（`extern "system"` 直接 FFI）。さらに `max_search_threads=0`（自動）のとき rayon スレッド数を `max(1, 論理コア数/2)` に制限し、他アプリへのCPU圧迫を緩和する。
+
+#### DP-SESSION-3: **`show_advanced` は廃止した**（欠番ではなく廃止の記録。ID は再利用しない）
+
+かつての `FormState::show_advanced` は「詳細設定」の `CollapsingHeader` の開閉状態で、セッション保存対象だった。
+UI 再設計（2026-10）で、詳細設定をインラインで開閉する仕組みごと廃止してポップオーバーへ移した。
+ポップオーバーの開閉は egui の `Popup` が持つ一時的な状態で、検索条件ではないので `FormState` にも `AppState` にも置かない。
+`FormState` のコンテナレベルの `#[serde(default)]` が効いているので、`show_advanced` を含む旧形式のセッション JSON も
+読み込める（未知のフィールドは無視される。回帰テスト: `tests/integration/session_migration.rs::test_session_with_removed_show_advanced_field_still_loads`）。
+
+#### DP-SESSION-4: **正規表現 ON/OFF 時のフラグ自動制御**
+
+正規表現 ON → `case_sensitive` / `distinguish_width` を両方 `true` に強制（NFKC 正規化がパターンを変換するのを防ぐ）。正規表現 OFF → 両方 `false` にリセット。この副作用は `app_logic::apply_regex_toggle(form)` に集約してあり、`.*` トグル（`input_panel::pattern_row`）が呼ぶ。`apply_session` でも同様の補正を実施（セッション読み込み後の不整合を防ぐ）。正規表現 ON のときは、この 2 つが `true` の状態を条件チップの「既定」とみなす（`chip_summary` / `reset_chip_groups`。正規表現を ON にしただけでオプションが「変更あり」にならないように）。
+
+#### DP-SESSION-5: **セッション JSON は信頼ファイル扱い**
+
+理由・回避策は `docs/KNOWN_LIMITATIONS.md`「セッション JSON 読み込み時の値は検索実行時のガード・読み込み時点のクランプに依存する」参照（既知の設計判断）。
+
+#### DP-SESSION-6: **検索オプション追加時の変更箇所（3箇所＋条件チップ）**
+
+**結論**: `FormState` → `SearchCriteria` → `build_criteria()` の 3 箇所に加え、`chip_summary()` の分割代入（コンパイルエラーでチップの割当てを強制）とポップオーバーの欄を足す。新規フィールドに `#[serde(default)]` を個別付与しない。
+**壊れ方**: フィールドレベルの `#[serde(default)]` を付けると、旧セッション読み込み時に `FormState::default()` ではなく型既定へ静かに化ける。
+**回帰テスト**: `missing_fields_fall_back_to_container_default`
+
+`src/session.rs` の `FormState` にフィールド追加 → `src/criteria.rs` の `SearchCriteria` にフィールド追加 → `src/app_logic.rs` の `build_criteria()` に1行追加。`to_session()` / `apply_session()` / `AppState` struct は変更不要。
+
+加えて、条件チップに関わる 2 箇所がある。`app_logic::chip_summary()` は `FormState` を `..` なしで分割代入しているので、フィールドを足すとここがコンパイルエラーになり、どのチップ（種別・除外・オプション・詳細）に属するか、あるいはどれにも属さない（`folder_path` など）かの判断を強制される。属するチップが決まったら、そのチップのポップオーバー（`input_panel::*_popover`）に欄を足す。
+
+`FormState` はコンテナレベルの `#[serde(default)]`（struct 全体に付与）が既に効いているため、新規フィールドに `#[serde(default)]` を個別付与する必要はない。むしろ付けてはいけない: フィールドレベルの `#[serde(default)]` はコンテナレベルの既定値を上書きし、欠損時のフォールバック先を `FormState::default()` の値ではなく**フィールド型自身の `Default`**（`String` なら `""`）に変える。新規フィールドの `FormState::default()` 側の初期値が型既定と異なる場合（例: 空文字列以外を既定にしたい文字列フィールド）、フィールドレベル属性を付けると旧セッションファイルの読み込み時に意図しない値へ静かに化ける（2026-09-13 コード監査クリーンアップのレビューで発覚、`missing_fields_fall_back_to_container_default` テストで固定）。
+
+### パーサー共通機構
+
+#### DP-PARSER-1: **`parser_registry.rs`（OCP: 拡張に開き修正に閉じる／DIP 準拠）**
+
+`FileSearcher` trait（`extensions()` + `format()` + `search()`、既定の実装つきの `search_with_warnings()`。DP-PDF-4）と `all_parsers()` 静的配列、`dispatch_with_warnings()` / `dispatch()` 関数、`format_of(ext)` を定義。新形式追加時に既存コードを変更せず登録だけで拡張できる設計（OCP: 開放閉鎖の原則）を、`FileSearcher` trait を介した抽象への依存（DIP: 依存性逆転の原則）で実現している。`extensions()` が拡張子（ドットなし・小文字）の単一の真実源であり、`FileFormat` の分類は各パーサーの `format()` から `format_of()` が導出する。`searcher.rs::search_file()` は `dispatch_with_warnings()`（`file_not_contains` の第 2 パスは `dispatch()`）を呼ぶだけで、拡張子ごとの分岐を持たない。`file_format.rs` は `FileFormat` enum の定義のみを持つ葉モジュール（他モジュールへの依存なし）。**既存フォーマットへの拡張子追加**は該当パーサーの `extensions()` を1行変更するだけで完結する（`file_format.rs` / `searcher.rs` とも修正不要）。**新規フォーマット追加**時のみ、新パーサー実装（`extensions()` / `format()` / `search()`）+ `file_format.rs` の `FileFormat` enum に variant 追加 + `all_parsers()` 配列への登録が必要。
+
+#### DP-PARSER-2: **`FileSearchError` enum** (`src/searcher.rs`)
+
+`search_file` / `search_file_with_timeout` の失敗型。`Binary(String)` → `SearchMsg::NotTarget`、`Skipped(String)` → `SearchMsg::Skipped` にルーティングされる。`From<String>` を実装しフォーマット別パーサーの `?` 演算子が自動変換。`parser_registry::dispatch()` が返す型でもある。
+
+#### DP-PARSER-3: **`ItemType` enum** (`src/result.rs`)
+
+`MatchResult::item_type` の型。30 variant を定義し `as_str()` で日本語文字列を返す。`#[derive(Clone, PartialEq, Eq)]` により `==` 比較とクローンが可能。`Default` は未実装（意味のあるデフォルト値がないため）。
+
+#### DP-PARSER-4: **`file_name` は searcher.rs で上書き**
+
+各パーサーは `file_name` に一時的に basename を入れるが、`search_file()` 最後でルートからの相対パスに差し替える。
+
+相対パスは `searcher::relative_display_path` が作る（結果の `file_name`・スキップ／対象外の通知・走査エラーで共通）。区切りは Windows の `\`（Windows 専用ツールで、検索フォルダ欄やエクスプローラーの表記と揃えるため。2026-10 に `/` から変更）。例: `subdir1\subdir2\報告書.xlsx`。ZIP 内のパス（`zip_util.rs`）は仕様どおり `/` のままで、別物。`\`（0x5C）は数字より大きいので、フォルダ順の並べ替えでは `a\b` が `a1` より後ろに来る（`/` だった頃は前。DP-SORT-1 の連鎖は文字列比較のまま）。
+
+#### DP-PARSER-5: **ドリルダウン時は WalkDir をスキップ**
+
+`restrict_to_files` が空でない場合はリストをそのまま使う。「対象外」スキップ通知が発生しない。
+
+#### DP-PARSER-6: **COM（.doc/.ppt）は逐次処理**
+
+`seq_files` に分離して rayon の外でループする。現状スタブだが、COM 実装時もこのフローを維持する。
+
+#### DP-PARSER-7: **マッチマーカーに制御文字を使用**
+
+`\x01...\x02` でマッチ箇所を囲む。データ中の `【】` との衝突を避けるため。
+
+#### DP-PARSER-8: **ハイライトのマッチ部分には表示上限がある**（`matcher.rs::MATCH_DISPLAY_MAX_CHARS`、120文字）
+
+`MATCH_CONTEXT_CHARS` はマッチの**前後**しか制限しないため、マッチ部分自体が長大になるケース（PDF の fuzzy パターンは `\s*` が空行をまたいで数行先まで飲み込みうる）で該当箇所列の表示が破綻する。超過時は `elide_middle()` が中央を省略し両端を残す（何にマッチしたか分かるようにするため）。全パーサー共通。`full_value` は省略しない（CSV 出力の完全性を優先）。
+
+#### DP-PARSER-9: **コメントの作成者（author）は意図的に非対応**
+
+`word/docx.rs::extract_comments()` は `Vec<String>`（本文のみ）を、`excel/xlsx_xml.rs::parse_comments_xml()` は `Vec<(cell_ref, text)>` を返す。理由: (1) Office 側のユーザー名設定に依存し信頼できない値のため表示すると誤誘導になる、(2) マッチングは `full_value`（本文）のみに対して行われ `location` 列は照合対象外のため、作成者表示は検索用途を満たさない装飾でしかない、(3) `location` 列は「どこ」を表す列（xlsx なら `A1`、docx なら段落番号）であり、作成者名を混ぜると列の意味が不均質になり並べ替え・絞り込みが効かなくなる。xlsx 側は `<authors>` 解析の状態機械（`in_authors` / `author_map` 等）ごと削除済み。docx 側は `location` が固定文字列 `"コメント"` になる。
+
+#### DP-PARSER-10: **OOXML のドキュメントプロパティ読み出しは `zip_util::read_doc_props()` に集約**
+
+**結論**: `docProps/core.xml` / `custom.xml` / `app.xml` の読み出しは `read_doc_props()` 1本に集約し、xlsx / docx / pptx は「返ってきた (フィールド名, 値) を検索するだけ」にする。
+**壊れ方**: 3パーサーが同じ 3 パートを個別に `read_zip_entry` + `parse_*_props` していたため、対象プロパティを1つ増やす修正が3ファイル同時修正になり、片方だけ直す取りこぼしが起きやすかった。
+
+`read_doc_props()` は `MatchResult` を作らず `(フィールド名, 値)` の `Vec` を返す。マッチング側（`highlight_match` / `ItemType`）を持ち込まないのは、`zip_util.rs` が `matcher.rs` / `result.rs` に依存すると上の依存グラフに無い辺が増えるため。3パートはいずれも省略可能で、存在するものだけを **core → custom → app の順**に連結する（並び順を固定しないと検索結果の行順がファイルごとにぶれる）。`core.xml` と `app.xml` は「決まった要素のテキストをそのまま拾う」点が同一なので、タグ名→表示ラベルの対応表を受け取る `parse_labeled_props()` を共有する。`custom.xml` は `name` 属性がキーになる別構造のため `parse_custom_props()` が独立した実装を持つ。
+
+#### DP-PARSER-11: **ZIP エントリの読み出しは `zip_util` に集約し、「不在」と「読み取り失敗」は `read_zip_entry_result()` で区別する**
+
+**結論**: パーサーが `by_name` / `by_index` で ZIP エントリを直接開くことはしない（`src/` でこれらを呼ぶのは `zip_util.rs` 自身だけ）。以下は `zip` クレート経由で読む OOXML / ODF についての話で、`.xls` は calamine の BIFF リーダーが扱う別コンテナ（ZIP ではない）ため対象外。失敗理由を区別しない側は `read_zip_entry()`、「不在なら空で続行・失敗なら中断」を分けたい側は `read_zip_entry_result()`（`Ok(None)` / `Ok(Some)` / `Err`）を使う。S-2 の上限判定は両者の下にある1つの実装だけが持つ。
+**壊れ方**: `xlsx.rs` は `xl/sharedStrings.xml` だけ `by_name` で直読みしていた。`read_zip_entry()` が `Option<String>` しか返さず「不在」と「読み取り失敗」を区別できなかったためで、使い分けの必要そのものは正当だった。しかし直読みに伴って S-2 の防御も自前で持つことになり、`e.size()`（ヘッダー宣言値）の検査だけで実読み取り量の制限が落ちていた。宣言値は攻撃者が自由に書ける数値で、実際の deflate ストリーム長とは独立している。`zip` クレートの deflate 経路は展開後サイズを一切バウンドしない。`compression.rs` の `Decompressor::new()` は deflate 分岐で `flate2::bufread::DeflateDecoder` を上限なしで生成し、`uncompressed_size` 引数には `allow(unused)` が付いている。`Crc32Reader` もバイト数を数えず、CRC 検証は全量を展開し終えた EOF 後にしか走らない。そのため、サイズを偽った 1 エントリで 50MB 上限を無制限に踏み越えられた。S-6（ファイルサイズ上限）は OS メタデータで判定するので、deflate の圧縮率上限 1032:1 を使えば 4MB のファイルが 4GB に展開され、この防御も素通りする。
+**トレードオフ**: 上限超過を「黙って切り詰めて成功扱い」にせず `Err` にした。切り詰めた結果を正常な結果として流すと検索ヒットが静かに漏れる ── これは `xlsx.rs` が直読みしてまで避けようとしていたものそのもの。副作用として `read_zip_entry()` も、宣言値を偽ったエントリに対して「切り詰めた `Some`」ではなく `None` を返すようになる。正常な ZIP では到達しない経路なので well-formed なファイルの挙動は変わらない。実読み取りは `take(50MB + 1)`。ちょうど `50MB` にすると「上限ちょうどの正当なエントリ」と「切り詰められた巨大エントリ」が区別できない。
+**回帰テスト**: `tests/integration/security.rs` の `s2_*`。上限判定そのものは `read_zip_entry_result_with_limit()` に 64 バイトを渡す高速テスト（常時実行）で、xlsx 経路が実際にその防御を通っているかは実寸 50MB のフィクスチャを `search_xlsx_file` に通すテストで見る（常時実行する。`#[ignore]` にしない理由は `docs/TESTING.md` の S-2）。
+
+#### DP-PARSER-12: **`BINARY_EXTS` は「開かずに済ませる」ための表で、正しさは中身の NUL 判定が担う**（`searcher.rs::BINARY_EXTS` / `searcher.rs::enumerate_target_files` のサイズ判定 / `parser_registry.rs::head_looks_binary` / `binary_or_text_fallback`）
+
+**結論**: `BINARY_EXTS` に載せるのは、同じ拡張子を使う有名なテキスト形式が存在しないものだけ。`obj`（Wavefront OBJ）・`pdb`（Protein Data Bank）・`lib`（SPICE/KiCad ライブラリ）・`db`・`class`（独自形式の日本語テキストとしての利用例がある）は載せず、未知拡張子として中身で判定する。中身の判定は「先頭 512 バイトに NUL があればバイナリ」だが、先頭が UTF-16 BOM（`FF FE` / `FE FF`）のときは NUL 判定を飛ばして `text::decode_bytes()` に渡す。
+**理由**: 未知拡張子には NUL 判定という安全網があるため、表から外しても本物のバイナリは除外される（理由の表示が「バイナリ形式（拡張子）」から「バイナリファイル（テキスト検索対象外）」に変わるだけ）。逆に表に載っているテキストには安全網がなく、取りこぼしを利用者が知る手段がない。誤りのコストが非対称なので、迷う拡張子は載せない側に倒す。MSVC の `.pdb`・`.lib` は実ファイルで最初の NUL がそれぞれオフセット 29・68（0 始まり。2026-09-28 `target/` 内で確認）、Java class は `CA FE BA BE 00`、SQLite は `SQLite format 3\0` で、いずれも 512 バイト以内に NUL がある。UTF-16 は ASCII 文字が必ず `xx 00` になるので、BOM の例外がないと `decode_bytes()` が対応しているのに手前で落ちていた（regedit の `.reg` 等）。
+サイズ上限（S-6）は中身の判定より先に走るため、そのままだと上限を超えた未知拡張子のバイナリ（50MB を超えるデバッグビルドの `.pdb` 等）は中身を見ずに「スキップ（サイズ超過）」になり、スキップ一覧・`skipped.csv` を埋めてしまう。そこでサイズ判定で上限を超えた未知拡張子のファイルに限り `head_looks_binary()` で先頭 512 バイトを読み、バイナリなら対象外（`BINARY_CONTENT_REASON`）として通知する。テキストなら従来どおりサイズ超過でスキップ。
+**トレードオフ**: 表から外した拡張子はファイルを開いて 512 バイト読むぶん遅くなる（ビルドフォルダの `.obj`/`.pdb` など）。S-6 の「本体は読まない」は、上限超過の未知拡張子ファイルについて先頭 512 バイトの読み込みだけ緩む（S-13 と同じ上限つきの読み込みで、メモリ量は増えない）。BOM のない UTF-16 は引き続きバイナリ扱い（`docs/KNOWN_LIMITATIONS.md`）。UTF-32LE BOM（`FF FE 00 00`）は先頭が UTF-16LE BOM と同じだが、`decode_bytes()` が UTF-16LE として化けさせるため例外から外し、バイナリ扱いにする。
+**回帰テスト**: `tests/integration/search_conditions.rs` の `test_ambiguous_ext_with_text_content_is_searched` / `test_ambiguous_ext_with_binary_content_is_not_target_by_content` / `test_utf16_with_bom_unknown_ext_is_searched` / `test_utf16_without_bom_and_utf32le_bom_are_not_target` / `test_oversized_unknown_ext_binary_is_not_target_not_skipped` / `test_oversized_known_format_is_skipped_not_binary`（例外が未知拡張子に限られること）。
+
+#### DP-PARSER-13: **フォルダ走査で拾えなかったものは必ず通知する**（`searcher.rs::enumerate_target_files` / `walk_error_msg`）
+
+WalkDir の走査エラー（アクセス拒否のサブフォルダ・存在しないルート等）は `Skipped`（理由「フォルダを読み取れません（OS のエラー文）」）として通知する。以前は `filter_map(|e| e.ok())` で捨てていたため、読めなかったフォルダが「該当なし」と区別できなかった（DP-PARSER-11 と同じ「無言の取りこぼしを作らない」原則）。
+シンボリックリンク・ジャンクションは追跡しない（walkdir の既定 `follow_links(false)` のまま）。リンク先が `\\server\share` だと S-9（UNC 拒否）を迂回して SMB 認証が走るため。ツリー内を指すリンクによる重複ヒットも防げる。追跡しないリンクは `NotTarget`（理由「リンク（シンボリックリンク・ジャンクションは追跡しない）」）として通知する。ジャンクションの `file_type` は dir ではなく symlink なので、フォルダ除外パターンはリンクにも名前で適用する（除外したリンクで対象外一覧を埋めないため）。検索ルート自体がリンクの場合は walkdir の既定 `follow_root_links(true)` により追跡される（S-14 の例外）。
+**回帰テスト**: `tests/integration/search_conditions.rs` の `test_unreadable_folder_is_reported_as_skipped` / `test_junction_is_not_followed_and_reported_as_not_target` / `test_excluded_junction_is_not_reported`（ジャンクションは管理者権限なしで作れるため、こちらで検証する）。走査エラーのテストは「存在しないルート」で代用しており、サブフォルダのエラーを相対パスで表示する分岐は未テスト（アクセス拒否フォルダを移植性のある形で作れないため）。
+
+#### DP-PARSER-14: **表計算の数値セルは格納値で、日付・時刻の書式のセルは日付の書き方で照合する**（`excel/date_text.rs` / `excel/xlsx_xml.rs::parse_date_xf_indices`・`is_date_format_code`・`parse_date1904`・`parse_sheet_cells_with_dates` / `excel/xls.rs::cell_search_texts`）
+
+**結論**: 数値セルは、xlsx は `<v>` の格納値、xls は calamine の値を `f64`/`i64` の `Display`（最短の往復表記。`1001.0` は `"1001"`）で文字列化して照合する。日付・時刻の表示形式を持つ数値セルだけは、シリアル値の代わりに `date_text::date_texts` の候補（`2026/4/1`・`2026/04/01`・`2026年4月1日`。時刻があれば ` 9:00`（ゼロ埋めの候補は ` 09:00`）を付け、整数部が 0 の値は時刻だけの `9:00`・`09:00`。秒は 0 でなければ付ける。負の値・非有限の値・9999/12/31 より後は日付にせず格納値で照合する）を先頭から照合し、最初にヒットした候補を全文にする。シリアル値ではヒットしない（候補の書き方とシリアル値を外すことはユーザー決定 2026-10-13）。xlsx と xls は同じ関数で候補を作るので、同じ日付セルは形式によらず同じ書き方でヒットする。`1,000` や `10%`、和暦などのその他の表示形式は反映しない（書式エンジンの再実装に近いため 2026-09-28 に見送った判断を維持）。
+**日付の判定**: xlsx は styles.xml の `cellXfs` の `numFmtId` から決める（`parse_date_xf_indices`。取り消し線の集合と違い、オプションに関係なく常に読む）。`numFmt` 要素を書かずに番号だけで参照できる組み込み書式は ISO/IEC 29500-1 の numFmt の一覧（Microsoft Learn の `DocumentFormat.OpenXml.Spreadsheet.NumberingFormat` の Remarks に転載）に基づき、全言語共通の 14〜22・45・47 と、ja-JP / zh-TW / zh-CN / ko-KR の一覧で日付・時刻になっている 27〜36・50〜58 を日付とする。46 `[h]:mm:ss` は経過時間なので日付にしない。`numFmt` で書式文字列が明示された番号は明示を優先する（ハンガリー語の通貨書式を 34 で明示したファイルが external_corpus にある）。明示として読むのは `numFmts` の中の `numFmt` だけで、`dxfs`（条件付き書式の差分書式）の `numFmt` は番号の意味を変えない。書式文字列の判定（`is_date_format_code`）は、最初の区画に `y m d h s` があれば日付で、引用符・`\`・`_`・`*` の次の文字・`[…]` の中は除き、`[h]` などの経過時間は日付にしない。セルの `s` 省略時は xf 0。1904 年基準は `workbookPr/@date1904`（`1`/`true`）。xls は calamine が書式から判定した `Data::DateTime` のうち `is_datetime()` のものを日付にする（経過時間 `is_duration()` は格納値のまま）。
+xlsx の `t="n"` と `t` 省略は ECMA-376 `ST_CellType` の既定値により同じ意味なので同じ扱いにする。以前は `t` 省略だけを照合し、`t="n"` を明示する生成ツールのファイルや xls では数値セルが照合されなかった。真偽値（`b`）・エラー（`e`）・ISO 日付（`d`）は照合しない（`d` を日付の書き方にするのは今回の範囲外）。
+ods は `<text:p>` の表示文字列を読むため、この項目の対象外（表示値で照合される）。
+**トレードオフ**: 日付・日時・時刻の区別は書式ではなく値で決める（整数部 0 なら時刻だけ、小数部 0 なら日付だけ）。そのため、日付だけの書式のセルに時刻を含む値が入っていると、画面に出ない時刻も候補に付く（`2026/4/1` は部分一致するので日付の検索には影響しない）。逆に `yyyy"年"m"月"` のように日を出さない書式でも `2026/4/1` でヒットする。
+**未検証の限界**: (1) `f64` の `Display` は指数表記を使わない（`1e20` は `"100000000000000000000"`）。Excel が `<v>` に `1E+20` のような指数表記を書く場合、極端に大きい・小さい値だけ xlsx と xls でヒットが食い違う可能性がある（Excel の実出力は未確認）。(2) xls の 27〜36・50〜58 は、FORMAT レコードに書式文字列があるときだけ calamine が日付と判定する（calamine の組み込み一覧は 14〜22・45〜47 だけ）。日本語版 Excel が .xls にこの記録を書くかは未確認で、書かないなら和暦・年月日の書式の .xls の日付は格納値で照合され、xlsx とヒットが食い違う。(3) 実ファイルで確認したのは、日本語版 Excel が `numFmt` を書かずに 31 で参照した xlsx（GIF fixture）だけ。明示の `numFmt` が組み込みより優先されることは合成 fixture でのみ確認（external_corpus の該当ファイルは 34 を使うセルが無い）。(4) 日付への変換は calamine の `ExcelDateTime::as_datetime` に揃えるので、その癖も引き継ぐ。シリアル値 60（Excel が架空の 1900/2/29 と表示する値）は 1900/2/28 になり、59 と同じ書き方になる。秒はミリ秒に丸めたあと切り捨てる（Excel の表示の丸めと一致するかは未確認）。1904 年基準のブックでも整数部が 0 の値は時刻だけにする（Excel の日付書式なら 1904/1/1 が付く）。(5) xls の `search_xls_file` が `has_1904_epoch()` を候補の作成に渡す 1 行は、1904 年基準の .xls fixture が無いためテストで守っていない（候補を作る関数の 1904 年基準は単体テストで確認）。
+**回帰テスト**: `excel::date_text::tests`（7 本）、`excel::xlsx_xml::tests` の `date_and_time_format_codes_are_dates` / `number_text_and_elapsed_time_format_codes_are_not_dates` / `date_xf_indices_follow_implied_and_explicit_number_formats` / `date_xf_indices_ignore_number_formats_of_conditional_formatting` / `date1904_is_read_from_workbook_pr` / `number_cell_without_a_style_uses_xf_0_for_the_date_check` / `explicit_numeric_type_is_searched_like_omitted_type`、`excel::xls::tests::numeric_cells_use_stored_value_and_date_cells_use_date_texts_like_xlsx` / `date_cells_of_a_1904_workbook_use_the_1904_epoch`、`tests/integration/extraction_coverage.rs` の `xlsx_date_cells_*`（2 本）、実ファイルの `gif_realworld::gif_xlsx_japanese_builtin_date_format_is_searched_as_a_date`（ignored）。
+
+#### DP-PARSER-15: **抜粋の範囲は最初の一致で決め、その中にある一致すべてに印を付ける**（`matcher.rs::highlight_match_from`）
+
+**結論**: 抜粋（`highlighted`）の範囲は、従来どおり最初の一致の前後 `MATCH_CONTEXT_CHARS` 文字で決める。その範囲に収まる 2 つ目以降の一致にも `\x01…\x02` を付ける。`;` 区切りの複数語（結合した 1 本の正規表現。DP-SEARCH-1）も、同じ語の繰り返しも対象になる。範囲の端にかかる一致・範囲の外の一致・0 幅の一致には付けない（抜粋の長さを変えないため）。各印の中身は DP-PARSER-8 の上限で個別に省略する。`start` / `end` は最初の一致のままで、PDF の行番号の逆算（DP-PDF-1）は変わらない。
+**壊れ方**: 2 つ目以降の一致は、正規化後のテキスト全体に `Regex::find_at` を位置をずらして当てて探す。残りの部分文字列を切り出して `find` すると、`\b` や `^` が切り出し位置を先頭とみなして誤判定する。位置は正規化前後の対応表（`char_map`）で元テキストに戻す。戻さないと、半角カナの濁点のように正規化で文字数が変わるテキストで、印が別の文字にずれる。
+**トレードオフ**: 1 ページを 1 本の文字列として照合する PDF（DP-PDF-1）では、ある結果の抜粋に、別の行として別の結果になっている一致の印も入りうる。全文（詳細ペイン）の印は範囲で切らずに全部付ける別の関数（`mark_all_matches`。DP-UI-7）。2 つ目以降の一致を探す `find_at` は、範囲の中に一致が無いと範囲の端を越えてテキストの末尾まで走査する。テキストを範囲の端で切って探すと末尾の `\b` / `$` の判定が変わるので、正しさを優先した。1 回の呼び出しは元々正規化などでテキスト長に比例するため計算量の次数は変わらないが、PDF のページ単位の照合では一致ごとに 1 回ぶんの走査が増える（未計測）。正規化のまとまり（`㍻` → `平成`、`à` + U+0301。DP-SEARCH-1「正規化の単位」）の途中で一致が終わると、印はまとまりの終わりまで広げる（`matcher::orig_end_of` / `end_map`）。2026-10-20 より前は終端がまとまりの先頭に戻り、印が空（`\x01\x02`）や短くなっていた。前の印がまとまりの終わりまで広がった結果、同じまとまりの中の 2 つ目以降の一致がその印に含まれる場合は、印を付けない（回帰テスト: `matcher::property_tests::highlighted_mark_alone_matches_the_term`、`matcher::tests::highlight_match_extends_the_mark_to_the_end_of_a_normalization_cluster` / `mark_all_matches_extends_marks_to_the_end_of_a_normalization_cluster` / `matches_inside_an_already_marked_cluster_get_no_extra_mark`）。
+**回帰テスト**: `matcher::tests` の `highlight_match_marks_every_match_inside_the_excerpt` / `highlight_match_keeps_the_leading_ellipsis_with_several_marks` / `highlight_match_elides_a_long_later_match_on_its_own` / `highlight_match_does_not_mark_matches_outside_or_across_the_excerpt_end` / `highlight_match_marks_each_keyword_of_a_combined_pattern` / `highlight_match_marks_later_matches_with_original_width_characters` / `highlight_match_maps_later_matches_back_when_normalization_shortens_the_text` / `highlight_match_does_not_mark_zero_width_matches_after_the_first`。
+
+### 非同期処理・スレッド
+
+#### DP-ASYNC-1: **`start_search()` は4段階のオーケストレーターに徹する**（`searcher.rs`）
+
+**結論**: `start_search()` は4段階を順に呼ぶオーケストレーターに徹し、**`Done` と `Progress(0, total)` の送出をここに集約する**。
+**壊れ方**: 終了通知が経路ごとに散らばると UI が「検索中」のまま固まる。実際、総数通知を `process_files()` の先頭へ移したところ、`build_thread_pool()` 失敗経路で `Progress` が丸ごと欠落する回帰を作った。
+
+`compile_patterns()`（正規表現一式）→ `enumerate_target_files()`（列挙 + サイズ/日時/グロブのふるい）→ `build_thread_pool()`（rayon プール）→ `process_files()`（並列 + 逐次の実処理）の順に呼び、最後に `Done` を送る。**`Done` の送出は `start_search()` に集約する**（各段階は `Error` を送って `None` を返すだけ）。理由: 検索の終了通知が経路ごとに散らばると、UI が「検索中」のまま固まる不具合を作りやすいため。同様に**総数の通知 `Progress(0, total)` も `start_search()` が送る**（`process_files()` ではない）: `build_thread_pool()` が失敗して `Error` → `Done` で終わる経路でも UI が総数を受け取れる状態を保つため（上記「壊れ方」で踏んだ回帰の再発防止として、この集約設計に固定している）。`process_files()` は完了カウンタ `done_count: Arc<AtomicUsize>` と総数 `total` を並列パス・逐次パスで共有する（進捗は両者を合算して総数に到達する）。**キャンセルの見方は両パスで意図的に非対称**で、並列パスはファイル単位に加えて結果送信中もガードするが、逐次パスはファイル単位のみ。`.doc`/`.ppt` が常に `Err` を返す現状では逐次側の `batch` が空なので実害はないが、将来 COM 実装が入る場合は非対称として扱うこと。この非対称ゆえ `Err` 側のみ `send_file_error()` に集約し、`Ok` 側は両パスに書き下している。
+
+#### DP-ASYNC-2: **タイムアウトスレッド漏れ**
+
+詳細は「非同期処理の仕組み」節のタイムアウト説明を参照（既知の制限）。
+
+### PDF
+
+#### DP-PDF-1: **PDF の fuzzy モードはページ単位でマッチする**（`pdf.rs::search_pdf_text`）
+
+従来 PDF は行単位でマッチしていたが、`pdf_fuzzy_whitespace=true` かつ非正規表現モードのときだけ、`\x0C` で区切ったページ全体を1つの文字列としてマッチさせる。理由: `build_fuzzy_pdf_pattern` が挿入する `\s*` は改行にもマッチするが、先に行単位へ切ってしまうと改行が消えて跨げないため。pdf_oxide は視覚的に一続きの語を別行として出力することがあり（実ファイルで確認。`extract_text_lines()` は同じ入力を1行にまとめる）、行単位のままではその語がヒットしない。マッチ位置は `matcher::highlight_match_from`（元テキストの char インデックスを返す）で取得する。`location` の行番号を逆算するのは `\x0C` を含まない**単一ページのときのみ**で、複数ページ時は従来どおり `sheet_or_section` に `ページN` を入れ `location` は空にする。1ページ内の複数マッチは行範囲ごとに1件。同一行範囲内の2件目以降は報告しない（行モードと同じ粒度。A2 で複数語が同じ行にあるとき1行にまとめるため。次の検索開始位置はマッチ末尾ではなく `pdf.rs::line_range_end`（`spanning_lines` と共有）が返す行範囲の末尾まで進める。Important 2, 2026-09-20）。別の行にある複数出現は引き続き別々の行として報告される。`highlighted` / `full_value` は改行を空白に潰す（該当箇所列が1行ラベル、`full_value` が CSV の1セルのため）。**正規表現モードは対象外** — `build_fuzzy_pdf_pattern` が `\s*` を挿入しないためページ単位にする利点がなく、`^` `$` がページ先頭/末尾を指して行アンカーが壊れる副作用だけが残る。
+
+#### DP-PDF-2: **PDF 抽出は `extract_tables: false` で行う**（`pdf.rs::search_pdf_file`）
+
+**結論**: `pdf.rs::search_pdf_file` は表抽出を無効化する。確実に発生する重複ヒットを避けるため、未再現の取りこぼしリスクを承知で受容したトレードオフであり、**「コストなし」ではない**。
+**壊れ方（有効に戻すと）**: **タグなし PDF で**、1個の `Tj` が複数セルにまたがる span が本文にも表にも出力され、同じ語が2件ヒットする（固定幅フォントで1行を空白整列して描く帳票系 PDF が該当）。タグ付き PDF は構造ツリー側の分岐に入るため元から無影響。
+**トレードオフ**: タグなし PDF の分岐で上流の並び順ゲートの第2項が死に、「多段組シグナルの出所が表だけ」のページで row-aware ソートが走らない可能性がある。再現ファイルは入手できず未再現。
+**回帰テスト**: `tests/integration/pdf_table_duplicate.rs`
+
+`pdf_oxide` の `extract_text()` は `extract_tables: true` を内部で固定しており、検出した表領域を `Table::render_text()` で再出力する。二重出力を防ぐ「表セルに属する span を本文フローから除去する」判定は **セル bbox への包含（±0.1pt）** と **セルテキストとの完全一致** の2段しかないため、**1個の `Tj` が複数セルにまたがる span** はどちらの網にもかからず本文にも表にも出て、同じ語が2件ヒットしていた（固定幅フォントで1行を空白整列して描く帳票系 PDF が該当。1つの `TJ` 配列でオフセット指定する場合は span が分割されるので発生しない）。**これは「コストなし」ではなく受容したトレードオフである**。タグ付き PDF（`/MarkInfo /Marked true` か `/StructTreeRoot` あり、かつ `/MarkInfo /Suspects true` でない）では構造ツリー側の分岐に入り `tables` は計算後に捨てられるため元から無影響。一方タグなし（および Suspects=true）分岐では、上流の並び順選択が `!is_multi_column_page(&spans) || (!tables.is_empty() && multicol_signal_is_tabular(&spans, &tables))` というゲートを持ち（0.3.77 時点。行番号は `cargo update` で腐るので `multicol_signal_is_tabular` の名前で辿ること）、`tables` が常に空になることで**第2項が死ぬ**。「多段組シグナルの出所が表だけ」のページで row-aware ソートが走らず content-stream 順のまま残る可能性があり、その場合は語の間にセルテキストが割り込んで fuzzy パスでも取りこぼしうる。上流コメントが挙げる再現ファイル（PMC8078162）は入手できず、4列12行の表が支配的な合成ページでは劣化を再現できなかった。**未再現のリスクを承知のうえで、確実に発生する重複ヒットの方を優先して無効化している**。なお通常のページで観測できる差は行間の空行が増えることだけで、検索結果には影響しない（行単位パスは `search_pdf_text` が `line.trim()` で空行を捨てる。既定の fuzzy パスは行で切らないが、増えるのは空白文字なので `build_fuzzy_pdf_pattern` の `\s*` が吸収する）。回帰テスト: `tests/integration/pdf_table_duplicate.rs`（合成 PDF。実ファイルでの発生頻度の証拠ではない点はテスト冒頭のコメント参照）。
+
+#### DP-PDF-3: **`pdf_fuzzy_whitespace` の既定値は `true`**（`session.rs::FormState::default`）
+
+上記の分断は利用者から見て原因が分からず、OFF のままだと気づかないまま取りこぼす。`SearchCriteria::default()`（derive）は `false` のままなので、テストで `..Default::default()` を使うと行単位パスになる点に注意。
+
+#### DP-PDF-4: **ページ抽出の失敗はファイル全体を落とさず、失敗ページを空スロットとして読み飛ばす**（`pdf.rs::assemble_pages_text` / `resolve_extraction_result`）
+
+ページループは純粋関数 `assemble_pages_text(page_count, extract)` に切り出してあり、失敗ページは空文字列のまま `\x0C` 区切りのスロットを維持する（詰めない）。`search_pdf_text` は `split('\x0C')` の位置でページ番号を復元するため、スロットを詰めると後続ページの「ページN」がずれる。戻り値は `(連結テキスト, 最初の失敗理由)` で、全ページ失敗時のみ `Err`。
+
+`resolve_extraction_result` はスキャン PDF 判定（`is_scan_pdf`）と部分失敗の優先順位を決める: 成功ページに文字が無く、かつ失敗ページがある場合は「スキャンPDF（テキスト未検出）」ではなく抽出失敗理由を返す（破損ページを画像 PDF と誤診断しない）。失敗ページがあっても成功ページに文字があれば通常どおり検索し、失敗したページ番号を警告としてスキップ一覧（「エラー」タブ）に載せる（2026-10-13。以前は上位へ伝わらなかった）。
+
+**警告の経路**: ページ番号はページごとの抽出のクロージャが記録し（`assemble_pages_text` の戻り値は変えていない）、`partial_failure_warning` が文にする（6 ページ以上は先頭 5 ページと残りの数）。`search_pdf_file_with_warnings` → `FileSearcher::search_with_warnings`（既定の実装は警告なしで、PDF だけが上書きする。ほかのパーサーは変更不要）→ `parser_registry::dispatch_with_warnings` → `searcher::search_file`（`Ok((results, warnings))`）→ `process_files` が結果を送ったあと `send_file_warnings` で `SearchMsg::Skipped` にする。**警告はヒットの有無にかかわらず送る**（探している語が読めなかったページにあるかもしれないので、0 件のときこそ必要）。`file_not_contains` でファイルごと除外したときは警告も出さない。`dispatch`・`search_pdf_file` は警告を捨てる薄いラッパーとして残す（テストと `file_not_contains` の第 2 パス用）。スキップ一覧に載るので、同じファイルが結果と「エラー」タブの両方に出ることがある。
+**未検証の限界**: (1) 通知されるのは pdf_oxide がそのページで `Err` を返したときだけ。内容ストリームが壊れた（不正な FlateDecode）ページと、存在しないオブジェクトを `/Contents` で参照するページを合成して試したところ、どちらも `Err` ではなく空文字列を返した（2026-10-13、pdf_oxide 0.3.77）。このように空として返るページは、文字の無いページと区別できず通知されない。(2) 上の理由で一部のページだけが `Err` になる PDF を作れず、PDF の上書き（`search_with_warnings`）から検索ループまでの配線は端から端までのテストで守っていない。単体テストは `partial_failure_warning_*`（文）と `searcher::tests::file_warnings_are_sent_to_the_skipped_list_with_the_relative_path`（送信）。
+
+#### DP-PDF-5: **「照合するパターン」は `parser_registry::PatternSet` に一本化し、PDF fuzzy 変換は呼び出し側（`compile_patterns`）が行う**（解消済み、2026-09-19）
+
+**旧設計の問題**: `pdf_fuzzy_whitespace` 有効時、`pdf.rs::search_pdf_text` は `dispatch()` から渡された `Regex` 引数を無視し、`criteria.search_pattern`（生文字列）から `matcher::build_fuzzy_pdf_pattern()` で独自にパターンを再構築していた。「照合するパターン」は `dispatch()` の引数 `pattern` と `criteria.search_pattern` の2経路に分かれていた。そのため `file_not_contains` の第2パス（`searcher.rs::search_file` が除外パターンを `dispatch()` に渡す経路）でも、常に主検索語（`criteria.search_pattern`）で照合されてしまっていた。結果として、主検索にヒットした PDF はファイル除外パターンが非空なら常に除外されていた。
+
+**解消した設計**: パターンを渡す経路を `parser_registry::PatternSet<'a> { general: &'a Regex, pdf: &'a Regex }` の1本に統一した。`searcher.rs::compile_patterns()` が主検索・`file_not_contains` それぞれについて「通常版」と「PDF fuzzy 変換版」の組を事前に構築し（`pdf_fuzzy_whitespace` が有効なら `matcher::build_fuzzy_pdf_pattern()` / `build_combined_fuzzy_pdf_pattern()` で変換、無効なら通常版のクローン）、`CompiledPatterns` に両方保持する。保持には所有型 `parser_registry::OwnedPatternSet { general, pdf }` を使い（`as_ref()` で借用版 `PatternSet` に変換）、`file_not_contains: Option<OwnedPatternSet>` とすることで「通常版だけあって PDF 版が無い」状態を型で作れなくしている（フォールバック分岐を持たない）。`dispatch()` は `parser.format() == FileFormat::Pdf` のときだけ `patterns.pdf` を、それ以外は `patterns.general` を `FileSearcher::search()` に渡す（`FileSearcher` trait 自体・PDF 以外の11パーサーは無変更）。`pdf.rs::search_pdf_text` は渡された `pattern` 引数をそのまま `effective_pattern` として使い、`criteria.search_pattern` からの再構築は行わない。
+
+**PDF 版を選ぶ場所**（2026-10-13 時点で 3 か所）: `parser_registry::dispatch_with_warnings`（照合）、`searcher.rs::search_file` の語ごとの後判定（DP-SEARCH-1）、`SearchController::full_text_markup`（詳細ペインの全文の印。DP-UI-7）。後の 2 か所は拡張子から `parser_registry::format_of` で判定し、`dispatch` と同じく PDF なら `pdf`、それ以外と未知の拡張子は `general` を使う。判定を変えるときは 3 か所をそろえる。
+
+`matcher::build_combined_fuzzy_pdf_pattern()` を新設した理由: `build_combined_pattern()` が返す結合後文字列（`(?:pat1)|(?:pat2)`）は既にエスケープ済みのため、これを `build_fuzzy_pdf_pattern()`（文字ごとに再エスケープして `\s*` を挿む）に通すと二重エスケープで壊れる。そのため `file_not_contains` の `;` 区切り生パターンから個別に fuzzy 変換してから結合する専用関数にした（`build_combined_pattern` と共通の内部ヘルパー `build_combined_pattern_with` を介して重複を避けている）。
+
+#### DP-SEARCH-1: **複数キーワード一括検索（A2）は結合 regex 1本でパーサーに渡し、語の帰属は `searcher.rs` の後判定で決める**（`searcher.rs::compile_patterns` / `search_file`）
+
+**結論**: 検索パターン欄の `;` 区切り語は `matcher::build_combined_pattern` / `build_combined_fuzzy_pdf_pattern` で結合した1本の正規表現としてパーサーに渡す（パーサー側は無変更）。「どの語にヒットしたか」（`MatchResult::matched_terms`）は、`dispatch()` の結果（`full_value`）に対して `searcher.rs::search_file` が語ごとの後判定パターン（`TermPattern`）で個別に `is_match` して決める。語ごとのパターンも `OwnedPatternSet` と同様に `general`/`pdf` を対で持ち、ファイル種別（`parser_registry::format_of`）で選ぶ（PDF fuzzy モードでは `full_value` が空白入りになるため `.general` では一致しない。DP-PDF-5 と同じ理由）。
+**壊れ方**: 後判定に常に `.general` を使うと、PDF fuzzy モードでヒットしているはずの語が `matched_terms` から漏れる（回帰テスト: `tests/integration/matched_terms.rs::pdf_fuzzy_whitespace_matched_terms_uses_fuzzy_pattern_not_general`）。
+**正規化の一致**（Important 1, 2026-09-20）: `compute_matched_terms` の後判定と、`search_file` 内の `exclude_regexes` 適用（`results.retain`）は、いずれもパーサー側の照合（`matcher::highlight_match_from` → `normalize_text_with_map`）と同じ正規化を行う `matcher::normalize_for_match` で結果行のテキストを **1 行につき 1 回** 正規化し、N 語・M 本の除外パターンはその戻り値に対して `is_match` する（語ごとに正規化し直すと行あたり N 回のコピーになる）。2026-09-20 時点の本文側は 1 文字ずつ NFKC していて結合文字を合成しなかったため、文字列全体への NFKC（`matcher::normalize_pattern`）で後判定すると主検索と食い違っていた（回帰テスト: `searcher.rs::tests::matched_terms_combining_character_matches_same_normalization_as_parser` / `exclude_pattern_combining_character_excludes_line_matching_parser_normalization`）。語が1つのときは後判定をせず、その語をそのまま返す（`dispatch()` が返す `full_value` は定義上すでに主検索パターン＝その語にヒットしているため）。
+**正規化の単位**（2026-10-20）: 全角半角を無視するとき、本文側の `matcher::normalize_text_with_map` の結果は検索語側と同じ「文字列全体への NFKC」と一致する。本文は「一緒に正規化しないと結果が変わる文字のまとまり」（NFKD の先頭が非スターターの文字＝結合文字・半角濁点などは前の文字に付く。スターターでも直前の正規化後の文字と `compose` できるもの＝ハングル字母などは付く）に区切ってまとまりごとに NFKC し、位置対応表はまとまりの先頭の元文字を指す。まとまりの NFKC はスターターが来たときだけ計算する（結合文字のたびに計算し直すと、結合文字が k 個続く細工された入力で O(k²) になる）。ASCII だけの文字列は素通しする。そのため分解形（NFD）の本文 `か` + U+3099 も、入力した `が` で見つかる。照合は正規化後の文字単位で行うので、`ｶﾞ`（= `ガ`）の中の `ｶ`、単独の濁点、`cafe` + U+0301（= `café`）の中の `cafe` はヒットしない（仕様。2026-10-20 決定）。全角半角を区別するときは正規化しないので、分解形の本文は合成済みの語では見つからない。回帰テスト: `matcher::property_tests`（`text_normalization_equals_whole_string_nfkc` / `literal_search_finds_every_substring_of_the_text`）、`matcher::tests::normalized_with_map_composes_nfd_kana` / `normalized_with_map_composes_hangul_jamo` / `highlight_match_finds_precomposed_term_in_nfd_text`。
+**語別集計**（2026-09-29）: 結果ツールバー（当時は統計バー）の語別ヒット件数（`SearchSummary::term_hits`）は、`matched_terms`（`Vec<String>`）の要素と語一覧の完全一致で数える。`"; "` 連結文字列を分割し直して数えてはならない ── `\;` でエスケープした語（例: 語 `a; b`）が区切りと区別できず誤集計になる（`matched_terms` を `String` から `Vec<String>` に変えた理由。回帰テスト: `tests/integration/search_controller.rs::term_hits_counts_lines_per_term_in_input_order_including_zero`）。語の帰属を GUI 側で計算し直すと DP-PDF-5 と同じ「第 2 の経路」になるため、GUI は数えるだけにする。
+**エスケープ**: 検索パターン・除外パターン・ファイル除外パターンの3欄とも `;` 区切りだが、リテラルの `;` を検索したい場合は `\;` とエスケープする。分割・アンエスケープは `matcher::split_search_terms`（検索パターン欄。`;` が無ければ前後スペースを無加工で保持する契約を維持）/ `split_filter_terms`（除外パターン・ファイル除外パターン欄。`;` の有無に関わらず常に trim し、空文字列は「フィルタなし」＝0語になる）の1箇所（共通実装 `split_and_normalize_terms`）に集約し、3欄で共有する。非正規表現モードでは `\;` を `;` にアンエスケープしてから `build_pattern` に渡す（内部で `regex::escape` されるため）。正規表現モードでは無変換のまま渡す（regex クレートが `\;` を元々「リテラルの `;`」として解釈するため）。
+
+### XML 処理共通（OOXML / ODF）
+
+#### DP-XML-1: **XML ユーティリティは `xml_util.rs` に集約**
+
+**結論**: XML 処理の共通部品は `xml_util.rs` に集約する。**OOXML 共通のものを `excel/xlsx_xml.rs` に置かない**。
+**壊れ方**: OOXML 共通のヘルパーを `excel/xlsx_xml.rs` に置くと、`word/ → excel/` と `powerpoint/ → excel/` という依存グラフに無い辺が実装側にだけ生まれる（実際に発生していた）。
+
+ST_OnOff 属性判定（`wml_is_on()` — `<w:strike>` / `<w:vanish>` 共通の ON/OFF 判定）/ DrawingML 取り消し線判定（`dml_is_strike()`）/ run-level テキスト収集（`WmlRunState` / `DmlRunState`）/ XML 初期化共通化（`make_xml_reader()`: `trim_text=false` を設定）/ テキストバッファ抽象化（`TextBuffer`: push/take/clear）/ 属性値デコード（`attr_str(value: &str)`）/ イベントループ共通化（`XmlParseHandler` trait + `run_xml_loop()`。既定実装の扱いは DP-XML-6 参照）/ 属性値収集（`collect_attr_values(xml, tag_names: &[&str], attr_name: &str)`: 指定したローカルタグ名のいずれかを持つ要素から属性値を集める汎用ヘルパー。xlsx テーブル名・スライサー名、3形式共通の図形代替テキスト、pptx セクション名の実装で共用）/ タグテキスト収集（`collect_tag_texts(xml, local_name)`）/ グラフテキスト抽出（`extract_chart_texts()`: DrawingML `a:t` + 数値以外の `c:v`）/ SmartArt テキスト抽出（`extract_diagram_texts()`）を定義。後者3つは OOXML 共通で、xlsx / docx / pptx が使う（**Excel 固有ではないので `excel/xlsx_xml.rs` には置かない**。以前ここにあったため `word/ → excel/` と `powerpoint/ → excel/` という、上の依存グラフに無い辺が実装側にだけ存在していた）。PowerPoint 専用の `extract_pptx_comment_texts()` は `powerpoint/pptx.rs` が持つ。全フォーマット（docx/pptx/xlsx/odf）が `run_xml_loop` 経由でイベントループを共通化。ODF 固有の取り消し線スタイル収集は `odf/mod.rs::collect_strike_styles()` が別途担当。例外: `parse_workbook_sheets` / `parse_strike_xf_indices` / `parse_date_xf_indices`（xlsx_xml.rs）は `trim_text(true)` 依存のため、`parse_date1904` は最初の `workbookPr` で打ち切るため、直接ループを維持。
+
+#### DP-XML-2: **`RunFilter`（xml_util.rs）は run 単位のテキスト除外条件を集約する構造体**
+
+`skip_strikethrough` / `exclude_hidden` の bool を並べて引数渡しすると取り違えても型エラーにならないため、名前付きフィールドの構造体にした。`pub`（`pub(crate)` ではない）である理由: `word::docx::extract_paragraphs()` 等が `pub fn` で統合テスト `tests/integration/docx_parser.rs`（外部クレート扱い）から呼ばれており、引数型が `pub(crate)` だと E0446（private type in public interface）になるため。`WmlRunState` 自体は `pub(crate)` のまま据え置き。`DmlRunState`（.pptx/.xlsx の DrawingML）は `RunFilter` を取らない ── DrawingML に隠し文字の概念がなく、未使用フィールドを持つだけになるため意図的に非対称。
+
+#### DP-XML-3: **ODF `push_if_match`** (`src/odf/mod.rs`)
+
+ODF 3パーサー共通の「trim → `highlight_match` → `results.push`」ヘルパー。`pub(super)` で `odf/` サブモジュール内公開。コンテキストウィンドウ幅は ODF 慣例の 50 を使用。
+
+#### DP-XML-4: **ODF インライン脚注の退避/復元**
+
+`<text:note>` は `<text:p>` 内インライン要素のため、`odt.rs` のパーサーは `<text:note-body>` 開始時に `ParagraphState`（`odf/context.rs`）で外側段落コンテキストを退避し、終了後に復元する。脚注/文末注の区別は `<text:note text:note-class="footnote"|"endnote">` 属性で判定。`ParagraphState.itype` は `ItemType` 型。
+
+#### DP-XML-5: **`ph_type_of` ヘルパー** (`src/powerpoint/pptx.rs`)
+
+`<p:ph>` 要素の `type` 属性値を取り出すファイルローカル関数。`extract_hf_placeholders` / `extract_non_hf_paragraphs` の計4箇所で使用。
+
+#### DP-XML-6: **`on_general_ref` の既定実装は `on_text` へ委譲する**
+
+**結論**: `XmlParseHandler` の `on_general_ref` の既定実装は、安全側に倒して `on_text` へ委譲する。
+
+**壊れ方**: `quick-xml` は実体参照を `Event::Text` ではなく `Event::GeneralRef` として独立に配るため、既定を no-op にするとオーバーライドし忘れたハンドラーで `&` を含む語がコンパイルエラーにもテスト失敗にもならず静かに欠落する。実際 ODF 4 ハンドラーがこれで欠落していた。属性しか読まないハンドラーは `on_text` 自体が no-op なので影響しない。
+
+#### DP-XML-7: **ODF 3形式の入口処理は `odf/mod.rs::search_odf_file()` に集約**
+
+`search_odt_file` / `search_ods_file` / `search_odp_file` は、ZIP オープン → `content.xml`（必須）/ `styles.xml`（任意）読み出し → `collect_strike_styles()` → 結果への `file_path`/`file_name` 埋め込み、までが完全に同一だった。共通部を `search_odf_file(kind, path, criteria, parse)` に寄せ、各形式は `parse` クロージャ（`(content, styles, strike_styles) -> Vec<MatchResult>`）だけを渡す。`kind` は `"ODT"` 等のエラーメッセージ用ラベルで、既存のメッセージ文言を保つために引数化した。`styles_xml` をクロージャにも渡すのは、odp だけが `parse_odp_masters()` でマスタースライドを追加走査するため。取り消し線スタイル名の照合に使う `style-name` 属性の取り出しも `style_name(e)` として同ファイルに集約している（3形式・計4箇所で使用）。
+
+### Excel 固有
+
+#### DP-XLSX-1: **`CellContext`（excel/xlsx_xml.rs）はセル単位のスキップ判定を集約する構造体**
+
+**結論**: `parse_sheet_cells_with_dates` と `parse_cell_formulas` で同一の「どのセルを飛ばすか」の判断を `CellContext` に集約する。`handle_start()` の `bool` は**共通部分を処理したかを呼び出し側に伝える**ための戻り値。
+
+`parse_sheet_cells_with_dates`（セル値）と `parse_cell_formulas`（数式）は収集する中身が違うだけで、「どのセルを飛ばすか」の判断材料（非表示行/列・取り消し線スタイル）は同一。`<col>` / `<row>` / `<c>` の解釈と `should_skip_cell()` をここに集約する。`handle_start()` が `bool` を返すのは、**共通部分を処理したかどうかを呼び出し側に伝えるため**で、`<c>` のときだけ各ハンドラーが自分の収集バッファ（`value_buf` / `formula_buf`）をリセットする。
+
+#### DP-XLSX-2: **`on_empty` は共有しない（意図的な非対称）**
+
+**結論**: `on_empty` は共有しない（意図的な非対称）。ただし**対象要素のリストを `on_empty` 側に持たせない** — 要素集合は `CellContext::handle_start` の1箇所にしか置かない。
+**壊れ方**: `<f t="shared" si="N"/>` で `in_f=true` を立てると後続テキストが数式バッファに漏れる。また `<v>` Start の**無条件クリアを条件付きにすると即座に漏洩する**。この種の不整合はコンパイラが検知しないため設計で防ぐ。
+**回帰テスト**: `parse_cell_formulas_shared_formula_ref_does_not_leak_value` / `empty_v_element_does_not_leak_following_formula_text`
+
+`ParseSheetCellsHandler` は全要素を `on_start` に流すが、`ParseCellFormulasHandler` は構造要素だけを処理する。`<f t="shared" si="N"/>`（共有数式参照）は空要素でテキストを持たないため、`in_f=true` を立てると後続テキストが数式バッファに漏れるという回帰があり、そのガードを保つ必要がある。ただし**対象要素のリストを `on_empty` 側に持たせない**: `ParseCellFormulasHandler::handle_structural()` が `handle_start()` の戻り値で判定し、`on_start` / `on_empty` の両方がこれを経由する。要素集合が `CellContext::handle_start` の1箇所にしか無いので、`CellContext` に要素を追加したとき `on_empty` にだけ届かないという取りこぼしが構造上起きない（この種の不整合はコンパイラが検知しないため、設計で防ぐ）。回帰テスト: `parse_cell_formulas_shared_formula_ref_does_not_leak_value`。一方 `ParseSheetCellsHandler` 側は `<v/>` で `in_v` が残るが実害はない: push は `</v>` でしか起きず、整形式 XML ではその直前に必ず来る `<v>` Start が `value_buf` を無条件クリアするため。**この無条件クリアを条件付きにすると即座に漏洩する**。防御テスト: `empty_v_element_does_not_leak_following_formula_text` ほか。
+
+#### DP-XLSX-3: **inlineStr は `WmlRunState` に委譲し `</c>` でセル単位に push する**
+
+**結論**: inlineStr は `WmlRunState` に委譲し `</c>` でセル単位に push する。sharedStrings が `</si>` で連結するのと粒度を揃える。
+**壊れ方**: 粒度がずれると、同じ見た目のセルでも格納方式次第で run をまたぐ語がヒットしなくなる。
+
+sharedStrings が `</si>` で run を連結するのと粒度を揃えないと、同じ見た目のセルでも格納方式次第で run をまたぐ語がヒットしなくなるため（run 単位の取り消し線除外もこれで揃う）。run コンテナの判定に `<is>` ではなく `in_c` を使うのは、`<is>` を省く生成系があっても取りこぼさないため。
+
+#### DP-XLSX-4: **ふりがな（`<rPh>`）は検索対象から除外する（xlsx の sharedStrings / inlineStr 共通）**
+
+**結論**: ふりがな `<rPh>` は検索対象から除外する（sharedStrings / inlineStr 共通）。
+**壊れ方**: 素朴に拾うと「経費」＋「ケイヒ」→ `"経費ケイヒ"` と連結され、表示テキストが壊れ、基底文字列と読みをまたぐ誤マッチが起きる。**フラグは Start イベントでしか立てない** — 空要素 `<rPh/>` で立てると `</rPh>` が来ず以降の本文が丸ごと落ちる。
+**回帰テスト**: `parse_shared_strings_empty_phonetic_element_keeps_base_text` / `xlsx_*_phonetic_boundary_is_not_matched`
+**関連**: コメント本文へ広げない判断は DP-XLSX-6。
+
+`<si>` と `<is>` は同じ `CT_Rst` 型で、本文の後に `<rPh sb=".." eb=".."><t>ケイヒ</t></rPh>` と `<phoneticPr/>` を持てる。ふりがなも本文と同じ `<t>` を使うため、素朴に拾うと「経費」＋「ケイヒ」→ `"経費ケイヒ"` と連結される。**除外を選んだ判断**: (1) `full_value` / `highlighted` は UI・CSV に出るため表示テキストが壊れる、(2) 基底文字列と読みをまたぐ誤マッチが起きる（`"経費ケイヒ"` に対する `"費ケ"` 等）、(3) ふりがなは IME 変換時の自動生成で本文の著述内容ではない、(4) 読み側の再現率は失っても本文でヒットするため回復可能だが誤マッチは回復不能。calamine の xlsx リーダーも `is_phonetic_text` フラグで同じ除外をしている（`calamine/src/xlsx/mod.rs`）。本プロジェクトが `.xls` で使う BIFF リーダーは別実装だが、ふりがなを含む ExtRst ブロックを読み飛ばす（`calamine/src/xls.rs`）ため、結果として `.xls` 側とも挙動が揃う。**採らなかった選択肢**: ふりがなを別 `ItemType` として出す（コメント・名前付き範囲と同じ形）。本文を汚さず読み側の再現率も保てるが、需要が観測されておらず `<rPh>` の実ファイル出力形式も未検証のため現時点では採らない。**実装上の注意**: 「`<rPh>` 配下にいる」フラグは Start イベントでしか立てない。両ハンドラーの `on_empty` は Start と同じ処理に転送する（`<strike/>` 等の空要素を拾うため）ので、空要素 `<rPh/>` でフラグを立てると `</rPh>` が来ずに以降の本文が丸ごと落ちる ── `<f t="shared" si="N"/>` と同じ罠。回帰テスト: `parse_shared_strings_empty_phonetic_element_keeps_base_text` / `inline_string_empty_phonetic_element_keeps_base_text`、誤マッチ側は `tests/integration/office_integration.rs` の `xlsx_*_phonetic_boundary_is_not_matched`。
+
+#### DP-XLSX-5: **ヘッダー/フッターは書式コードを除き、左・中央・右の区画ごとに照合する**（`excel/xlsx_xml.rs::split_hf_sections` / `excel/xlsx.rs`）
+
+**結論**: `extract_hf_text()` が返す生の文字列を `split_hf_sections()` で `&L`/`&C`/`&R` の区画に分け、区画ごとに照合して別の結果にする（location は `ヘッダー(左)`、`フッター(偶数ページ・中央)` など）。書式コードは取り除き、印刷時に値が入るフィールドは Excel のヘッダー編集画面に倣った表記にする（`&P`→`&[ページ番号]`、`&N`→`&[総ページ数]`、`&D`→`&[日付]`、`&T`→`&[時刻]`、`&Z`→`&[パス]`、`&F`→`&[ファイル名]`、`&A`→`&[シート名]`、`&G`→`&[図]`。`&+`/`&-` は `+`/`-`）。区画とフィールドの扱いはユーザー決定（2026-10-12）。
+**壊れ方**: 生の文字列で照合すると、語の途中に入った書式コード（一部だけ太字にした `機&B密`、フォント指定の `&"ＭＳ ゴシック,太字"`、サイズの `&12`）で語が分断され、**その語がヒットしない**。以前はこの状態で、制御コードが見えるだけの問題として扱っていた。
+コードの一覧は ISO/IEC 29500-1 の evenHeader（§18.3.1.39）の本文（Microsoft Learn の `DocumentFormat.OpenXml.Spreadsheet.EvenHeader` の Remarks に転載）による。同じ区画のマーカーが繰り返されたときは出現順に連結する（同節の規定）。取り除くのは装飾（`&B &I &U &E &S &X &Y &O &H`）、`&"フォント名,種類"`、`&数字`（フォントサイズ）、`&K`＋色。
+**未検証の限界**（仕様に無い扱いを含む）: (1) 区画マーカーより前の文字列は中央とみなす（仕様に記述なし）。(2) `&&` は文字の `&` にする（仕様の一覧に無い。Microsoft のサポート記事「ワークシートのヘッダーとフッター」（https://support.microsoft.com/ja-JP/excel/headers-and-footers-in-a-worksheet）に、`&` を 1 つ入れるには 2 つ続けて入力するとある。保存形式でも同じ書き方になるかは実ファイルで未確認）。(3) `&K` のテーマ色は仕様上 `TTSNN` の 5 文字だが、符号の後の数字を 3 桁まで読む（3 桁で書く実ファイルは未確認）。(4) `&数字` は続く数字をすべてサイズとして読むので、サイズの直後に数字で始まる本文があると先頭の数字が落ちる。(5) `ST_Xstring` のエスケープ（`_x000A_` など）は復号しない（セル値の経路も同じ）。(6) 閉じない `&"` は残りをすべてフォント名として読み飛ばすので、それ以降の本文は照合されない（壊れたファイルの扱い）。(7) Excel の画面表記（`&[ページ番号]` など）は日本語版 Excel の表示との突き合わせ未実施（(2) の Microsoft の記事には表記の一覧が無い。第三者の解説記事 https://www.choge-blog.com/programming/excel-edit-header/ を Web 検索の要約で見た範囲では `&[ページ番号]` `&[シート名]` `&[パス]` `&[ファイル名]` の 4 つが一致した。記事本文は取得しておらず、残りは照合していない。2026-10-13 時点で開発環境に Excel が無い）。実ファイルで確認したのは GIF fixture の `&L&28GIFコアデータモデル　&A` の 1 種類だけ。
+並び順: 結果テーブルの並べ替えでは、場所の表示名をそのまま比べると 中(U+4E2D) < 右(U+53F3) < 左(U+5DE6)、フ < ヘ、偶 < 左 の文字列順になる。そこで `app_logic.rs::key_part` が、`HeaderFooter` の場所を `excel/xlsx.rs::hf_location_rank` の番号に置き換える。番号はヘッダー → フッター、通常 → 偶数 → 最初のページ、左 → 中央 → 右の順に付ける。表示名を作る `hf_location_label` と番号を求める処理は同じ定数表から作るので、両者は食い違わない。表示名が一致しない場所（docx の `HeaderFooter` など）は従来どおり文字列順にする（ユーザー決定 2026-10-12: 結果に並び順のフィールドを足す案は、組み立て箇所が 45 あるため採らなかった）。
+**回帰テスト**: `app_logic::tests::test_sort_keys_xlsx_header_footer_follows_the_page_layout_order`、`excel::xlsx_xml::tests::split_hf_sections_*`（9 本。区画マーカー無し・未知のコード・色の桁数・閉じない `&"` の境界を含む）、`tests/integration/extraction_coverage.rs` の `xlsx_header_footer_word_split_by_formatting_code_is_found_per_section`、実ファイルの `gif_realworld::gif_xlsx_header_hides_formatting_codes_and_names_its_section`（ignored）。
+
+#### DP-XLSX-6: **ふりがな（`<rPh>`）の除外はコメント（`xl/comments*.xml`）の `<text>` では対応しない**
+
+**結論**: ふりがな除外（DP-XLSX-4）はセル値の経路だけに適用し、コメント本文には広げない。
+**トレードオフ**: Excel 以外の生成系（openpyxl / LibreOffice / 業務システム）が `<rPh>` を書けば、コメント本文に読みが連結されて `full_value` に混入する（セル値経路と非対称になる）。実ファイルで観測されたら `in_rph` パターンをコメント経路にも広げる（実質3行＋テスト1件）。
+**関連**: セル値側の除外は DP-XLSX-4。
+
+`<text>` も（`<si>` / `<is>` と同じく）`CT_Rst` 型なのでスキーマ上は `<rPh>` を持てるが（ECMA-376 の `CT_Comment/text`。原文は未確認だが、既存フィクスチャの `<text><r><t>…</t></r></text>` という rich-run 構造と整合）、`ParseCommentsXmlHandler` は除外処理を持たない。**根拠（Microsoft Learn の Excel VBA リファレンスで逐語確認済み）**: ふりがな API はいずれもセルを対象に案内されている ── `Phonetic` オブジェクトは "Contains information about a specific phonetic text string **in a cell**"（`excel.phonetic`）、`Phonetics` コレクションは `Range` のプロパティ（`excel.range.phonetics`）、`Characters.PhoneticCharacters` は "use the Add method of the Phonetics collection to add phonetic information **to a cell**" と案内する（`excel.characters.phoneticcharacters`）。`Comment` オブジェクトのメンバーは `Delete` / `Next` / `Previous` / `Text` と `Application` / `Author` / `Creator` / `Parent` / `Shape` / `Visible` のみで、ふりがな関連は存在しない（`excel.comment`）。つまり**コメント本文にふりがなを付ける手順は文書化されていない**。ただし「Excel は書き出さない」と断定はしない: (1) `PhoneticCharacters` 自体は（非推奨ながら）文書化された付与手段であり、`Comment.Shape.TextFrame.Characters` から `Excel.Characters` に到達しうる。この経路が実際に無効かは未実測、(2) 実 Excel の出力そのものも未確認（この環境に Excel が無く COM 検証不可: `REGDB_E_CLASSNOTREG`）。**残るリスクと帰結**: 入力は Excel 以外（openpyxl / LibreOffice / 業務システム）もあり、それらが `<rPh>` を書けばコメント本文に読みが連結されて `full_value` に混入する（セル値経路と非対称になる）。実ファイルで観測されたら `in_rph` パターンをコメント経路にも広げる（実質3行＋テスト1件）。**スレッドコメントは構造上対象外**: `xl/threadedComments/*.xml` の `CT_ThreadedComment/text` は `x:ST_Xstring`（単純型）で、リッチテキスト構造自体を持てない（[MS-XLSX] threadedcomments スキーマで確認済み）。
+
+#### DP-XLSX-7: **xlsx の `pivotCache` は対応を見送る（対応済みのセル検索と重複ヒットになるため）**
+
+**結論**: `xl/pivotCache/` のピボットテーブルキャッシュデータは検索対象に追加しない（理由・回避策は `docs/KNOWN_LIMITATIONS.md`「xlsx の `pivotCache`（ピボットテーブルのキャッシュデータ）は未対応」）。
+**トレードオフ**: ピボットキャッシュは基本的に元ワークシートのセル値の複製であり、対応済みの「ワークシート上のセルの検索」と重複ヒットになる可能性が高い（再検討条件は `docs/KNOWN_LIMITATIONS.md`「xlsx の `pivotCache`（ピボットテーブルのキャッシュデータ）は未対応」参照）。
+
+手元の実 fixture（`tests/fixtures/GIF/` の xlsx 5件）には `xl/pivotCache/` が1件も存在せず、実データなしに設計すると憶測実装になるため見送っていた。2026-09-14 に LibreOffice core の qa fixture（`tests/fixtures/external_corpus/libreoffice/sc_PivotTable_CachedDefinitionAndDataInSync.xlsx`。出典・ライセンス・取得方法は `docs/TESTING.md`「外部OSS実ファイル fixture（external_corpus/）」参照）で実ファイルを確保し、中身を確認した。その結果、`cacheSource` は `worksheetSource ref="A1:K5" sheet="Sheet1"` を指しており、`cacheField` のフィールド名（`"A"`〜`"K"`）は由来ワークシートの見出しセルと同一だった。`pivotCacheRecords1.xml` の各レコードは、11フィールド中10個が直接の数値（`<n v="..."/>`）である。残る1個も `<x v="0"/>`/`<x v="1"/>` という形で `cacheField name="K"` の `sharedItems`（`<n v="1"/><n v="2"/>`、これも数値）へのインデックス参照にすぎない。いずれの経路でも文字列は登場しない。この実データ確認（2026-09-14）をもって、対応見送りを判断した。
+
+### 結果テーブルの並べ替え・絞り込み
+
+#### DP-SORT-1: **結果テーブルのソート順序は「タイブレーク連鎖が必ず終端する」ことを要件とする**（`app_logic.rs::sort_keys` / `compare_sort_keys`）
+
+**結論**: `sort_keys()` は選択列を先頭に、**表示している全情報**（表示列と、列から消えた隠しキー）を固定順で連ねる。見た目が違う2行には必ず順序が決まる状態を要件とする。
+**壊れ方**: 到着順が非決定的なため、連鎖が途中で尽きるとその時点で並びが実行ごとに変わる。安定ソートでは救えない。
+**回帰テスト**: `tiebreak_chain_accounts_for_every_column`
+**関連**: 列の表現は DP-SORT-2、連鎖の向きは DP-SORT-3、数値順は DP-SORT-4。
+
+検索結果は rayon ワーカーから mpsc で送られるため `results` への到着順が実行ごとに非決定的（「非同期処理の仕組み」参照）。したがって**同キー行を安定ソートで救うことはできず**、`sort_by` への変更だけでは実行ごとに並びが変わる問題は解決しない。`sort_keys()` は選択列を先頭に、フォルダ → ファイル名 → シート/セクション → 場所 → 種別 → ヒットした語 → 該当箇所 という固定順のキー列を返す（`ヒットした語` は A2 で末尾に追加、DP-SEARCH-1）。**表示している情報をすべて連鎖に含める**ことで、見た目が違う2行は必ず順序が決まる。特にスライド本文マッチは `location` が空文字（`powerpoint/pptx.rs`）なので、場所までの連鎖では同一スライド内の全段落が同キーのまま残る。形式（`ResultColumn::Format`）はファイル名の拡張子から決まるため冗長として連鎖に入れない。
+
+UI 再設計（2026-10）で一覧の列が 8 列から 6 列になり、シート・場所・種別は表示列でなくなった。**表示から消えても連鎖からは外さない**: 見た目が同じ行でも `item_type` だけが違うことがあり、外すと連鎖が途中で尽きて到着順に依存するから。消えた 3 つは `ResultColumn` ではなく `app_logic.rs` の内部型 `KeyPart`（`Col(ResultColumn)` / `Sheet` / `Loc` / `ItemType`）の隠しキーとして持ち、連鎖は `TIEBREAK`（フォルダ → ファイル名 → シート → 場所 → 種別 → ヒットした語）が定める。
+
+「場所」列を選んだときの先頭キーは **1 要素** `natural_key(シート) + "\0" + natural_key(場所)`（`head_key`）。`\0` はどの文字よりも小さく `natural_key` の出力に現れないので、この 1 本の比較が「シートで比べ、同じなら場所で比べる」と一致し、表示（`location_label` が合成するシート＋場所）と並びがずれない。先頭を 2 要素にしないのは、`compare_sort_keys` が先頭 1 要素だけに昇順/降順を適用する契約を保つため。選択列と同じ情報を持つ連鎖の要素は重ねて積まない（`is_same_as_head`）。
+
+終端キーに `full_value` ではなく `highlighted` を使うのは、`highlighted` が `MATCH_CONTEXT_CHARS` と `elide_middle()` で長さに上限を持つのに対し `full_value` は段落・PDF ページ全体で無制限だから（`highlighted` は該当箇所列の表示内容そのものなので、キー列が全部同値になる2行は、下の `natural_key` の衝突を除けば一覧の全列で見分けがつかない）。
+
+**キー列が同値でも別ファイルがありうる**: `natural_key` は数字をゼロ埋めして比べるため、「資料1.xlsx」と「資料01.xlsx」（フォルダ名の同種の衝突も）はキーが同じになり、シート・場所・該当箇所まで同じだと別ファイルの 2 行がキー列では同値になる。`sort_unstable_by` では到着順に引きずられて実行ごとに順序が変わるので、2 つの並べ替え（`compute_sorted_order` と `sort_by_folder`）は `compare_sort_keys` が `Equal` を返したとき `compare_keyed` が `results[i].file_path` の**生の文字列**を比べて決める。比較は選択列の昇順・降順に関わらず常に昇順（連鎖の向きは DP-SORT-3）。`file_path` はキー配列に積まず、添字から引く（行あたりのアロケーションを増やさない。実測は `docs/PERFORMANCE.md`「結果テーブルのソート」）。`file_path` まで同じなら同じファイルの同一行なので入れ替わっても見分けがつかない。
+**回帰テスト（file_path）**: `compute_sorted_order_breaks_natural_key_collisions_by_file_path` / `compute_folder_order_breaks_natural_key_collisions_by_file_path`
+
+#### DP-SORT-2: **列は `ResultColumn` enum で表す**（`app_logic.rs`）
+
+**結論**: 一覧の表示定義（`results_view.rs::LIST_COLUMNS`）・ソートキー（`sort_keys`）・セル描画が `ResultColumn` という1つの型を共有する。素の `usize` にしない。
+**壊れ方**: 素の `usize` だった頃は、列を1つ挿入すると連鎖の数値リテラル（旧 `TIEBREAK_COLS`）が**サイレントに別の列を除外**した。enum なら variant 追加で `match` が非網羅になりコンパイルエラーになる。
+**回帰テスト**: `result_columns_match_enum_order`（`app.rs`）、`tiebreak_chain_accounts_for_every_column`・`tiebreak_chain_order_is_fixed`（`app_logic.rs`）
+
+`ResultColumn` は一覧の**表示列 6 つ**（`Format` / `Folder` / `FileName` / `Location` / `MatchedTerms` / `Match`。`ALL` が表示順）。以前は素の `usize` が2クレート4箇所に散っており、列を1つ挿入すると連鎖の数値リテラル（`[0, 1, 3, 5, 4]`）が**サイレントに別の列を除外**した。variant を足すと各所の `match` が非網羅になってコンパイルエラーになる。連鎖の網羅性は `tiebreak_chain_accounts_for_every_column`（表示から消えた隠しキーが連鎖に残っていることも固定する）、並びは `tiebreak_chain_order_is_fixed`、表示定義と enum の並びの一致は `result_columns_match_enum_order` が固定する。ソート可否は `ResultColumn::is_sortable()`（該当箇所のみ不可）で決め、「最後の列以外」という位置関係では表さない。ファイル別表示の「場所」「該当箇所」の 2 列はこの型ではなく `GROUPED_COLUMNS` で持つ（ヘッダーのソートが無いため）。
+
+UI 再設計（2026-10）で、旧 `Ext`（拡張子）・`Sheet`・`Kind`（種別）の variant を消し、旧 `sort_key()`（列→1 キー）は `key_part()`（内部）と `sort_keys()` に置き換えた。形式バッジ（`Format`）が拡張子の列の後継で、シートと場所は `Location`（表示は `location_label`）に統合した。
+
+#### DP-SORT-3: **降順指定でもタイブレークキーは常に昇順**
+
+`compare_sort_keys()` は**先頭キーのみ昇順/降順に従い、タイブレークキーは常に昇順**にする（降順時に連鎖まで反転すると各グループ内のファイル名が逆順になり直感に反するため）。
+
+#### DP-SORT-4: **数値順は `natural_key()` が担保する**
+
+数値順は `natural_key()`（数字連続部を10桁ゼロ埋め）で担保する。Excel 列記法（`AA1` と `B10`）は列文字の桁数を考慮しないため辞書順のままだが、これは変更前と同じ挙動で退行ではない。
+
+#### DP-SORT-5: **フィルタ/ソートキャッシュは二段に分ける**（計算は `app_logic.rs`、キャッシュ管理は `app.rs::AppState::refresh_view_order`）
+
+**結論**: ソート順序は絞り込み文字列に依存しないため、`cached_sort_key` と `cached_filter_key` を**別に持つ**。検索中は並べ替えを保留する。
+**壊れ方**: 同居させると絞り込みボックスの**打鍵ごとに全件ソート**が走る。検索中に並べ替えると全体で O(n² log n) になる。
+**回帰テスト**: `filtering_a_sorted_list_equals_sorting_the_filtered_list` / `refresh_view_order_updates_cache_without_drawing`
+**関連**: 第2段の不変条件は DP-SORT-7、再計算タイミングは DP-SORT-8、純粋関数の置き場は DP-SORT-9、ファイル別表示の第3段は DP-SORT-10（本項の「二段」は並べ替えと絞り込みの 2 段。ファイル別表示も、Folder・昇順の全件ソートを件数が変わるまで使い回すので打鍵では再ソートしない。仕組みは DP-SORT-10）。
+
+ソート順序は絞り込み文字列に依存しないため、`cached_sort_key`（`SortOrderKey`: 結果件数・実効ソート列・昇順）と `cached_filter_key`（`FilterOrderKey`: + 絞り込み文字列）を別に持つ。同居させると絞り込みボックスの**打鍵ごとに全件ソートが走る**。第2段はソート済み順序を走査して絞り込むだけで、全順序であれば「ソートしてから絞り込む」＝「絞り込んでからソートする」が成り立つ（回帰テスト: `tests/integration/app_logic.rs::filtering_a_sorted_list_equals_sorting_the_filtered_list`）。**検索中（`search.is_running()`）は並べ替えを保留する**: `results` は検索中ほぼ毎フレーム増えて件数キーが変わり続けるため、ソートすると全体で O(n² log n) になる。検索中の並びはどのみち毎フレーム変わって読めないので、完了後に一度だけ並べ替える。実測値と採らなかった選択肢は `docs/PERFORMANCE.md`「結果テーブルのソート」参照。
+
+#### DP-SORT-6: **`cached_drilldown_files` / `cached_filter_key` / `cached_filtered_indices` はランタイム専用**
+
+キャッシュ再計算はフィルタ/ソートキーの変化で検知。`cached_drilldown_files` は結果ツールバーの「この N ファイルで再検索」の件数表示と実行に使用。直接 `results` から毎フレーム計算すると O(n) スキャンが走るため、キャッシュ更新タイミングに一元化。
+
+#### DP-SORT-7: **第2段のキーが第1段のキーの上位集合であるという不変条件は型で保つ**
+
+`FilterOrderKey` が `SortOrderKey` を**フィールドとして入れ子に持つ**。以前は両者が独立したタプル（`(usize, Option<usize>, bool)` と `(usize, String, Option<usize>, bool)`）で、要素が揃っていることを人間が目視で保つしかなかった。崩すと `cached_sorted_order` が更新されたのに絞り込み結果が古いまま残る（検索完了フレームでまさに起きる）。入れ子にしてあれば第1段にフィールドを足しても第2段に自動で入る。
+
+#### DP-SORT-8: **再計算は描画より前に呼ぶ（`draw_app` の先頭と、`results_view::show` の描画直前）**
+
+以前はこの計算が結果テーブルの描画関数の中にあったため、他の読み手（`save_results_dialog()` / ☰ メニューの「結果を保存（CSV＋条件、N 件）」）が「今フレームで結果テーブルが描画された」ことに暗黙依存していた。メニュー項目は入力パネル側にあり `CentralPanel` より先に描画されるうえ、結果が空なら結果表示は早期 return する。そこで `draw_app` が描画より前に `refresh_view_order()` を呼ぶ。回帰テスト: `app.rs::refresh_view_order_updates_cache_without_drawing`。
+
+`draw_app` の先頭で 1 回呼ぶだけでは足りない。結果ツールバーは入力パネルのあと・テーブルの前に描かれ、そこでの操作（「ファイル別｜一覧」の切り替え、「この N ファイルで再検索」、「解除」）が結果・キャッシュ・実効表示を変える。古いキャッシュ長をテーブルの行数に使い、空にされたキャッシュを添字で引くと panic した（ドリルダウン直後の panic）。そこで `results_view::show` が**描画の直前にもう一度** `refresh_view_order()` を呼び、行数もその後のキャッシュから読む。キーが同じなら比較だけで済む。回帰テスト: `drilldown_button_starts_search_immediately`（`app.rs`）。**原則: テーブルの行数・参照はキャッシュ更新の「あと」に、描画時点の値から取る。**
+
+#### DP-SORT-9: **純粋関数は `app_logic.rs` にある**（`compute_sorted_order` / `filter_sorted_order` / `drilldown_files` / `compute_folder_order` / `bundle_grouped_rows` / `build_grouped_rows`。最後の 1 つは単発の構築と等価性テストの基準用で、画面の更新経路は DP-SORT-10 の 2 つを使う）
+
+egui に依存しないので core 側の高速テストに載る。**テスト側でこのパイプラインを手書きで再現しないこと** ── 以前は `tests/integration/app_logic.rs` が `app.rs` の構築部と同じ処理をコピーしており、本番のキャッシュ再計算が壊れてもテストは緑のまま通った。
+
+#### DP-SORT-10: **ファイル別表示は第3段の行モデルで、検索中は一覧で描く。切り替え点は `effective_view` の 1 か所**（`app_logic.rs::compute_folder_order` / `bundle_grouped_rows` / `results_view.rs::effective_view` / `app.rs::refresh_view_order`）
+
+**結論**: ファイル別表示（既定）の行（見出し行 `FileHeader`・ヒット行 `Hit`）は、並べ終えたインデックスから `bundle_grouped_rows` が作って `cached_rows` に持つ（第3段）。実際に描く表示は `effective_view()` が決める: 検索中は `view_mode` に関わらず一覧（到着順）、完了後は `view_mode` に従う。
+**壊れ方**: 検索中にグループ化すると、並列検索で複数ファイルの結果が交互に届くため、先にあるグループへヒットが挿入されて下の行が跳ねる。DP-SORT-1・DP-SORT-5 の「検索中は並べ替えを保留し、完了時に一度だけ適用する」とも食い違う。
+**トレードオフ**: ファイル別表示の第3段は、打鍵や折りたたみのたびに束ね直す（O(n)、ソートなし。下記「コスト」）。並べ替えの結果を 2 組（一覧用の第1・2段と、ファイル別用の Folder・昇順の順序とその絞り込み）持つぶんメモリを使う。
+**回帰テスト**: `grouped_view_sorts_only_when_results_change`（打鍵・▼/▶ で全件ソートが走らず、件数が変わったときと検索完了時に 1 回だけ走る。ソート回数は `app_logic::folder_sort_runs()` で数える）/ `cached_folder_order_rows_equal_the_reference_for_every_filter_and_collapse`（キャッシュ経由の行が、その場で全件ソートして束ねる参照実装と一致する）/ `done_search_shows_grouped_view_and_running_search_shows_list` / `grouped_rows_are_cached_only_for_the_grouped_view` / `collapsing_rebuilds_rows_and_selection_survives_being_hidden` / `view_toggle_takes_effect_in_the_same_frame`（いずれも `results_view.rs`）
+**関連**: 並べ替えの保留は DP-SORT-1・DP-SORT-5、再計算の呼び出し位置は DP-SORT-8、選択とクリックは DP-UI-5・DP-UI-6。
+
+**行の並び（`GroupOrder::Sorted`）**: `sort_keys(r, ResultColumn::Folder)` の昇順（`compare_sort_keys`）でヒットを並べてから `file_path` ごとに束ねる。DP-SORT-1 の連鎖（最終タイブレークの `file_path` を含む）をそのまま使うので、「フォルダ → ファイル名 → シート → 場所 → …」の自然順になる。ただし `natural_key` は数字をゼロ埋めして比べるため、「資料1」と「資料01」のように衝突する名前では、別ファイルのヒットが交互に並ぶことがある（同じファイルのヒットが連続するとは限らない）。束ねる側が連続を仮定せず `file_path` の索引で集めるので、結果は正しい（`cached_folder_order_rows_equal_the_reference_for_every_filter_and_collapse` が衝突する名前で固定する）。したがって**ファイル別表示では `sort_column`（ヘッダークリックの列）は効かない**（ヘッダーのソートが無い。一覧に切り替えると保持された `sort_column` が再び効く）。`GroupOrder::Arrival` は `visible` の初出順で、グループ内も `visible` の順。
+
+**検索中の扱い**: 検索中は結果ツールバーが進捗の行（`running_row`）だけを描くので、「ファイル別｜一覧」のトグルは出ない（トグルは完了後の `done_row` にだけある。`results_toolbar.rs` の `show`）。検索中の描画は `effective_view` が常に一覧にし、検索前に選んだ `view_mode` は保持されて、完了時に一度だけグループ表示へ替わる。新しい検索を始めると `collapsed`・`selected` はクリアされる。
+
+**別案への切り替え点**: 別案は「検索中も到着順でグループ表示（既存のグループへは行を差し込む）」。`effective_view` の `(true, _) => Effective::List` の腕を `Effective::Grouped(GroupOrder::Arrival)` に替えるだけで、描画・`refresh_view_order` の第3段（どちらも `effective_view` で分岐する）が追従する。ただし第3段は検索中も毎フレーム（結果が増えるたび）走ることになり、コストは未計測。
+
+**第3段と順序のキャッシュ**: ファイル別（`Sorted`）の並びは並べ替え列に依存せず Folder・昇順に固定なので、一覧用の第1・2段とは別に持つ。
+- `cached_folder_order`（キー: 結果の件数）: 全結果を Folder・昇順に並べた順序（`compute_folder_order`）。**全件ソートはここだけ**で、件数が変わったとき（検索完了時を含む。検索中は一覧で描くので走らない）に 1 回だけ走る。
+- `cached_folder_filtered`（キー: 件数 + 絞り込み文字列）: 上の順序を `filter_sorted_order` で絞り込む。走査だけなので並びは保たれ、「ソートしてから絞り込む」＝「絞り込んでからソートする」（DP-SORT-5）。
+- `cached_rows`（キー `GroupCacheKey { result_len, filter, sort, collapsed_rev, order }`）: 上の順序を `bundle_grouped_rows` で束ねる（O(n)、ソートなし）。`sort`（一覧の並べ替え列）は `Arrival` のときだけキーに入れる。`Sorted` では結果が変わらないので入れない。一覧で描くときは `cached_rows` を空に戻す。新しい検索の開始で、これらはすべて破棄する。
+
+**コスト（10 万件・release の実測）**: かつては `build_grouped_rows(Sorted)` が、打鍵・▼/▶ のたびに可視行すべての `sort_keys` を作り直してソートしていた（1 回 約 155〜170 ms）。ソートをやめた後（`drilldown_files` の改善前に測定）は、打鍵が約 42〜51 ms、▼/▶ は束ね直しだけで約 10〜14 ms、検索完了後の初回構築は全件ソート 1 回を含めて約 195〜218 ms。打鍵に残る時間はソートではなく、2 回の絞り込みの走査（第2段と `cached_folder_filtered`）、第2段のドリルダウン対象の集計（`drilldown_files`）、束ね直しの 4 つにおおむね分かれる（どれか 1 つが大半を占めるわけではない）。`drilldown_files` は重複の判定を借用の `&Path` で行い、`PathBuf` は初めて出たファイルにだけ作る（ヒットごとに作ると件数ぶんのアロケーションになる）。数値の表・内訳と測り方は `docs/PERFORMANCE.md`。
+
+### UI 描画
+
+#### DP-UI-1: **スキップ一覧の行仮想化は `ScrollArea::show_rows` が担う**（`app.rs::show_skipped_list`）
+
+**結論**: スキップ一覧は `ScrollArea::show_rows` で描画する。**行仮想化のための選択であって見た目のためではない**。
+**壊れ方**: 素のループに戻すとレイアウトコストが件数に比例して毎フレームかかる（10万件で 141ms ≒ 7fps。仮想化ありは件数によらず 0.02ms）。**一度この仮想化は失われている** — `TableBuilder::rows()` が同時に仮想化 API でもある点が簡素化の棚卸しから漏れた。
+**回帰テスト**: `app.rs::skipped_panel_tests`（描画図形数ではなくレイアウト済みテキスト数を見る）
+
+エラー/対象外の2タブは同じ2列リストなので1関数に集約し、`show_rows`（可視行の範囲だけを渡す API）で描画する。**`show_rows` は行仮想化のための選択であって見た目のためではない** —`ScrollArea::show()` + 全件ループに戻すとレイアウトコストが件数に比例して**毎フレーム**かかる（実測: 1千件 1.1ms / 1万件 12ms / 10万件 141ms ≒ 7fps。仮想化ありは件数によらず 0.02ms）。`not_target_files` は検索対象外の拡張子をすべて積むため容易に数万件へ達する。**この仮想化は一度失われている**: 2026-03-24 に `TableBuilder::rows()` で導入したものを、2026-04-09 の `e395abb` が「ソート・行選択・ヘッダーが不要だから `TableBuilder` は過剰」という理由で素のループへ置き換えた。TableBuilder が過剰という判断自体は妥当だったが、**`.rows()` が同時に仮想化 API でもある点が機能の棚卸しから漏れた**。同じ簡素化判断が再び来ても気づけるよう、意図をコメントに明示したうえで回帰テスト（`app.rs::skipped_panel_tests`）で固定する。テストは描画された図形数ではなく**レイアウトされたテキスト数**（`Context::fonts` → `num_galleys_in_cache`）を見る: `ScrollArea` が描画をクリップするため図形数は仮想化の有無で変わらず、コストがかかるのはレイアウト段階だから。行ピッチは `text_style_height(Body)` と `spacing().interact_size.y` の**大きい方**を渡す: `Grid` の行高は `max(ウィジェット高, min_row_height)` で `min_row_height` の既定が `interact_size.y`（= 18.0）であり、Body の行高（フォント次第でおよそ 16）より大きいため下限側が効く。`text_style_height` だけを渡すと約10%短く見積もり、コンテンツ高がスクロール位置によって揺れてスクロールバーのつまみ寸法と最大オフセットが安定しない（行が欠落することはない。`Ui::scope_dyn` が子 Ui の実 `min_rect` でコンテンツ高を上書きするため）。縞模様は `Grid::start_row(range.start)` で絶対行番号に位相を合わせる（可視範囲の先頭から数え直すとスクロール時に縞が反転する）。
+
+#### DP-UI-2: **`#![windows_subsystem = "windows"]`**
+
+コンソールウィンドウを非表示にする。デバッグ中に `println!` が見えない場合はコメントアウトする。
+
+#### DP-UI-3: **`app_logic.rs`（src/app_logic.rs）**
+
+egui 非依存の純粋関数・変換関数を集約するモジュール。`cancel_message` / `sort_keys`・`compare_sort_keys` / `shorten_path` / `location_copy_text` / `location_label`（シートと場所を合わせた表示ラベル）/ `is_body_item`・`format_badge`（本文判定と形式バッジ。`is_body_item` は `ItemType` をワイルドカードなしの `match` で分類し、バリアントを足すとコンパイルエラーで判断を強制する）/ `chip_summary`・`reset_chip_groups`・`apply_regex_toggle`（条件チップ）/ `build_grouped_rows`（ファイル別表示の行モデル）/ `parse_naive_date` / `build_criteria`（`&FormState` → `SearchCriteria` 変換）を定義。ユニットテスト可能。gui クレートの各モジュールは `use office_grep::app_logic::{...}` でこれらを参照する（クレート境界を跨ぐ）。GUI に依存しない判定を新しく足すときは、画面側に書かずここに置いて TDD する。
+
+#### DP-UI-4: **進捗バーはテキストを重ねて描画しない**（`results_toolbar.rs::running_row` / `theme.rs::progress_bar_fill_color`）
+
+**結論**: `egui::ProgressBar` には `.text()` を渡さない。件数表示はバーの外に独立した `ui.label()` として出す。
+
+**壊れ方**: `ProgressBar` はテキストをバー全体の**左端**から描画し、下地がトラック（`visuals.extreme_bg_color`）か塗り（`.fill()`）かを区別しない（egui `progress_bar.rs`）。塗りの最小幅はバー高さぶん（コーナー半径 × 2、既定 ≈18px）しかないため、検索序盤（幅300pxのバーに対し塗りがごくわずか）はテキストの大半がトラックの上に乗る。ダークは `extreme_bg_color` が egui 既定のほぼ黒（`gray(10)`）のまま（`dark_visuals()` は上書きしていない）なので、黒文字はここでは実測 1.06:1 でほぼ読めない。バーが進み塗りが文字の位置まで伸びると塗り上で 7.42:1 になって読めるようになるため、「バーが進むにつれ見えてくる」という不安定な見え方になっていた（2026-09 報告・修正）。
+
+**トレードオフ**: `theme.rs` の WCAG テストは従来「文字色 × 塗り色」の組しか検証しておらず、「文字色 × トラック背景色」の組が未検証だった（テストの穴）。同じ文字に 2 つの下地（トラック / 塗り）が同時に乗る複合ウィジェットは、単一の不透明文字色では両方に対して AA (4.5:1) を満たせないことがある — 本件のダークでは、トラック側で 4.5:1 を得るには文字が `gray(120)` より明るい必要があり、塗り側で 4.5:1 を得るには `gray(50)` より暗い必要があり、両立不可能だった。色の調整では解けず、テキストを単一の下地（`panel_fill`）だけに乗る位置へ分離する構造的な変更が必要だった。
+
+**回帰テスト**: `theme.rs::tests::progress_bar_fill_distinguishable_from_track`（塗り色とトラック色の非テキストコントラスト、WCAG 1.4.11 の 3:1。色の**値**のみを検証し、`.text()` を使っていないこと自体は保証しない）と、`app.rs::tests::progress_count_label_has_the_plain_label_role_not_progress_indicator`（件数テキストのアクセシブルロールが `Label` であることを固定し、`.text()` への逆行を検出する。egui `progress_bar.rs` は `.text()` 使用時に `WidgetType::ProgressIndicator` を割り当てるためロールで区別できる）の2本。
+
+#### DP-UI-5: **クリックの意味は「1 クリック＝アプリ内の操作、ダブルクリック＝別のアプリで開く」に揃え、下線とカーソルをそれに合わせる**（`results_view.rs`: `ResultsDelegate::paint_hit_row` / `open_on_row_double_click` / `file_header_ui` / `file_name_link` / `folder_link` / `location_cell`）
+
+**結論**: 1 クリックで動くもの（場所のリンク＝コピー、見出し行の ▼/▶＝開閉）は `RichText::underline()` ＋ `on_hover_cursor(PointingHand)`。ダブルクリックで開くもの（ファイル名・フォルダ）は下線のみでカーソルは既定、ホバーのツールチップに「ダブルクリックで…」と書く。行の地の部分は装飾なし（1 クリックで選択。DP-UI-6）。色は追加しない。場所の「コピー」（ラベルが空の行の押し場所）を実際の値と区別するときも色（`weak_text_color` 等）ではなく `italics()` を使う ── `weak_text_color` はダークテーマの `faint_bg_color` の上で 3.56:1、選択行の背景の上で 3.83:1 と AA 4.5:1 を下回る（2026-09-29 レビュー指摘）。
+
+**控えめな文字色の使い分け**: `weak_text_color` は **panel の上専用**（hint_text・詳細ペイン・ツールバーの統計。`weak_text_meets_aa_on_panel` が panel 上だけを測る）。見出し行の帯（`faint_bg_color`）や選択行の上に載る控えめな文字（見出し行のフォルダ名・右寄せの「N 件」・ファイル別のヒット行の種別タグ）は、`theme::subdued_text_color(dark_mode)` を使う。ダークは gray(154)（faint の上で 4.5:1 を超える最小の灰色。本文 gray(160) より一段暗く、見出しと子行の濃淡の差は残る）、ライトは `weak_text_color` と同値 gray(86)。panel・faint・選択行のすべての上で 4.5:1 以上であることを `subdued_text_meets_aa_on_panel_faint_and_selected_row` が固定し、実際にその色で描かれていることを `subdued_texts_are_drawn_with_the_subdued_color`（描かれた文字の色を読む）が固定する。帯や選択行の上に新しく控えめな文字を足すときも、`weak()` ではなくこの色を使う。
+**壊れ方**: 1 クリックで外部アプリ（Excel・エクスプローラー）が起動する操作が混ざると、行を選ぼうとしただけで起動してしまう。かつてフォルダ列は 1 クリックでエクスプローラーを開いていたが、行の選択を 1 クリックに割り当てる再設計（2026-10）で廃止し、ダブルクリックに揃えた。
+**トレードオフ**: ダブルクリックで開く対象は、下線があるのに 1 クリックでは何も起きない。`PointingHand` を付けないこととツールチップ（「ダブルクリックで開く」）で補う。旧 DP-UI-5 は 3 列すべてに `PointingHand` を付けて統一していたが、1 クリックが選択になったため、カーソルで「1 クリックで動く」ことを示せる対象を絞った。
+**回帰テスト**: 挙動は `single_click_on_folder_cell_does_not_open_explorer` / `group_header_folder_opens_only_on_double_click` / `clicking_the_location_link_selects_and_copies` / `double_click_on_the_header_badge_or_blank_does_nothing` / `right_double_click_on_a_non_office_row_does_nothing` / `enter_on_the_focused_file_name_opens_the_file` など（`results_view.rs`）が固定する。下線・カーソル・ツールチップ文言は呼び出し側の配線に属し、本プロジェクトの既存方針（「配色とコントラスト」節「テストが検証するのは `theme.rs` が返す値であって、呼び出し側がその値を実際に使っているかは検証していない」）に従いテストしていない。
+**関連**: 選択の判定は DP-UI-6、詳細ペインのボタンは DP-UI-7。
+
+操作と挙動の対応:
+
+| 操作 | 対象 | 挙動 |
+|---|---|---|
+| 1 クリック | ヒット行のどこか（余白・場所・該当箇所の上を含む） | その行を選択（`AppState.selected`） |
+| 1 クリック | 場所のリンク | 選択に加えて、`location_copy_text()` をコピー |
+| 1 クリック | 見出し行の ▼/▶ のみ | グループの折りたたみを切り替える。見出し行のほかの部分は何も起きない（ファイル名のダブルクリックと同じ領域で折りたたむと、egui がダブルクリックの各リリースでも `clicked()` を立てるため、開くと同時に開閉を繰り返す） |
+| 左ダブルクリック | ファイル別: ヒット行のどこか・見出し行のファイル名。一覧: ファイル列のファイル名 | 開く（Excel / PowerPoint は `OfficeOpener` が読み取り専用の指定 `/r` を付けて起動、それ以外は OS の既定アプリ。既定アプリは読み取り専用にならない。実行系の拡張子（`.bat` など）は `open_file` が親フォルダを開く: `docs/SECURITY.md` S-15。下の「開き方」） |
+| 右ダブルクリック | ファイル別: ヒット行のどこか・見出し行のファイル名。一覧: **行のどこか（余白を含む）** | Office を編集可能として開く。Office 以外は何も起きない |
+| ダブルクリック | 見出し行のフォルダ・一覧のフォルダ列 | エクスプローラーでそのファイルのあるフォルダを開く |
+| Tab → Enter | ファイル名・フォルダ・場所（キーボード経路） | ファイル名・フォルダは開く（ファイル名は左ダブルクリックと同じ開き方）。場所では Enter でコピー（開かない） |
+| ↑ / ↓ | 結果テーブル（文字入力欄にフォーカスがなく、ポップアップが開いていないとき。以下 PageUp〜Ctrl+E も同じ） | 前 / 次のヒット行を選ぶ（端で止まる。見出し行は飛ばす）。表示範囲の外ならスクロールする。仕組みは DP-UI-8 |
+| PageUp / PageDown | 同上 | 表示行数ぶん前 / 次の行を選ぶ（見出し行に着いたら最寄りのヒット行へ寄せる） |
+| Home / End | 同上 | 最初 / 最後のヒット行を選ぶ |
+| Enter | 同上（どのウィジェットにもフォーカスがないときだけ） | 選択行を開く（左ダブルクリックと同じ開き方） |
+| Ctrl+C | 同上 | 選択行の `location_copy_text()` をコピー（場所のクリック・詳細ペインの「場所をコピー」と同じ）。ラベルの文字列を選んでいるときはそちらのコピーが優先 |
+| Ctrl+E | 同上 | 選択行のファイルがあるフォルダをエクスプローラーで開く（詳細ペインの「フォルダを開く」と同じ） |
+
+**一覧の行は左右が非対称である。** 一覧の行の余白を左ダブルクリックしても何も起きないが、右ダブルクリックでは Office を編集可能として開く。実装の事情による: 一覧では左ダブルクリックを各セルが受け（ファイル列＝ファイルを開く、フォルダ列＝フォルダを開く）、行全体では受けない。右ダブルクリックはセルごとの別の意味がないので行全体で受ける。ファイル別のヒット行は左右とも行全体で受ける。
+
+**「Office」の範囲は `office_opener::is_office_file` が決める**（`xlsx` / `xlsm` / `xls` / `pptx` / `ppsx` / `pptm`）。**Excel と PowerPoint だけで、Word は含まない。** Word・PDF・テキストは右ダブルクリックしても何も起きず、左ダブルクリックは OS の既定アプリで開く。テンプレート拡張子など範囲外の拡張子の扱いは `docs/KNOWN_LIMITATIONS.md`「UI・操作の制限」。
+
+**開き方**（`office_opener.rs::OfficeOpener::open`）: 読み取り専用で開くとき、Excel は `excel.exe /x /r <path>`（別プロセス・読み取り専用）、PowerPoint は `POWERPNT.EXE /r <path>` を起動する。Microsoft の「Command-line switches for Microsoft Office products」（2026-10-13 確認）では、Excel の `/r` は「指定したブックを読み取り専用で開く」と記載がある。**PowerPoint の一覧には `/r` も読み取り専用の記述も無い**ため、PowerPoint が読み取り専用で開くかは未確認（記載が無いことは効かない証拠ではない。開発環境に Office が無く実機で確かめていない）。Word は、同じ公式の一覧に、ローカルのファイルを読み取り専用で開くスイッチが載っていない（`/h` は SharePoint 上の文書用、`/r` はレジストリの再登録。2026-10-13 確認。COM の `Documents.Open` の ReadOnly 引数など、スイッチ以外の手段は調べていない。excel.exe / POWERPNT.EXE をプロセスとして直接起動する理由は `docs/SECURITY.md` S-8）。Office URI スキームの `ms-word:ofv|u|…`（読み取り専用で開く）は http / https の URI だけが対象と書かれていて、ローカル・共有フォルダのファイルには使えない（Microsoft Learn「Office URI Schemes」）。そのため Word は OS の既定の開き方（編集できる状態）のままにしている（利用者への影響は `docs/KNOWN_LIMITATIONS.md`「UI・操作の制限」）。excel.exe / POWERPNT.EXE の場所をレジストリ（App Paths）から解決できないときは、Excel・PowerPoint も OS の既定の開き方に回り、読み取り専用の指定は付かない（`open_with_args`）。ファイル名のツールチップは、PowerPoint にも「読み取り専用で開く」と表示する（表示の文言は今回変えていない）。
+
+#### DP-UI-6: **行の選択・ダブルクリックは、行矩形の `interact` ではなく `pointer_on_row`（ポインタが行の「地の部分」の上にあるか）で判定する**（`results_view.rs::pointer_on_row`）
+
+**結論**: ヒット行の選択（1 クリック）と行のダブルクリックによる起動は、`pointer_on_row(ui, row)` が真のときだけ成立する。`row` は `full_row_rect`（列の幅の合計が表示領域より狭いときは表示領域の右端まで広げた矩形）。判定が除外するのは、列のリサイズ用の線（`resize_grab_radius_side` の当たり判定。全行にかかる）、右端の縦スクロールバーの帯、下端の横スクロールバーの帯の 3 つ。下端の帯は、列の幅の合計が表示幅を超えているとき（横バーが出るとき）だけ除く。
+**壊れ方**: egui はクリックを上に重なったウィジェット（場所のリンク・該当箇所の `selectable` ラベル）に渡すので、行矩形の `interact` では、そこを押したときに選択できない。逆に矩形だけで判定すると、列の境界のダブルクリック（リサイズ）でファイルが開き、スクロールバーの帯のクリックで行が選択される。
+**トレードオフ**: ポインタ位置の幾何的な判定なので、次の近似を許容している。いずれも誤りは「開かない・選択しない」側（安全側）に倒れる。
+- 列の右端は**前のフレーム**のセルの位置（`col_edges_id` に保存）。列の幅を変えた直後・横スクロールした直後・表示を切り替えた直後の 1 フレームは境界の位置が古い。古い位置の近くは安全側に外れ、新しい境界の上では 1 フレームだけ除外が漏れうる（次のフレームで直る）。
+- 帯の幅は `bar_width + bar_inner_margin + bar_outer_margin`。実際の当たり判定（`bar_width`）より約 4px 広く、バーが出ていないときも除外する（バーの有無は egui の内部状態でここからは見えない）。
+- 下端の帯を常に除外しないのは、はみ出していない（横バーが無い）ときに最終行の下側が押せなくなるため。帯は行ではなく表示領域の下端から測る。
+**回帰テスト**: `clicking_in_the_scrollbar_strip_does_not_select` / `bottom_scrollbar_strip_does_not_select_or_open` / `double_click_on_a_column_border_does_not_open_the_file` / `last_row_is_selectable_when_not_scrolled_horizontally` / `clicking_the_location_label_selects_the_row` / `clicking_the_match_text_selects_the_row` / `clicking_the_blank_part_of_a_hit_row_selects_it`（`results_view.rs`）
+**関連**: 操作の意味は DP-UI-5。
+
+選択中の行は背景色（`theme::selected_row_fill`）に加えて、行頭の 3px のバーで示す（色だけに頼らない）。`selected` は `results` のインデックスで、絞り込みや折りたたみで見えなくなっても保持し、新しい検索でクリアする。キーボードで選択を動かす操作とその条件は DP-UI-8。
+
+egui_table は固定列（sticky）の領域でも `row_ui` / `header_cell_ui` を呼ぶ。固定列を使わないこのテーブルでは、その領域の描画幅は 0 で、見えないのに同じ部品が二重に作られ、1 クリックが二度処理される（▼/▶ の開閉が元に戻る）。`is_empty_region` で幅 0 の領域では何も描かない。
+
+#### DP-UI-7: **詳細ペインはウィンドウ内寸の幅 1000pt 以上でだけ出し、ボタンは入れ子の `Panel::bottom` で下端に固定する**（`app.rs::draw_app` / `detail_pane.rs::show`）
+
+**結論**: `draw_app` が `ctx.content_rect().width() >= DETAIL_PANE_MIN_WINDOW_WIDTH`（1000）のときだけ `Panel::right("detail_pane")` を出す（既定幅 300、200〜600 で `resizable`）。中身は、見出し（形式バッジ・ファイル名）→ `ScrollArea`（フォルダ・場所・該当箇所）と、下端の `Panel::bottom("detail_pane_buttons")` の 3 ボタン（ファイルを開く / フォルダを開く / 場所をコピー）。未選択のときは「行をクリックすると詳細を表示」を出す。選択が絞り込みや折りたたみで見えなくなっても、`selected` が残る限りその行を表示し続ける。
+**壊れ方**: 判定に `ui.available_width()` を使うと、ルートの余白ぶん内寸より小さくなり、1000 の境界がずれる。ボタンを `bottom_up` のレイアウトで下端に置くと、Tab 順（開く → フォルダ → コピー）と見た目の順が逆になる。入れ子の下端パネルは上から下へ描くので、見た目も Tab 順も一致する。
+**トレードオフ**: (1) 1000 未満ではペインを出さない（トグルは設けていない）。1000 は spec と計画（D11）で決めた境界である。幅 1000 でペイン（既定幅 300）を出しても結果領域は 700 で、最小ウィンドウ幅の 700 を下回らない（最小ウィンドウ 700×420 で表のレイアウトをテストしている）。既定のウィンドウ幅 1100 では、ペインを引いた 800 の中に一覧の既定列幅の合計 796 が収まる（`results_view.rs` の `LIST_COLUMNS` のコメント、`app.rs` のテスト）。狭いウィンドウでは該当箇所を一覧の列でしか読めない。(2) 上段にハイライト付きの抜粋（`highlighted`。パーサーが検索時に作った前後を省略したもの）、下段に全文を折り返しで出す。全文の印は、`SearchController::start` が検索を始めた時点で保存した主検索パターン（`searcher::main_search_patterns`。パーサーに渡すものと同じ組み立て。PDF は fuzzy 版）で `matcher::mark_all_matches` が付ける（`detail_pane.rs::full_text_source` → `SearchController::full_text_markup`）。入力欄は検索後に変えられるので、フォームの値から組み直さず、検索時の値を保存する（2026-10-13。以前はこの理由で全文に印を付けていなかった）。パターンが無い（検索前・組み立て失敗）ときは印なしで出す。印は描画のたびに付け直す（全文の長さに比例。キャッシュはしていない）。描画を `build_highlight_job` に変えたため、元テキストにもともと入っている `\x01` / `\x02` は、抜粋と同じく全文でも印として描かれる（パーサーはこの 2 文字を取り除いていない）。`full_text_source` から描画（`hit_text`）への受け渡しは kittest で守っていない（印の有無はアクセシビリティの名前に出ないため）。(3) 「ファイルを開く」は左ダブルクリックと同じ開き方（Excel / PowerPoint は読み取り専用の指定を付ける。Word などは OS の既定アプリ。DP-UI-5「開き方」）。編集可能で開くのは行の右ダブルクリック（DP-UI-5）。
+**回帰テスト**: `detail_pane_appears_from_1000_wide` / `narrow_window_has_no_detail_buttons_even_with_a_selection` / `detail_pane_buttons_stay_above_the_status_bar_in_a_short_window` / `detail_pane_buttons_are_ordered_open_folder_copy_from_the_top` / `tab_moves_from_open_file_to_open_folder_then_copy` / `detail_pane_keeps_showing_a_filtered_out_selection` / `detail_pane_shows_both_the_excerpt_and_the_full_text` / `full_text_is_marked_with_the_search_pattern_only_after_a_search`（`detail_pane.rs`）、全文の印は `search_controller::tests::full_text_is_marked_with_the_patterns_of_the_last_started_search` / `full_text_marks_follow_the_width_setting_of_the_last_started_search` / `searcher::tests::main_search_patterns_are_the_ones_the_parsers_use` / `matcher::tests::mark_all_matches_*`（3 本）
+**関連**: 永続化されるペインの幅は「永続化される UI 状態に注意」、`ScrollArea` の床は同節の `min_scrolled_size`。
+
+#### DP-UI-8: **結果テーブルのキー操作は、表を組み立てる直前に `results_view::show` が処理し、キーごとに競合する相手への規則を決めている**（`results_view.rs`: `keys_enabled` / `handle_move_keys` / `handle_action_keys`、`app_logic.rs::navigate_selection`、`app.rs`: `AppState.text_edit_focused_at_frame_start`）
+
+**結論**: ↑↓・PageUp/PageDown・Home/End で選択（`selected`）を動かし、Enter（開く）・Ctrl+C（場所のコピー）・Ctrl+E（フォルダを開く）を選択行に作用させる。処理は表を組み立てる直前に `results_view::show` で行い（`Table::scroll_to_row` が `.show()` より前の指定のため）、受け付けるのは「文字入力欄にフォーカスがなく、ポップアップが開いていない」ときだけ。キーごとに競合する相手（egui のフォーカス移動・検索語欄の Enter・`Event::Copy` と選択可能ラベル）が違うので、規則もキーごとに決める。操作の一覧は DP-UI-5 の表。
+**壊れ方**: 競合の規則を落とすと、(1) ↑↓ で選択とフォーカスが同時に動く、(2) 検索語欄・ポップオーバー内の操作中に選択が動く、(3) 検索語欄の Enter で検索開始と選択行を開く操作が重なる、(4) Tab で寄せたセルの Enter でファイルが二重に開く、(5) `Key::C` を読む実装は実機の Ctrl+C を取りこぼす（kittest は egui-winit を通らないので `key_press_modifiers(COMMAND, Key::C)` では通ってしまう）。
+**トレードオフ**: (1) 選択中の行があるグループを折りたたんでから ↓ を押すと先頭へ戻る（そのグループの見出しの次から続ける案は入れていない）。(2) Shift+↑↓ の複数選択・←→ によるグループの開閉・編集可能で開くキーは範囲外。(3) プロジェクトのテスト補助関数 `copied_text`（`crates/gui/src/test_support.rs`）は**最初の** `CopyText` を返すが、実機の egui-winit は全部を順に書き込み**最後が勝つ**。ラベル側のコピーはパスの終わり（`on_end_pass`）に出るので、`keyboard_copy_event_is_left_to_a_label_text_selection` は「横取りしなければ最初の `CopyText` がラベルの文字列になる」ことで横取りを検出している。
+**回帰テスト**: 純粋関数は `navigate_down_and_up_skip_headers` / `navigate_stops_at_both_ends` / `navigate_home_and_end` / `navigate_page_down_snaps_forward_from_a_header` / `navigate_page_up_snaps_backward_from_a_header` / `navigate_page_up_snaps_forward_when_nothing_is_above` / `navigate_page_down_clamps_at_the_end` / `navigate_page_down_with_a_huge_page_does_not_overflow` / `navigate_page_up_lands_on_a_hit_row_directly` / `navigate_page_size_zero_moves_at_least_one_row` / `navigate_page_up_size_zero_moves_at_least_one_row` / `navigate_without_a_visible_selection_starts_at_the_first_hit` / `navigate_with_no_hit_rows_returns_none`（`app_logic.rs`）。キー操作は `keyboard_arrows_home_end_move_over_hit_rows` / `keyboard_arrow_after_tab_moves_the_selection_not_the_focus` / `keyboard_keys_are_left_to_the_focused_text_field` / `keyboard_keys_are_left_to_an_open_popover` / `keyboard_end_scrolls_the_last_row_into_view` / `keyboard_arrow_down_scrolls_to_the_row_below_the_view` / `keyboard_page_down_moves_about_one_page_and_scrolls` / `keyboard_enter_opens_the_selected_row` / `keyboard_enter_after_a_click_on_the_blank_opens_the_row` / `keyboard_enter_on_a_focused_cell_opens_that_cell_only` / `keyboard_enter_in_the_pattern_field_does_not_open_the_selected_row` / `keyboard_ctrl_e_opens_the_folder_of_the_selected_row` / `keyboard_copy_event_copies_the_location_of_the_selected_row` / `keyboard_copy_event_is_left_to_a_label_text_selection` / `keyboard_move_clears_the_label_selection_left_by_a_click` / `keyboard_action_keys_do_nothing_without_a_selection`（`results_view.rs`）。
+**関連**: 操作の一覧は DP-UI-5、選択の保持は DP-UI-6、隠れた選択に作用する理由は DP-UI-7。
+
+**移動と作用の規則**: 選択の移動とスクロールを同じフレームで行うため、`scroll_to_row` の行は表の組み立て前に決める。次の行の決定は純粋関数 `navigate_selection(rows, current, mv)`（`rows` は行番号ごとの「ヒットなら `results` のインデックス、見出し行なら `None`」。DP-SORT-9 と同じ置き方）。移動の対象は画面に出ているヒット行だけ（一覧は `cached_filtered_indices`、ファイル別は `ResultRow::Hit`。折りたたんだグループは自然に飛ばされる）。PageUp/PageDown は「表示行数（見出し行も 1 行）」で数え、1 ページ = `floor((available_height - HEADER_HEIGHT) / ROW_HEIGHT)`（最低 1、前フレームの値に頼らない）。着いた行が見出し行なら進む方向の最寄りのヒット行へ、無ければ逆方向へ寄せる。選択が無い・見えていないとき、↑↓・PageUp/PageDown・Home は最初のヒット行、End は最後のヒット行を選ぶ。Enter・Ctrl+C・Ctrl+E は `selected` が残っていれば隠れていてもその行に作用し（DP-UI-7 の詳細ペインとそろえる）、`None` なら何もしない。スクロールはキーで動かしたフレームだけ `scroll_to_row(row, None)`（マウスでの選択では動かさない。`clicking_a_half_visible_row_does_not_scroll_the_table`）。
+**基本の条件**: 「文字入力欄にフォーカスがなく、ポップアップが開いていない」。判定は `ctx.text_edit_focused()` と `egui::Popup::is_any_open(ctx)`（`memory.any_popup_open()`。入力部のポップオーバーは `Popup::from_toggle_button_response` で開き、開閉を egui の memory に持つので拾える）。`Context::egui_wants_keyboard_input()` は**どのウィジェットにフォーカスがあっても true** を返す（`memory.focused().is_some()`）ので、文字入力欄だけの判定には使えない。`Context::any_popup_open()` はそのフレームのレイヤーを見る別の判定で、表の組み立て前にはまだ立っていない可能性があるので使わない。ツールチップは `memory.popups` を使わずエリアの表示状態で管理される（`tooltip.rs`）ため `Popup::is_any_open` は偽のまま、つまりマウスがセルの上で止まっていても移動キーは効く。
+**キーごとの競合と規則**（egui 0.36.2 のソースで確認）:
+- **↑↓**: `Memory::begin_pass` が、修飾キーなしの矢印キーを `FocusDirection::Up/Down` に変換し、フォーカス中のウィジェットから空間的に隣のウィジェットへフォーカスを移す。方向は**入力を受け取った時点で決まる**ので、こちらでキーを消費しても止まらない。ポップオーバー内のスライダーも矢印キーに反応する。そこで、選択を動かしたフレームでは `surrender_focus` でウィジェットのフォーカスを外す。移動先はフレームの終わりに `find_widget_in_direction` が決め、フォーカスが空なら何もしない（`self.focused_widget?`）ので、選択とフォーカスが同時に動く二重動作を防げる。副作用として、キーで動かした後の Tab は、フォーカスが無い状態からの Tab と同じく画面で最初にフォーカスを受け付ける部品から（Shift+Tab は最後の部品から）入り直す（egui `Focus::interested_in_focus`）。直前に寄せていたセルからは続かない。
+- **PageUp/PageDown/Home/End**: 文字入力欄の外では egui に処理がない（`src/` を grep して確認。文字入力欄の `TextEdit` は Home/End を処理するが、`keys_enabled` で除外済み）。基本の条件だけで足りる。
+- **Shift+↓ などの修飾キー付き**: `consume_key(Modifiers::NONE, ..)` は論理一致なので、Shift+↓・Alt+↓ も同じ移動として受け取る。許容する（Shift+↑↓ の複数選択は範囲外）。
+- **Enter**: フォーカス中のリンクの `activated()`（`results_view.rs`）と、検索語欄の `handle_input_field_enter`（`app.rs`。検索を開始する）が競合する。**どのウィジェットにもフォーカスがない**（`memory.focused()` が `None`）ときだけ選択行を開く。Tab で寄せたファイル名・フォルダ・場所の上での Enter は従来どおりその部品が処理する（二重起動しない）。`consume_key(Modifiers::NONE, ..)` は論理一致なので、Shift+Enter・Alt+Enter でも開く（Shift+↓ と同様に許容する）。検索語欄は Enter を押したフレームのうちにフォーカスを手放すので、「文字入力欄にフォーカスがない」の判定には**フレーム先頭の値** `text_edit_focused_at_frame_start`（`draw_app` の先頭、`enforce_min_window_size` の直後で記録）も使う。これがないと、検索中（新しい検索が始まらず選択も消えない）に検索語欄の Enter が選択行も開いてしまう（検索開始と選択行を開く二重動作）。
+- **Ctrl+C**: egui-winit は Ctrl+C を `Event::Copy` に変換し、**`Key::C` のイベントは出さない**（`is_copy_command` の分岐で `return` する）。選択可能なラベル（該当箇所のセル、詳細ペインの全文）も `Event::Copy` でコピーする。そこで `Event::Copy` を見る。文字入力欄では何もしない。ドラッグで選んだラベルの文字列があるとき（`ctx.plugin::<LabelSelectionState>().lock().has_selection()`）は、そちらのコピーを優先して横取りしない（ユーザー決定 2026-10-10: ラベルを優先）。それ以外は選択行の場所をコピーし、詳細ペインの「場所をコピー」と同じトーストを出す。
+- **Ctrl+E**: 既存の割り当てなし。基本の条件だけ。`consume_key(Modifiers::COMMAND, ..)` も論理一致なので、Ctrl+Shift+E・Ctrl+Alt+E でも動く（Shift+↓ と同様に許容する）。
+
+**ラベル選択の落とし穴**: egui の選択可能ラベルは 1 回のクリックで**幅 0 の選択**を作り（`selection = Some`）、範囲が空なら**ラベル全体**をコピーする（`selected_text` の `copy_everything`）。`has_selection()` は範囲の長さを見ないので、該当箇所の文字をクリックして行を選んだ直後の Ctrl+C は、場所ではなく該当箇所の全文をコピーする（egui の既定どおり。利用者向けの説明は `docs/KNOWN_LIMITATIONS.md`）。キーで選択を動かしたときは `clear_selection()` でラベルの選択を解除し、以後の Ctrl+C を場所にする（残すと、前に選んだ行の該当箇所の全文がコピーされる）。余白・場所のクリックはラベルの選択を解除する（egui の `clicked_something_else`）。`has_selection()` は前フレームの状態を反映するので、選択中のラベルがスクロールで画面外に出た直後の 1 フレームは、Ctrl+C が何もコピーしないことがある。
+

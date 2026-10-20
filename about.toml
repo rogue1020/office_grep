@@ -1,0 +1,20 @@
+# ワークスペース内の未公開クレート（office_grep / office_grep_gui）自身を走査対象から外す。
+# 分割前は office_grep がルートパッケージだったため自動的に対象外だったが、分割後は
+# gui のパス依存になり、cargo-about がそのクレートルート（＝リポジトリ全体。target/ や
+# license.html を含む）をライセンス走査して
+# `assertion failed: self.is_char_boundary(idx)` で panic する。
+private = { ignore = true }
+
+accepted = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "bzip2-1.0.6",
+    "Unicode-3.0",
+    "Zlib",
+    "BSL-1.0",
+    "BSD-3-Clause",
+    "ISC",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+]

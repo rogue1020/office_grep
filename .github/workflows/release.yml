@@ -1,0 +1,42 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --locked
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+
+      # --workspace を外すと「アクティブパッケージ = office_grep（パーサー層）」のみが
+      # 走査され、配布する exe がリンクしている GUI 側の依存（egui / eframe / winit /
+      # glow / rfd 等）の帰属表示が丸ごと落ちる。exit 0 で成功するため CI では
+      # 表面化しない。
+      - name: Generate license.html
+        run: |
+          cargo install cargo-about --locked
+          cargo about generate about.hbs --workspace > license.html
+
+      - name: Upload to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            target/release/office_grep.exe
+            license.html
+          generate_release_notes: true

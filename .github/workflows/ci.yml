@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  check:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --locked
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Format
+        run: cargo fmt --check
+
+  deny:
+    # cargo-deny-action は Docker コンテナ型で Linux ランナーでしか動かない。
+    # Cargo.lock と deny.toml を読むだけなので OS に依存せず、別ジョブに分ける。
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # --workspace は「マニフェストが仮想マニフェストのとき」だけ自動適用される。
+      # このリポジトリのルートは [workspace] と [package] を両方持つ実パッケージなので
+      # 自動適用されず、明示しないと GUI 側の依存（約 267 クレート）が監査グラフから
+      # 抜け落ちる。--all-features はアクションの既定値なので明示的に引き継ぐ。
+      - name: License / Advisories check
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          arguments: --all-features --workspace

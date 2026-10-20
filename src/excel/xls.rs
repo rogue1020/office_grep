@@ -1,0 +1,251 @@
+use calamine::{Data, Reader, Xls, open_workbook};
+use regex::Regex;
+use std::path::Path;
+
+use super::date_text::{cell_texts, first_match};
+use crate::criteria::SearchCriteria;
+use crate::matcher::{MATCH_CONTEXT_CHARS, highlight_match};
+use crate::result::{ItemType, MatchResult};
+
+/// セルを照合用のテキストの候補にする。照合対象外のセルは `None`。
+///
+/// 数値は xlsx（`xlsx_xml.rs` のセル値確定）と同じく格納値で照合する。`f64` の `Display` は
+/// 最短の往復表記なので `1001.0` は `"1001"` になる。
+/// 日付・時刻の書式のセル（calamine の `Data::DateTime`。経過時間を除く）は、xlsx と同じ
+/// 日付の書き方で照合する（`date_text::cell_texts`、DP-PARSER-14）。
+fn cell_search_texts(cell: &Data, is_1904: bool) -> Option<Vec<String>> {
+    let text = match cell {
+        Data::String(s) => s.clone(),
+        Data::Float(f) => f.to_string(),
+        Data::Int(i) => i.to_string(),
+        Data::DateTime(dt) => {
+            return Some(cell_texts(
+                &dt.as_f64().to_string(),
+                dt.is_datetime(),
+                is_1904,
+            ));
+        }
+        _ => return None,
+    };
+    Some(vec![text])
+}
+
+/// .xls ファイルを検索する（セル値・シート名のみ、図形/コメント非対応）
+pub fn search_xls_file(
+    file_path: &Path,
+    criteria: &SearchCriteria,
+    pattern: &Regex,
+) -> Result<Vec<MatchResult>, String> {
+    let mut results = Vec::new();
+    let fname = file_path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let fp = file_path.to_string_lossy().into_owned();
+
+    let mut wb: Xls<_> =
+        open_workbook(file_path).map_err(|e| format!("XLSを開けませんでした: {}", e))?;
+
+    let is_1904 = wb.has_1904_epoch();
+
+    for sheet_name in wb.sheet_names().to_vec() {
+        let range = match wb.worksheet_range(&sheet_name) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+
+        // シート名検索
+        if let Some(h) = highlight_match(
+            &sheet_name,
+            pattern,
+            criteria.ignore_width(),
+            MATCH_CONTEXT_CHARS,
+        ) {
+            results.push(MatchResult {
+                file_path: fp.clone(),
+                file_name: fname.clone(),
+                sheet_or_section: sheet_name.clone(),
+                location: "(シート名)".to_string(),
+                item_type: ItemType::SheetName,
+                highlighted: h,
+                full_value: sheet_name.clone(),
+                matched_terms: Vec::new(),
+            });
+        }
+
+        for (row_idx, row) in range.rows().enumerate() {
+            for (col_idx, cell) in row.iter().enumerate() {
+                let Some(texts) = cell_search_texts(cell, is_1904) else {
+                    continue;
+                };
+                if texts.iter().all(|t| t.is_empty()) {
+                    continue;
+                }
+                if let Some((h, text)) = first_match(texts, pattern, criteria.ignore_width()) {
+                    let col_letter = col_num_to_letter(col_idx);
+                    results.push(MatchResult {
+                        file_path: fp.clone(),
+                        file_name: fname.clone(),
+                        sheet_or_section: sheet_name.clone(),
+                        location: format!("{}{}", col_letter, row_idx + 1),
+                        item_type: ItemType::Cell,
+                        highlighted: h,
+                        full_value: text,
+                        matched_terms: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(results)
+}
+
+/// 列インデックス（0始まり）を Excel 列文字に変換する
+fn col_num_to_letter(col: usize) -> String {
+    let mut result = String::new();
+    let mut n = col;
+    loop {
+        result.insert(0, (b'A' + (n % 26) as u8) as char);
+        if n < 26 {
+            break;
+        }
+        n = n / 26 - 1;
+    }
+    result
+}
+
+pub(crate) struct ExcelXlsParser;
+
+impl crate::parser_registry::FileSearcher for ExcelXlsParser {
+    fn extensions(&self) -> &[&'static str] {
+        &["xls"]
+    }
+    fn format(&self) -> crate::file_format::FileFormat {
+        crate::file_format::FileFormat::Excel
+    }
+    fn search(
+        &self,
+        path: &std::path::Path,
+        criteria: &crate::criteria::SearchCriteria,
+        pattern: &regex::Regex,
+    ) -> Result<Vec<crate::result::MatchResult>, String> {
+        search_xls_file(path, criteria, pattern)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::criteria::SearchCriteria;
+    use crate::matcher::build_pattern;
+    use crate::result::ItemType;
+    use std::path::Path;
+
+    /// 数値は xlsx と同じく格納値で、日付は xlsx と同じ日付の書き方（`date_text::date_texts`）で照合する。
+    ///
+    /// xlsx の `<v>` は Excel が最短の往復表記で書くため、整数値の Float に `.0` を付けない。
+    /// 形式によって同じセルがヒットしたりしなかったりしてはならない（DP-PARSER-14）。
+    #[test]
+    fn numeric_cells_use_stored_value_and_date_cells_use_date_texts_like_xlsx() {
+        use calamine::{ExcelDateTime, ExcelDateTimeType};
+        let date = ExcelDateTime::new(46113.0, ExcelDateTimeType::DateTime, false);
+        let elapsed = ExcelDateTime::new(1.5, ExcelDateTimeType::TimeDelta, false);
+        let s = |v: &[&str]| Some(v.iter().map(|t| t.to_string()).collect::<Vec<_>>());
+        let cases = [
+            (Data::String("部品A".into()), s(&["部品A"])),
+            (Data::Float(1001.0), s(&["1001"])),
+            (Data::Float(0.5), s(&["0.5"])),
+            (Data::Int(7), s(&["7"])),
+            (
+                Data::DateTime(date),
+                s(&["2026/4/1", "2026/04/01", "2026年4月1日"]),
+            ),
+            // 経過時間（`[h]:mm:ss`）は日付ではないので格納値のまま
+            (Data::DateTime(elapsed), s(&["1.5"])),
+            (Data::Bool(true), None),
+            (Data::Empty, None),
+        ];
+        for (cell, want) in cases {
+            assert_eq!(cell_search_texts(&cell, false), want, "{cell:?}");
+        }
+    }
+
+    #[test]
+    fn date_cells_of_a_1904_workbook_use_the_1904_epoch() {
+        use calamine::{ExcelDateTime, ExcelDateTimeType};
+        let date = ExcelDateTime::new(46113.0, ExcelDateTimeType::DateTime, true);
+        // 1904 年基準の 46113 は 1900 年基準より 1462 日後
+        assert_eq!(
+            cell_search_texts(&Data::DateTime(date), true).map(|t| t[0].clone()),
+            Some("2030/4/2".to_string())
+        );
+    }
+
+    #[test]
+    fn search_xls_file_finds_cell_text() {
+        // fixture は .gitignore の例外指定で git 管理されているため常に存在する前提。
+        // 存在チェックで早期 return すると、fixture 欠落時にもテストが緑のまま
+        // 通ってしまい検証が機能しない（2026-09-09 の監査で発覚し撤去）。
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/test_sample.xls");
+        let criteria = SearchCriteria {
+            search_timeout_secs: 10,
+            ..Default::default()
+        };
+        let pattern = build_pattern("target_cell", false, false, false).unwrap();
+        let results = super::search_xls_file(&fixture, &criteria, &pattern).unwrap();
+        assert!(!results.is_empty(), "target_cell が見つかるはず");
+        assert!(results.iter().any(|r| r.item_type == ItemType::Cell));
+        assert!(results.iter().any(|r| r.full_value == "target_cell"));
+    }
+
+    #[test]
+    fn search_xls_file_sheet_name_matched() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/test_sample.xls");
+        let criteria = SearchCriteria {
+            search_timeout_secs: 10,
+            ..Default::default()
+        };
+        let pattern = build_pattern("TestSheet", false, false, false).unwrap();
+        let results = super::search_xls_file(&fixture, &criteria, &pattern).unwrap();
+        assert!(results.iter().any(|r| r.item_type == ItemType::SheetName));
+    }
+
+    #[test]
+    fn search_xls_file_returns_error_on_invalid_file() {
+        let criteria = SearchCriteria {
+            ..Default::default()
+        };
+        let pattern = build_pattern("x", false, false, false).unwrap();
+        let result =
+            super::search_xls_file(Path::new("/nonexistent/file.xls"), &criteria, &pattern);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn col_num_to_letter_single() {
+        assert_eq!(col_num_to_letter(0), "A");
+        assert_eq!(col_num_to_letter(1), "B");
+        assert_eq!(col_num_to_letter(25), "Z");
+    }
+
+    #[test]
+    fn col_num_to_letter_double() {
+        assert_eq!(col_num_to_letter(26), "AA");
+        assert_eq!(col_num_to_letter(27), "AB");
+        assert_eq!(col_num_to_letter(51), "AZ");
+    }
+
+    #[test]
+    fn col_num_to_letter_triple() {
+        // 702 = "AAA"
+        assert_eq!(col_num_to_letter(702), "AAA");
+    }
+
+    #[test]
+    fn col_num_to_letter_boundary() {
+        // BA = 52
+        assert_eq!(col_num_to_letter(52), "BA");
+    }
+}

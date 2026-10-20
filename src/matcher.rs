@@ -1,0 +1,1629 @@
+use regex::{Regex, RegexBuilder};
+use unicode_normalization::UnicodeNormalization;
+
+/// パターン正規化用（NFKC）。
+/// カタカナは半角→全角方向で統一される。
+/// テキスト側も同じ NFKC で正規化するため双方向マッチが成立する。
+pub fn normalize_pattern(s: &str) -> String {
+    s.chars().nfkc().collect()
+}
+
+/// テキスト正規化の結果。正規化文字列と元テキストへの位置対応表を保持する。
+struct NormalizedWithMap {
+    text: String,
+    /// char_map[正規化後のcharインデックス] = 元テキストのcharインデックス（最初の寄与文字）
+    /// 複数の元文字をまとめて正規化した場合（ｶ+ﾞ→ガ、か+U+3099→が）は、
+    /// まとまりの先頭の元文字のインデックスを格納する。
+    char_map: Vec<usize>,
+}
+
+/// テキスト正規化用（NFKC + 位置マップ付き）。
+/// highlight_match でマッチ位置を元テキストに逆引きするために使用する。
+///
+/// 正規化後のテキストは文字列全体への NFKC（`normalize_pattern`）と一致する。
+/// 元テキストを「一緒に正規化しないと結果が変わる文字のまとまり」に区切り、
+/// まとまりごとに NFKC する。まとまりになるのは、結合文字・半角濁点など
+/// （NFKD の先頭が非スターター）と、前の文字と合成されるスターター（ハングル字母など）。
+/// まとまりから出た正規化後の文字は、すべてまとまりの先頭の元文字を指す。
+fn normalize_text_with_map(s: &str) -> NormalizedWithMap {
+    // ASCII は NFKC で変わらず、前後の文字と合成されることもない
+    if s.is_ascii() {
+        return NormalizedWithMap {
+            text: s.to_string(),
+            char_map: (0..s.len()).collect(),
+        };
+    }
+    let mut text = String::with_capacity(s.len());
+    let mut char_map: Vec<usize> = Vec::with_capacity(s.len());
+
+    // 未確定のまとまり: 先頭の元文字のインデックスと元の文字列。
+    // まとまりの NFKC は、スターターが来て「確定するか」を決めるときにだけ計算する。
+    // 非スターターのたびに計算し直すと、結合文字が k 個続く入力で O(k²) になる
+    let mut start = 0;
+    let mut cluster = String::new();
+    // まとまりの NFKC を入れるバッファ（1 文字ごとの確保を避けて使い回す）
+    let mut norm = String::new();
+    fn nfkc_into(norm: &mut String, cluster: &str) {
+        norm.clear();
+        if cluster.is_ascii() {
+            norm.push_str(cluster);
+        } else {
+            norm.extend(cluster.chars().nfkc());
+        }
+    }
+    let mut emit = |norm: &str, start: usize| {
+        for nc in norm.chars() {
+            text.push(nc);
+            char_map.push(start);
+        }
+    };
+    for (i, c) in s.chars().enumerate() {
+        // ASCII の NFKD は自分自身で、スターター
+        let first = if c.is_ascii() {
+            c
+        } else {
+            std::iter::once(c).nfkd().next().unwrap_or(c)
+        };
+        if !cluster.is_empty() && !is_non_starter(first) {
+            nfkc_into(&mut norm, &cluster);
+            if !norm
+                .chars()
+                .last()
+                .is_some_and(|last| composes_with(last, first))
+            {
+                emit(&norm, start);
+                cluster.clear();
+            }
+        }
+        if cluster.is_empty() {
+            start = i;
+        }
+        cluster.push(c);
+    }
+    nfkc_into(&mut norm, &cluster);
+    emit(&norm, start);
+
+    NormalizedWithMap { text, char_map }
+}
+
+/// NFKD の先頭の文字 `first` が非スターターか（結合文字、U+3099 に分解される半角濁点など）。
+/// 非スターターは前の文字と並べ替え・合成されるので、必ず直前のまとまりに付ける。
+///
+/// 余分にまとめても正規化結果は変わらない（位置の対応が粗くなるだけ）。
+/// まとめ損ねると文字列全体の NFKC と食い違うので、迷う場合はまとめる側に倒す。
+fn is_non_starter(first: char) -> bool {
+    unicode_normalization::char::canonical_combining_class(first) != 0
+}
+
+/// NFKD の先頭がスターター `first` である文字が、直前のまとまりの正規化後の最後の文字
+/// `last` と合成されるか（ハングル字母など）。スターターの前に非スターターがあると
+/// 合成は遮られるので、直前の 1 文字だけを見ればよい。
+fn composes_with(last: char, first: char) -> bool {
+    unicode_normalization::char::compose(last, first).is_some()
+}
+
+/// 正規化後の終端位置 `e`（char インデックス、排他）を元テキストの位置に戻す。
+///
+/// 1 つのまとまりから出た正規化後の文字は、すべてまとまりの先頭の元文字を指す
+/// （`normalize_text_with_map`）。`char_map[e]` をそのまま使うと、まとまりの途中で終わる一致
+/// （`à` + U+0301 の `à`、`㍻` → `平成` の `平`）の終端がまとまりの先頭に戻り、印が空や
+/// 短くなる。そこで、まとまりの途中なら次のまとまりの先頭（無ければテキスト末尾）まで広げる。
+/// 走査はまとまりの長さに比例する。一致の数に上限がない呼び出し側は `end_map` を使う。
+fn orig_end_of(char_map: &[usize], e: usize, orig_len: usize) -> usize {
+    let Some(&last) = e.checked_sub(1).and_then(|p| char_map.get(p)) else {
+        return char_map.first().copied().unwrap_or(orig_len);
+    };
+    char_map
+        .get(e..)
+        .and_then(|rest| rest.iter().copied().find(|&o| o != last))
+        .unwrap_or(orig_len)
+}
+
+/// `orig_end_of` を全位置（0..=char_map.len()）について後ろから 1 回で求めた表。
+fn end_map(char_map: &[usize], orig_len: usize) -> Vec<usize> {
+    let mut ends = vec![orig_len; char_map.len() + 1];
+    for e in (1..char_map.len()).rev() {
+        ends[e] = if char_map[e] != char_map[e - 1] {
+            char_map[e]
+        } else {
+            ends[e + 1]
+        };
+    }
+    ends[0] = char_map.first().copied().unwrap_or(orig_len);
+    ends
+}
+
+/// 結果行のテキストを、パーサー側の照合（`highlight_match_from`）と同じ正規化で
+/// 「後判定用」に整える。戻り値に対して各パターンの `is_match` を呼ぶ。
+///
+/// `ignore_width` のときは `normalize_text_with_map` で正規化した所有文字列を返す
+/// （パーサー側と同じ関数を通すことで判定を揃える。結果は文字列全体への NFKC と一致する。
+/// 詳細: `ARCHITECTURE.md` DP-SEARCH-1）。`ignore_width` でなければ借用のまま返す。
+///
+/// 正規化は 1 行につき 1 回で済ませ、N 語の後判定・M 本の除外パターンは
+/// 同じ戻り値に対して照合する（語ごとに正規化し直すと行あたり N 回のコピーになる）。
+pub fn normalize_for_match(text: &str, ignore_width: bool) -> std::borrow::Cow<'_, str> {
+    if ignore_width {
+        std::borrow::Cow::Owned(normalize_text_with_map(text).text)
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+/// パターン長バリデーション + 全角正規化を行い、処理済みパターン文字列を返す
+fn prepare_pattern(pattern: &str, ignore_width: bool) -> Result<String, regex::Error> {
+    if pattern.len() > 1000 {
+        return Err(regex::Error::Syntax(
+            "パターンが長すぎます（最大 1000 文字）".into(),
+        ));
+    }
+    Ok(if ignore_width {
+        normalize_pattern(pattern)
+    } else {
+        pattern.to_string()
+    })
+}
+
+/// 正規化済みパターン文字列から Regex をコンパイルする
+fn compile_regex(pat: &str, case_sensitive: bool) -> Result<Regex, regex::Error> {
+    RegexBuilder::new(pat)
+        .case_insensitive(!case_sensitive)
+        .size_limit(10 * 1024 * 1024) // コンパイル後 DFA 最大 10 MB
+        .build()
+}
+
+/// 検索用正規表現を構築する
+pub fn build_pattern(
+    pattern: &str,
+    use_regex: bool,
+    case_sensitive: bool,
+    ignore_width: bool,
+) -> Result<Regex, regex::Error> {
+    let pat = prepare_pattern(pattern, ignore_width)?;
+    let pat = if use_regex { pat } else { regex::escape(&pat) };
+    compile_regex(&pat, case_sensitive)
+}
+
+/// `raw` を `;` 区切りで複数の検索語に分割する。
+///
+/// 検索パターン欄・除外パターン欄・ファイル除外パターン欄の3欄が共有する分割規則
+/// （1箇所に集約することで記法を揃える）。
+///
+/// - `raw` が `;` を一切含まない場合、`raw` そのものを1語として返す（前後スペースは
+///   無加工で保持する。`crates/gui/src/app.rs` の「生入力をそのまま格納」の契約）。
+/// - `raw` が `;` を含む場合（エスケープされた `\;` のみの場合も含む）は分割経路に入る:
+///   `\;`（バックスラッシュ+セミコロンの2文字並びのみ特殊扱い。`\\` 等の一般的な
+///   エスケープ規則は導入しない）は区切りとして扱わず、それ以外の `;` だけで分割する。
+///   各パートは `trim()` し、空パートは除去する。
+/// - 分割後の各語について、`use_regex=false`（非正規表現モード）では `\;` を `;` に
+///   アンエスケープしてから返す（`build_pattern` が内部で `regex::escape` するため、
+///   ここで `;` を素の文字に戻しておけばリテラル検索できる）。`use_regex=true`
+///   （正規表現モード）では無変換のまま返す（regex クレートは `\;` を元々
+///   「リテラルの `;`」として解釈するため、変換不要）。
+///
+/// 全パートが空（例: 入力 `;` や ` ; `）の場合は空の `Vec` を返す。呼び出し側で
+/// エラー扱いにすること。
+pub fn split_search_terms(raw: &str, use_regex: bool) -> Vec<String> {
+    if !raw.contains(';') {
+        return vec![raw.to_string()];
+    }
+    split_and_normalize_terms(raw, use_regex)
+}
+
+/// 除外パターン欄・ファイル除外パターン欄用の分割。
+///
+/// 検索パターン欄（`split_search_terms`）と違い、この2欄には「前後スペースを
+/// 無加工で保持する」契約が無く、`;` が無くても常に trim・空パート除去を行う
+/// （従来の `raw.split(';').map(str::trim).filter(...)` と同じ挙動）。
+/// `\;` エスケープ規則は検索パターン欄と共有する（`split_and_normalize_terms`、
+/// DP-SEARCH-1）。空文字列 `raw` に対しては空の `Vec` を返す
+/// （「フィルタなし」を意味する。`split_search_terms` のように `raw` をそのまま
+/// 1語として返すと、既定値の空文字列が「空文字列にマッチする語」に化けてしまう）。
+pub fn split_filter_terms(raw: &str, use_regex: bool) -> Vec<String> {
+    split_and_normalize_terms(raw, use_regex)
+}
+
+/// `split_search_terms` / `split_filter_terms` 共通の分割本体。
+///
+/// "エスケープされていない `;`"（直前が `\` でない `;`）だけで分割し、各パートを
+/// trim・空パート除去したうえで、非正規表現モードでは `\;` を `;` にアンエスケープする
+/// （`build_pattern` が内部で `regex::escape` するため、ここで `;` を素の文字に
+/// 戻しておけばリテラル検索できる）。正規表現モードでは無変換のまま返す
+/// （regex クレートは `\;` を元々「リテラルの `;`」として解釈するため、変換不要）。
+fn split_and_normalize_terms(raw: &str, use_regex: bool) -> Vec<String> {
+    let bytes = raw.as_bytes();
+    let mut parts: Vec<&str> = Vec::new();
+    let mut start = 0usize;
+    for i in 0..bytes.len() {
+        if bytes[i] == b';' && (i == 0 || bytes[i - 1] != b'\\') {
+            parts.push(&raw[start..i]);
+            start = i + 1;
+        }
+    }
+    parts.push(&raw[start..]);
+
+    parts
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if use_regex {
+                s.to_string()
+            } else {
+                s.replace("\\;", ";")
+            }
+        })
+        .collect()
+}
+
+/// 複数パターン（`;` 区切りで分割済み）を 1 本の正規表現に結合する。
+///
+/// `file_not_contains`（ファイルレベル除外）用。各パターンは `build_pattern` と
+/// 同じ正規化（NFKC）・エスケープ・フラグ（`case_sensitive`）で個別に検証してから
+/// （エラー文言の帰属を保つため）、検証済みの `Regex::as_str()`（正規化・エスケープ後の
+/// 文字列。ビルダーのフラグでは書き換わらない）を `(?:pat1)|(?:pat2)|...` の形で
+/// 結合し、`compile_regex` の DFA サイズ上限（S-4）を結合後の 1 本に対して適用する。
+/// 個別バリデーション時のパターン長上限（1000文字/パターン）は結合前に既に
+/// 適用済みなので、結合文字列を再度 `prepare_pattern` に通してはならない
+/// （N パターンで人為的に上限超過するのを防ぐ）。
+///
+/// `patterns` が空の場合は呼び出し側で判定すること（この関数は空スライスを渡さない前提）。
+pub fn build_combined_pattern(
+    patterns: &[&str],
+    use_regex: bool,
+    case_sensitive: bool,
+    ignore_width: bool,
+) -> Result<Regex, regex::Error> {
+    build_combined_pattern_with(patterns, case_sensitive, |pat| {
+        build_pattern(pat, use_regex, case_sensitive, ignore_width)
+    })
+}
+
+/// `build_combined_pattern` の PDF fuzzy 版。各パートを `build_pattern` ではなく
+/// `build_fuzzy_pdf_pattern` で構築してから結合する。
+///
+/// PDF 単語分割緩和（`pdf_fuzzy_whitespace`）が有効なとき、`file_not_contains` の
+/// 生パターン（`;` 区切りで分割済み、まだエスケープされていない元の文字列）を直接
+/// 渡す必要がある。`build_combined_pattern` が返す結合後の正規表現の `as_str()` は
+/// 既にエスケープ・`(?:...)|(?:...)` 結合済みの文字列であり、これを
+/// `build_fuzzy_pdf_pattern`（文字ごとに再エスケープして `\s*` を挿む）に通すと
+/// 二重エスケープや `(?:` `)` の文字間分割で壊れるため、生パターンから個別に
+/// fuzzy 変換してから結合する必要がある（詳細: `ARCHITECTURE.md` DP-PDF-5）。
+pub fn build_combined_fuzzy_pdf_pattern(
+    patterns: &[&str],
+    use_regex: bool,
+    case_sensitive: bool,
+    ignore_width: bool,
+) -> Result<Regex, regex::Error> {
+    build_combined_pattern_with(patterns, case_sensitive, |pat| {
+        build_fuzzy_pdf_pattern(pat, use_regex, case_sensitive, ignore_width)
+    })
+}
+
+/// `build_combined_pattern` / `build_combined_fuzzy_pdf_pattern` の共通実装。
+/// パートごとのビルダー（`build_pattern` または `build_fuzzy_pdf_pattern` を
+/// 部分適用したクロージャ）を受け取り、個別検証→結合→再コンパイルの流儀を共有する。
+fn build_combined_pattern_with<F>(
+    patterns: &[&str],
+    case_sensitive: bool,
+    build_part: F,
+) -> Result<Regex, regex::Error>
+where
+    F: Fn(&str) -> Result<Regex, regex::Error>,
+{
+    let mut parts = Vec::with_capacity(patterns.len());
+    for pat in patterns {
+        // 個別に build_part で検証する（エラー文言の帰属を保つ）。
+        // 検証に使ったコンパイル済み Regex の as_str() は、ビルダーのフラグ
+        // （case_insensitive・size_limit）に左右されない「正規化・エスケープ後の
+        // 生パターン文字列」を返すため、そのまま結合に再利用できる。
+        let compiled = build_part(pat)?;
+        parts.push(format!("(?:{})", compiled.as_str()));
+    }
+    // 結合後の1本に対して DFA サイズ上限（S-4）を適用する。
+    // parts は既に個別検証済みの文字列なので prepare_pattern（1000文字/パターン上限）
+    // には再度通さない（N パターンで人為的に上限超過させないため）。
+    compile_regex(&parts.join("|"), case_sensitive)
+}
+
+/// PDF 単語分割緩和用の正規表現を構築する
+///
+/// 非正規表現モードの場合、各文字の間に `\s*` を挿入することで、
+/// PDF テキスト抽出時に単語が空白・改行で分割されていても検索にヒットさせる。
+/// `\s` は改行にもマッチするため、呼び出し側（`pdf.rs`）が行単位ではなく
+/// ページ単位でマッチさせることで初めて改行跨ぎが成立する点に注意。
+/// 正規表現モードの場合は通常の `build_pattern` と同じ動作（ユーザーが制御できるため）。
+pub fn build_fuzzy_pdf_pattern(
+    pattern: &str,
+    use_regex: bool,
+    case_sensitive: bool,
+    ignore_width: bool,
+) -> Result<Regex, regex::Error> {
+    if use_regex {
+        return build_pattern(pattern, true, case_sensitive, ignore_width);
+    }
+    let normalized = prepare_pattern(pattern, ignore_width)?;
+    // 各文字をエスケープして \s* で結合
+    let fuzzy: String = normalized
+        .chars()
+        .map(|c| regex::escape(&c.to_string()))
+        .collect::<Vec<_>>()
+        .join(r"\s*");
+    compile_regex(&fuzzy, case_sensitive)
+}
+
+/// `highlight_match` に渡すマッチ前後の文脈文字数の既定値。
+/// 全パーサーで共通の表示文脈幅。
+pub const MATCH_CONTEXT_CHARS: usize = 40;
+
+/// ハイライト文字列のうち、マッチ部分（`\x01`〜`\x02`）に表示する最大文字数。
+///
+/// `MATCH_CONTEXT_CHARS` はマッチの前後しか制限しないため、マッチ部分自体が
+/// 長大になるケース（PDF の fuzzy パターンは `\s*` が空行をまたいで
+/// 数行先まで飲み込みうる）では該当箇所列の表示が破綻する。
+/// 上限を超える場合は中央を省略し、両端を残して何にマッチしたか分かるようにする。
+pub const MATCH_DISPLAY_MAX_CHARS: usize = 120;
+
+/// テキストがパターンにマッチするか確認し、マッチ箇所を \x01...\x02 で囲んで返す。
+/// マッチしない場合は None を返す。
+pub fn highlight_match(
+    text: &str,
+    pattern: &Regex,
+    ignore_width: bool,
+    context: usize,
+) -> Option<String> {
+    highlight_match_from(text, pattern, ignore_width, context, 0).map(|m| m.highlighted)
+}
+
+/// テキスト全体の一致すべてを `\x01…\x02` で囲む（詳細ペインの全文用）。
+///
+/// 照合は `highlight_match_from` と同じく正規化後のテキストで行い、位置は `char_map` で
+/// 元テキストに戻す。0 幅の一致には印を付けない。抜粋と違い範囲で切らず、省略もしない。
+/// 正規化のまとまり（`㍻` → `平成`、`à` + U+0301）の途中で一致が終わると、印はまとまりの
+/// 終わりまで広げる（`end_map`。抜粋と同じ挙動。DP-PARSER-15）。前の印に含まれる一致には
+/// 印を付けない。
+pub fn mark_all_matches(text: &str, pattern: &Regex, ignore_width: bool) -> String {
+    let normalized = if ignore_width {
+        normalize_text_with_map(text)
+    } else {
+        NormalizedWithMap {
+            text: text.to_string(),
+            char_map: (0..text.chars().count()).collect(),
+        }
+    };
+    let orig: Vec<char> = text.chars().collect();
+    let to_orig = |norm_char: usize| {
+        normalized
+            .char_map
+            .get(norm_char)
+            .copied()
+            .unwrap_or(orig.len())
+    };
+    // 終端用の対応表（一致の数に上限がないので、まとまりの終わりの走査を一致ごとにしない）
+    let end_map = end_map(&normalized.char_map, orig.len());
+    let to_orig_end = |norm_char: usize| end_map.get(norm_char).copied().unwrap_or(orig.len());
+    let mut out = String::with_capacity(text.len() + 16);
+    let (mut cursor, mut pos, mut pos_char) = (0usize, 0usize, 0usize);
+    while pos <= normalized.text.len() {
+        let Some(m) = pattern.find_at(&normalized.text, pos) else {
+            break;
+        };
+        let s_char = pos_char + normalized.text[pos..m.start()].chars().count();
+        if m.is_empty() {
+            // 0 幅の一致は次の文字へ進める
+            match normalized.text[m.end()..].chars().next() {
+                Some(c) => {
+                    pos = m.end() + c.len_utf8();
+                    pos_char = s_char + 1;
+                }
+                None => break,
+            }
+            continue;
+        }
+        let e_char = s_char + m.as_str().chars().count();
+        let (os, oe) = (
+            to_orig(s_char).max(cursor),
+            to_orig_end(e_char).min(orig.len()),
+        );
+        pos = m.end();
+        pos_char = e_char;
+        // 前の印に含まれる一致（同じまとまりの中）には印を付けない（highlight_match_from と同じ）
+        if oe <= os {
+            continue;
+        }
+        out.extend(&orig[cursor..os]);
+        out.push('\x01');
+        out.extend(&orig[os..oe]);
+        out.push('\x02');
+        cursor = oe;
+    }
+    out.extend(&orig[cursor..]);
+    out
+}
+
+/// `highlight_match_from` の結果。位置は元テキストの char インデックス。
+pub struct HighlightedMatch {
+    /// マッチ開始位置（元テキストの char インデックス）
+    pub start: usize,
+    /// マッチ終了位置（元テキストの char インデックス、終端排他）
+    pub end: usize,
+    /// マッチ箇所を \x01...\x02 で囲んだ文脈付き文字列
+    pub highlighted: String,
+}
+
+/// `max` 文字を超える場合に中央を省略する（両端は残して何にマッチしたか分かるようにする）。
+/// 戻り値は省略記号込みで `max` 文字以内に収まる。
+fn elide_middle(s: &str, max: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max {
+        return s.to_string();
+    }
+    // max == 0 では省略記号すら入らない（入れると max を超える）
+    if max == 0 {
+        return String::new();
+    }
+    // 省略記号1文字分を差し引いて前後に配分する
+    let keep = max.saturating_sub(1);
+    let head = keep.div_ceil(2);
+    let tail = keep - head;
+    let mut out: String = chars[..head].iter().collect();
+    out.push('…');
+    out.extend(chars[chars.len() - tail..].iter());
+    out
+}
+
+/// `highlight_match` と同じ処理に加え、元テキスト内のマッチ位置を返す。
+///
+/// `from_char` 以降を検索対象とすることで、同一テキスト内の複数マッチを順に取得できる。
+/// PDF のページ単位マッチで行番号を逆算するために使用する。
+pub fn highlight_match_from(
+    text: &str,
+    pattern: &Regex,
+    ignore_width: bool,
+    context: usize,
+    from_char: usize,
+) -> Option<HighlightedMatch> {
+    // from_char 文字目以降を検索対象とし、得られた位置を元テキスト基準に戻す。
+    //
+    // ここは全パーサーのマッチ経路（xlsx のセル単位など）が通るホットパスなので、
+    // 最頻の from_char == 0 では一切アロケートせず元スライスをそのまま使う。
+    // それ以外もバイトオフセットで借用スライスを取り、文字列の再構築は行わない。
+    let text = if from_char == 0 {
+        text
+    } else {
+        match text.char_indices().nth(from_char) {
+            Some((byte_off, _)) => &text[byte_off..],
+            // ちょうど末尾なら空スライス（find が None を返す）。超過は範囲外。
+            None if from_char == text.chars().count() => "",
+            None => return None,
+        }
+    };
+
+    let normalized = if ignore_width {
+        normalize_text_with_map(text)
+    } else {
+        // ignore_width=false のとき位置マップは 1:1 の恒等写像
+        NormalizedWithMap {
+            text: text.to_string(),
+            char_map: (0..text.chars().count()).collect(),
+        }
+    };
+
+    let m = pattern.find(&normalized.text)?;
+    let (s, e) = (m.start(), m.end());
+
+    // 正規化後テキストのバイトオフセット → charインデックス
+    let s_char_norm = normalized.text[..s].chars().count();
+    let e_char_norm = normalized.text[..e].chars().count();
+
+    // charインデックス → 元テキストのcharインデックスへ逆引き
+    let orig_chars: Vec<char> = text.chars().collect();
+    // マッチがテキスト末尾から始まる場合（s_char_norm == char_map.len()）、
+    // char_map にその添字は無い。空文字列（char_map が空 Vec）はその特殊ケースに
+    // すぎず、非空テキストでも `$` 等の0幅マッチで同じ経路を踏む（例:
+    // 正規表現 `$` を "abc" に当てると s_char_norm == 3 == char_map.len()）。
+    // orig_end と同じ get+unwrap_or に揃えて panic を避ける
+    // （2026-09-09 発見の回帰。ユーザー入力の正規表現 `$` 等で到達可能だった）。
+    let orig_start = normalized
+        .char_map
+        .get(s_char_norm)
+        .copied()
+        .unwrap_or(orig_chars.len());
+    // e_char_norm == char_map.len() はテキスト末尾でマッチが終わるケース。
+    // まとまりの途中で終わる一致は、まとまりの終わりまで広げる（orig_end_of）
+    let orig_end = orig_end_of(&normalized.char_map, e_char_norm, orig_chars.len());
+
+    // コンテキスト範囲（前後 context 文字）を正規化後文字インデックスで計算
+    let cs_norm = s_char_norm.saturating_sub(context);
+    let ce_norm = (e_char_norm + context).min(normalized.char_map.len());
+
+    let orig_cs = normalized.char_map.get(cs_norm).copied().unwrap_or(0);
+    let orig_ce = orig_end_of(&normalized.char_map, ce_norm, orig_chars.len());
+
+    // 抜粋の範囲（最初の一致で決まる）の中にある 2 つ目以降の一致（元テキストの char 範囲）。
+    // 範囲の端にかかる一致・0 幅の一致には印を付けない
+    let mut more: Vec<(usize, usize)> = Vec::new();
+    let ce_byte = normalized
+        .text
+        .char_indices()
+        .nth(ce_norm)
+        .map_or(normalized.text.len(), |(b, _)| b);
+    let mut pos = e;
+    while pos <= ce_byte {
+        let Some(m2) = pattern.find_at(&normalized.text, pos) else {
+            break;
+        };
+        if m2.start() >= ce_byte || m2.end() > ce_byte {
+            break;
+        }
+        if m2.is_empty() {
+            // 0 幅の一致は次の文字へ進める
+            pos = normalized.text[m2.end()..]
+                .chars()
+                .next()
+                .map_or(normalized.text.len() + 1, |c| m2.end() + c.len_utf8());
+            continue;
+        }
+        let s2 = e_char_norm + normalized.text[e..m2.start()].chars().count();
+        let e2 = s2 + normalized.text[m2.start()..m2.end()].chars().count();
+        let o2s = normalized
+            .char_map
+            .get(s2)
+            .copied()
+            .unwrap_or(orig_chars.len());
+        let o2e = orig_end_of(&normalized.char_map, e2, orig_chars.len());
+        more.push((o2s, o2e.min(orig_chars.len())));
+        pos = m2.end();
+    }
+
+    // 元テキストからスライスして結果文字列を構築
+    let mark = |from: usize, to: usize| {
+        let matched: String = orig_chars[from..to].iter().collect();
+        format!(
+            "\x01{}\x02",
+            elide_middle(&matched, MATCH_DISPLAY_MAX_CHARS)
+        )
+    };
+    let mut result = String::new();
+    // from_char > 0 のときは切り出しより前にも本文があるので省略記号を付ける
+    if orig_cs > 0 || from_char > 0 {
+        result.push_str("...");
+    }
+    result.extend(&orig_chars[orig_cs..orig_start]);
+    result.push_str(&mark(orig_start, orig_end.min(orig_chars.len())));
+    let mut cursor = orig_end.min(orig_chars.len());
+    for (o2s, o2e) in more {
+        // 前の印はまとまりの終わりまで広がっているので、同じまとまりの中の一致は
+        // その印に含まれている。重なる部分は切り詰め、何も残らなければ印を付けない
+        let o2s = o2s.max(cursor);
+        if o2e <= o2s {
+            continue;
+        }
+        result.extend(&orig_chars[cursor..o2s]);
+        result.push_str(&mark(o2s, o2e));
+        cursor = o2e;
+    }
+    result.extend(&orig_chars[cursor..orig_ce.min(orig_chars.len()).max(cursor)]);
+    if orig_ce < orig_chars.len() {
+        result.push_str("...");
+    }
+
+    Some(HighlightedMatch {
+        start: from_char + orig_start,
+        end: from_char + orig_end.min(orig_chars.len()),
+        highlighted: result,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // --- normalize_pattern ---
+
+    #[test]
+    fn normalize_fullwidth_digits() {
+        assert_eq!(normalize_pattern("０１２３４５６７８９"), "0123456789");
+    }
+
+    #[test]
+    fn normalize_fullwidth_alpha() {
+        assert_eq!(normalize_pattern("ＡＢＣａｂｃ"), "ABCabc");
+    }
+
+    #[test]
+    fn normalize_fullwidth_space() {
+        assert_eq!(normalize_pattern("hello　world"), "hello world");
+    }
+
+    #[test]
+    fn normalize_fullwidth_katakana() {
+        // NFKC は全角カタカナをそのまま保持する
+        assert_eq!(normalize_pattern("カタカナ"), "カタカナ");
+    }
+
+    #[test]
+    fn normalize_ascii_unchanged() {
+        assert_eq!(normalize_pattern("abc 123"), "abc 123");
+    }
+
+    #[test]
+    fn normalize_mixed() {
+        assert_eq!(normalize_pattern("Ａ1ａ２"), "A1a2");
+    }
+
+    #[test]
+    fn normalize_halfwidth_katakana_to_fullwidth() {
+        // 半角カタカナ → 全角カタカナ（NFKC方向）
+        assert_eq!(normalize_pattern("ｶﾀｶﾅ"), "カタカナ");
+        assert_eq!(normalize_pattern("ｱｲｳｴｵ"), "アイウエオ");
+    }
+
+    #[test]
+    fn normalize_dakuten_combining() {
+        // 半角濁音（2文字）→ 全角濁音（1文字）
+        assert_eq!(normalize_pattern("ｶﾞ"), "ガ");
+        assert_eq!(normalize_pattern("ﾋﾞ"), "ビ");
+        assert_eq!(normalize_pattern("ﾌﾟ"), "プ");
+        assert_eq!(normalize_pattern("ｳﾞ"), "ヴ");
+        // 全角濁音はそのまま
+        assert_eq!(normalize_pattern("ガ"), "ガ");
+        assert_eq!(normalize_pattern("ビ"), "ビ");
+    }
+
+    #[test]
+    fn normalize_fullwidth_symbols_nfkc() {
+        // 全角記号 → 半角記号（NFKC）
+        assert_eq!(normalize_pattern("（"), "(");
+        assert_eq!(normalize_pattern("）"), ")");
+        assert_eq!(normalize_pattern("！"), "!");
+        assert_eq!(normalize_pattern("？"), "?");
+        assert_eq!(normalize_pattern("（株）"), "(株)");
+    }
+
+    // --- build_pattern ---
+
+    #[test]
+    fn build_pattern_basic() {
+        let re = build_pattern("hello", true, true, false).unwrap();
+        assert!(re.is_match("hello world"));
+        assert!(!re.is_match("Hello world"));
+    }
+
+    #[test]
+    fn build_pattern_case_insensitive() {
+        let re = build_pattern("hello", true, false, false).unwrap();
+        assert!(re.is_match("Hello World"));
+        assert!(re.is_match("HELLO"));
+    }
+
+    #[test]
+    fn build_pattern_ignore_width() {
+        // パターン側も正規化されるため、半角パターンで全角入力にマッチできる
+        let re = build_pattern("abc", true, false, true).unwrap();
+        let normalized = normalize_pattern("ａｂｃ");
+        assert!(re.is_match(&normalized));
+    }
+
+    #[test]
+    fn build_pattern_too_long_returns_error() {
+        let long_pattern = "a".repeat(1001);
+        assert!(build_pattern(&long_pattern, true, true, false).is_err());
+    }
+
+    #[test]
+    fn build_pattern_invalid_regex_returns_error() {
+        assert!(build_pattern("[unclosed", true, true, false).is_err());
+    }
+
+    // --- highlight_match ---
+
+    #[test]
+    fn highlight_match_basic() {
+        let re = build_pattern("world", true, true, false).unwrap();
+        let result = highlight_match("hello world", &re, false, 10).unwrap();
+        assert!(result.contains("\x01world\x02"));
+    }
+
+    #[test]
+    fn highlight_match_no_match_returns_none() {
+        let re = build_pattern("xyz", true, true, false).unwrap();
+        assert!(highlight_match("hello world", &re, false, 10).is_none());
+    }
+
+    #[test]
+    fn highlight_match_with_context_ellipsis() {
+        let re = build_pattern("middle", true, true, false).unwrap();
+        // context=2 なので前後2文字まで、超えると "..." が付く
+        let result = highlight_match("aaa middle bbb", &re, false, 2).unwrap();
+        assert!(result.contains("\x01middle\x02"));
+        assert!(result.starts_with("...") || result.contains("..."));
+    }
+
+    #[test]
+    fn highlight_match_marks_every_match_inside_the_excerpt() {
+        // 抜粋の範囲は最初の一致で決まる。その中にある 2 つ目以降の一致にも印を付ける
+        let re = build_pattern("abc", true, true, false).unwrap();
+        assert_eq!(
+            highlight_match("abc def abc", &re, false, 40).unwrap(),
+            "\x01abc\x02 def \x01abc\x02"
+        );
+    }
+
+    #[test]
+    fn highlight_match_does_not_mark_matches_outside_or_across_the_excerpt_end() {
+        let re = build_pattern("ab", true, true, false).unwrap();
+        // context=3: 範囲は "ab" の後ろ 3 文字まで。
+        // 1 つ目の例の 2 つ目の "ab" は範囲の端にかかり、2 つ目の例の 2 つ目の "ab" は範囲の外
+        assert_eq!(
+            highlight_match("ab12ab", &re, false, 3).unwrap(),
+            "\x01ab\x0212a..."
+        );
+        assert_eq!(
+            highlight_match("ab123456ab", &re, false, 3).unwrap(),
+            "\x01ab\x02123..."
+        );
+    }
+
+    #[test]
+    fn highlight_match_marks_each_keyword_of_a_combined_pattern() {
+        // `;` 区切りの複数語は 1 本の正規表現に結合される（DP-SEARCH-1）
+        let terms = split_search_terms("東京;大阪", false);
+        let terms: Vec<&str> = terms.iter().map(String::as_str).collect();
+        let re = build_combined_pattern(&terms, false, false, false).unwrap();
+        assert_eq!(
+            highlight_match("東京から大阪へ", &re, false, 40).unwrap(),
+            "\x01東京\x02から\x01大阪\x02へ"
+        );
+    }
+
+    #[test]
+    fn highlight_match_marks_later_matches_with_original_width_characters() {
+        // 全角・半角を同一視するとき、印の中は元の文字のまま
+        let re = build_pattern("abc", false, false, true).unwrap();
+        assert_eq!(
+            highlight_match("ＡＢＣとabc", &re, true, 40).unwrap(),
+            "\x01ＡＢＣ\x02と\x01abc\x02"
+        );
+    }
+
+    #[test]
+    fn highlight_match_maps_later_matches_back_when_normalization_shortens_the_text() {
+        // 半角カナの濁点は正規化で 2 文字 → 1 文字になる。2 つ目の一致も元の位置に印を付ける
+        let re = build_pattern("ガイド", false, false, true).unwrap();
+        assert_eq!(
+            highlight_match("ｶﾞｲﾄﾞとｶﾞｲﾄﾞ", &re, true, 40).unwrap(),
+            "\x01ｶﾞｲﾄﾞ\x02と\x01ｶﾞｲﾄﾞ\x02"
+        );
+    }
+
+    #[test]
+    fn highlight_match_keeps_the_leading_ellipsis_with_several_marks() {
+        // 抜粋の先頭が切れる場合も、印と印の間の文字は欠けない
+        let re = build_pattern("ab", true, true, false).unwrap();
+        assert_eq!(
+            highlight_match("xxxxab ab", &re, false, 3).unwrap(),
+            "...xxx\x01ab\x02 \x01ab\x02"
+        );
+    }
+
+    #[test]
+    fn highlight_match_elides_a_long_later_match_on_its_own() {
+        // 2 つ目以降の一致も、印の中身は MATCH_DISPLAY_MAX_CHARS で個別に省略する
+        let re = build_pattern("a+", true, true, false).unwrap();
+        let text = format!("a {}", "a".repeat(130));
+        let want = format!("\x01a\x02 \x01{}…{}\x02", "a".repeat(60), "a".repeat(59));
+        assert_eq!(highlight_match(&text, &re, false, 200).unwrap(), want);
+    }
+
+    #[test]
+    fn highlight_match_does_not_mark_zero_width_matches_after_the_first() {
+        let re = build_pattern("x*", true, true, false).unwrap();
+        assert_eq!(highlight_match("ab", &re, false, 40).unwrap(), "\x01\x02ab");
+    }
+
+    // --- mark_all_matches ---
+
+    #[test]
+    fn mark_all_matches_marks_every_match_in_the_whole_text() {
+        // 抜粋と違い範囲で切らず、省略もしない
+        let re = build_pattern("ab", true, true, false).unwrap();
+        let text = format!("ab{}ab", "x".repeat(200));
+        assert_eq!(
+            mark_all_matches(&text, &re, false),
+            format!("\x01ab\x02{}\x01ab\x02", "x".repeat(200))
+        );
+        assert_eq!(mark_all_matches("xyz", &re, false), "xyz");
+    }
+
+    #[test]
+    fn mark_all_matches_maps_back_to_the_original_characters() {
+        // 半角カナの濁点は正規化で文字数が変わる。印は元の文字に付ける。改行も保つ
+        let re = build_pattern("ガイド", false, false, true).unwrap();
+        assert_eq!(
+            mark_all_matches("ｶﾞｲﾄﾞ\r\nとｶﾞｲﾄﾞ", &re, true),
+            "\x01ｶﾞｲﾄﾞ\x02\r\nと\x01ｶﾞｲﾄﾞ\x02"
+        );
+    }
+
+    #[test]
+    fn mark_all_matches_ignores_zero_width_matches() {
+        let re = build_pattern("x*", true, true, false).unwrap();
+        assert_eq!(mark_all_matches("ab", &re, false), "ab");
+        let re = build_pattern("b|x*", true, true, false).unwrap();
+        assert_eq!(mark_all_matches("abab", &re, false), "a\x01b\x02a\x01b\x02");
+    }
+
+    // --- build_fuzzy_pdf_pattern ---
+
+    #[test]
+    fn fuzzy_pdf_pattern_matches_with_spaces() {
+        // "ABC" → "A\s*B\s*C" になり、"A B C" にマッチする
+        let re = build_fuzzy_pdf_pattern("ABC", false, true, false).unwrap();
+        assert!(re.is_match("A B C"));
+        assert!(re.is_match("ABC"));
+        assert!(re.is_match("A\nB\nC"));
+    }
+
+    #[test]
+    fn fuzzy_pdf_pattern_use_regex_passes_through() {
+        // 正規表現モードでは通常の build_pattern と同じ動作
+        let re = build_fuzzy_pdf_pattern("A.C", true, true, false).unwrap();
+        assert!(re.is_match("ABC"));
+        assert!(re.is_match("AXC"));
+        // \s* が挿入されないので "A B C" にはマッチしない（正規表現 A.C のルール通り）
+        assert!(!re.is_match("A B C"));
+    }
+
+    #[test]
+    fn fuzzy_pdf_pattern_case_insensitive() {
+        let re = build_fuzzy_pdf_pattern("abc", false, false, false).unwrap();
+        assert!(re.is_match("A B C"));
+        assert!(re.is_match("ABC"));
+    }
+
+    #[test]
+    fn fuzzy_pdf_pattern_escapes_special_chars() {
+        // "a.b" の "." はリテラルとして扱われる
+        let re = build_fuzzy_pdf_pattern("a.b", false, true, false).unwrap();
+        assert!(re.is_match("a.b"));
+        assert!(re.is_match("a . b"));
+        // "axb" にはマッチしない（"." がエスケープされているため）
+        assert!(!re.is_match("axb"));
+    }
+
+    #[test]
+    fn highlight_match_fullwidth_target() {
+        // テキスト側が全角、ignore_width=true で半角パターンがマッチ
+        let re = build_pattern("abc", true, false, true).unwrap();
+        let result = highlight_match("ａｂｃdef", &re, true, 10);
+        assert!(result.is_some());
+        let s = result.unwrap();
+        assert!(s.contains('\x01') && s.contains('\x02'));
+    }
+
+    // --- normalize_text_with_map ---
+
+    #[test]
+    fn normalized_with_map_identity() {
+        // 1:1 変換のみ: char_map は連番
+        let n = normalize_text_with_map("カタカナ");
+        assert_eq!(n.text, "カタカナ");
+        assert_eq!(n.char_map, vec![0usize, 1, 2, 3]);
+    }
+
+    #[test]
+    fn normalized_with_map_dakuten_halfwidth() {
+        // ｶﾞ（半角2文字）→ ガ（全角1文字）: char_map長は1
+        let n = normalize_text_with_map("ｶﾞ");
+        assert_eq!(n.text, "ガ");
+        assert_eq!(n.char_map, vec![0usize]); // ガはｶ（原インデックス0）から
+    }
+
+    #[test]
+    fn normalized_with_map_mixed() {
+        // "Xｶﾞｲ" → "Xガイ": char_map = [0, 1, 3]
+        // 原: X=0 ｶ=1 ﾞ=2 ｲ=3
+        // 正: X=0 ガ=1       イ=2
+        let n = normalize_text_with_map("Xｶﾞｲ");
+        assert_eq!(n.text, "Xガイ");
+        assert_eq!(n.char_map, vec![0usize, 1, 3]);
+    }
+
+    #[test]
+    fn normalized_with_map_fullwidth_dakuten() {
+        // ガ（全角1文字）→ ガ（1:1）
+        let n = normalize_text_with_map("ガ");
+        assert_eq!(n.text, "ガ");
+        assert_eq!(n.char_map, vec![0usize]);
+    }
+
+    #[test]
+    fn normalized_with_map_composes_nfd_kana() {
+        // 分解形（NFD）の か + 結合濁点 U+3099 → が: 2 元文字が 1 正規化文字になる
+        let n = normalize_text_with_map("か\u{3099}き");
+        assert_eq!(n.text, "がき");
+        assert_eq!(n.char_map, vec![0usize, 2]);
+    }
+
+    #[test]
+    fn normalized_with_map_reorders_combining_marks() {
+        // 合成されない結合文字（U+0315、結合クラス 232）が先にあっても、後ろの U+0300
+        // （230）は並べ替えで前に出て a と合成される。結合文字ごとに区切ると à にならない
+        let n = normalize_text_with_map("a\u{0315}\u{0300}b");
+        assert_eq!(n.text, "\u{E0}\u{0315}b");
+        assert_eq!(n.char_map, vec![0usize, 0, 3]);
+    }
+
+    #[test]
+    fn normalized_with_map_composes_hangul_jamo() {
+        // スターター同士の合成: 字母 ᄀ + ᅡ + ᆨ → 각。
+        // 半角字母（U+FFA1 + U+FFC2）は NFKC で字母に戻ってから 가 に合成される
+        let n = normalize_text_with_map("\u{1100}\u{1161}\u{11A8}\u{FFA1}\u{FFC2}");
+        assert_eq!(n.text, "\u{AC01}\u{AC00}");
+        assert_eq!(n.char_map, vec![0usize, 3]);
+    }
+
+    #[test]
+    fn highlight_match_extends_the_mark_to_the_end_of_a_normalization_cluster() {
+        // à（合成済み）+ U+0301 は NFKC しても 2 文字のまま 1 つのまとまりになる。
+        // à で終わる一致の印を、まとまりの先頭に潰さずまとまりの終わりまで広げる
+        let re = build_pattern("\u{E0}", false, false, true).unwrap();
+        let h = highlight_match("\u{E0}\u{301}x", &re, true, MATCH_CONTEXT_CHARS);
+        assert_eq!(h.as_deref(), Some("\x01\u{E0}\u{301}\x02x"));
+
+        let re = build_pattern("b\u{E0}", false, false, true).unwrap();
+        let h = highlight_match("ab\u{E0}\u{301}x", &re, true, MATCH_CONTEXT_CHARS);
+        assert_eq!(h.as_deref(), Some("a\x01b\u{E0}\u{301}\x02x"));
+
+        // 1:N に展開される互換文字の途中で終わる一致も、元の 1 文字全体に印を付ける
+        let re = build_pattern("平", false, false, true).unwrap();
+        let h = highlight_match("㍻x", &re, true, MATCH_CONTEXT_CHARS);
+        assert_eq!(h.as_deref(), Some("\x01㍻\x02x"));
+    }
+
+    #[test]
+    fn mark_all_matches_extends_marks_to_the_end_of_a_normalization_cluster() {
+        let re = build_pattern("\u{E0}", false, false, true).unwrap();
+        assert_eq!(
+            mark_all_matches("\u{E0}\u{301}x\u{E0}\u{301}", &re, true),
+            "\x01\u{E0}\u{301}\x02x\x01\u{E0}\u{301}\x02"
+        );
+    }
+
+    #[test]
+    fn matches_inside_an_already_marked_cluster_get_no_extra_mark() {
+        // a + U+0300 + U+0301 + U+0301 は「à + U+0301 + U+0301」の 1 つのまとまり。
+        // U+0301 での 2 つの一致は、どちらもまとまり全体の 1 つの印に収まる
+        let re = build_pattern("\u{301}", false, false, true).unwrap();
+        let text = "a\u{300}\u{301}\u{301}b";
+        let expected = "\x01a\u{300}\u{301}\u{301}\x02b";
+        assert_eq!(
+            highlight_match(text, &re, true, MATCH_CONTEXT_CHARS).as_deref(),
+            Some(expected)
+        );
+        assert_eq!(mark_all_matches(text, &re, true), expected);
+    }
+
+    #[test]
+    fn highlight_match_finds_precomposed_term_in_nfd_text() {
+        // Mac で作られたファイルに多い分解形の本文を、入力した合成済みの語で探す
+        let re = build_pattern("が", false, false, true).unwrap();
+        let h = highlight_match("か\u{3099}きく", &re, true, MATCH_CONTEXT_CHARS);
+        assert_eq!(h.as_deref(), Some("\x01か\u{3099}\x02きく"));
+    }
+
+    #[test]
+    fn highlight_match_dakuten_fullwidth_text() {
+        let re = build_pattern("ガ", true, false, true).unwrap();
+
+        // 中間マッチ: "Xガイド" のガがハイライトされる
+        let result = highlight_match("Xガイド", &re, true, 10).unwrap();
+        assert!(result.contains("\x01ガ\x02"), "got: {result:?}");
+
+        // 末尾マッチ: パニックしないこと
+        let result2 = highlight_match("Xガ", &re, true, 10);
+        assert!(result2.is_some());
+        assert!(result2.unwrap().contains("\x01ガ\x02"));
+    }
+
+    #[test]
+    fn highlight_match_dakuten_halfwidth_text() {
+        // 元テキストが半角濁音でも全角パターンでマッチする
+        let re = build_pattern("ガイド", true, false, true).unwrap();
+        let result = highlight_match("Xｶﾞｲﾄﾞ", &re, true, 10).unwrap();
+        // ハイライト区間が半角側の文字列 "ｶﾞｲﾄﾞ" であること
+        assert!(result.contains("\x01ｶﾞｲﾄﾞ\x02"), "got: {result:?}");
+    }
+
+    // --- build_pattern (use_regex=false / literal mode) ---
+
+    #[test]
+    fn build_pattern_literal_fullwidth_paren_ignore_width() {
+        // ignore_width=true のとき全角括弧を含むリテラルパターンがコンパイルできること
+        let re = build_pattern("（宛先", false, false, true).unwrap();
+        // 全角括弧はリテラルとして扱われ、正規化後の "(" にマッチする
+        assert!(re.is_match("(宛先"));
+    }
+
+    #[test]
+    fn build_pattern_literal_fullwidth_paren_matches_fullwidth() {
+        // ignore_width=true のとき全角テキストにもマッチすること
+        let re = build_pattern("（宛先", false, false, true).unwrap();
+        // テキスト側も normalize されるため全角でもマッチ
+        let normalized_text = normalize_pattern("（宛先様");
+        assert!(re.is_match(&normalized_text));
+    }
+
+    #[test]
+    fn build_pattern_literal_does_not_treat_as_regex() {
+        // use_regex=false では "[unclosed" がリテラルとして扱われエラーにならないこと
+        let re = build_pattern("[unclosed", false, false, false);
+        assert!(re.is_ok(), "リテラルモードでは正規表現として解釈しない");
+        let re = re.unwrap();
+        assert!(re.is_match("[unclosed"));
+        assert!(!re.is_match("anything"));
+    }
+
+    #[test]
+    fn build_pattern_literal_dot_is_literal() {
+        // use_regex=false では "." がワイルドカードでなくリテラルであること
+        let re = build_pattern("a.b", false, false, false).unwrap();
+        assert!(re.is_match("a.b"));
+        assert!(!re.is_match("axb")); // '.' はワイルドカードではない
+    }
+
+    #[test]
+    fn build_pattern_literal_halfwidth_paren() {
+        // use_regex=false では '(' ')' がキャプチャグループでなくリテラルとして扱われること
+        let re = build_pattern("(株)", false, false, false).unwrap();
+        assert!(re.is_match("(株)"));
+        assert!(!re.is_match("株")); // 括弧なしではマッチしない
+    }
+
+    #[test]
+    fn build_pattern_literal_plus_is_literal() {
+        // use_regex=false では '+' が量化子でなくリテラルとして扱われること
+        let re = build_pattern("C++", false, false, false).unwrap();
+        assert!(re.is_match("C++"));
+        assert!(!re.is_match("C")); // '+' は量化子ではない（リテラル）
+    }
+
+    #[test]
+    fn build_pattern_literal_backslash_is_literal() {
+        // use_regex=false では '\' がエスケープ開始文字でなくリテラルとして扱われること（Windowsパス検索）
+        let re = build_pattern(r"C:\Users", false, false, false).unwrap();
+        assert!(re.is_match(r"C:\Users\data"));
+        assert!(!re.is_match("C/Users")); // バックスラッシュはリテラル
+    }
+
+    #[test]
+    fn build_pattern_literal_asterisk_is_literal() {
+        // use_regex=false では '*' が量化子でなくリテラルとして扱われること
+        let re = build_pattern("*重要*", false, false, false).unwrap();
+        assert!(re.is_match("*重要*"));
+        assert!(!re.is_match("重要")); // '*' は量化子ではない（リテラル）
+    }
+
+    #[test]
+    fn build_pattern_literal_pipe_is_literal() {
+        // use_regex=false では '|' が OR 演算子でなくリテラルとして扱われること
+        let re = build_pattern("A|B", false, false, false).unwrap();
+        assert!(re.is_match("A|B"));
+        assert!(!re.is_match("A")); // '|' は OR ではない
+        assert!(!re.is_match("B")); // '|' は OR ではない
+    }
+
+    #[test]
+    fn build_pattern_literal_question_is_literal() {
+        // use_regex=false では '?' が量化子でなくリテラルとして扱われること
+        let re = build_pattern("何か?", false, false, false).unwrap();
+        assert!(re.is_match("何か?"));
+        assert!(!re.is_match("何か")); // '?' は省略記号ではない
+    }
+
+    #[test]
+    fn build_pattern_literal_combined_special_chars() {
+        // 複数の特殊文字を含むパターンがすべてリテラルとして扱われること
+        let re = build_pattern("(ver.1.0+)", false, false, false).unwrap();
+        assert!(re.is_match("(ver.1.0+)"));
+        assert!(!re.is_match("ver110")); // '.' がワイルドカードなら "ver110" にもマッチするが、リテラルなのでしない
+        assert!(!re.is_match("ver.1.0")); // '(' ')' はリテラル（括弧なしはマッチしない）
+        assert!(!re.is_match("(ver.1.0)")); // '+' はリテラル（'+' なしはマッチしない）
+    }
+
+    // --- build_fuzzy_pdf_pattern (use_regex=false + 全角記号の回帰テスト) ---
+
+    #[test]
+    fn fuzzy_pdf_pattern_fullwidth_paren_literal() {
+        // use_regex=false かつ ignore_width=true のとき全角括弧を含む生パターンが
+        // 正常な fuzzy パターンになり、対象テキストにマッチすること（問題3の回帰テスト）
+        let re = build_fuzzy_pdf_pattern("（宛先", false, true, true).unwrap();
+        // "(宛先" にマッチ（正規化後）
+        assert!(re.is_match("(宛先"));
+        // 空白を挟んでもマッチ（fuzzy の本来の目的）
+        assert!(re.is_match("( 宛 先"));
+    }
+
+    #[test]
+    fn fuzzy_pdf_pattern_plus_is_literal() {
+        // fuzzy モードで use_regex=false のとき '+' がリテラルとして扱われること
+        let re = build_fuzzy_pdf_pattern("C++", false, true, false).unwrap();
+        assert!(re.is_match("C++"));
+        // fuzzy: 文字間に空白を挟んでもマッチする
+        assert!(re.is_match("C + +"));
+        assert!(!re.is_match("C")); // '+' は量化子ではない（リテラル）
+    }
+
+    /// `max == 0` のとき、省略記号だけが残って `max` を超えてしまわないこと。
+    /// doc の「戻り値は省略記号込みで `max` 文字以内」を全ての `max` で満たすため。
+    #[test]
+    fn elide_middleはmax0なら空文字を返す() {
+        assert_eq!(elide_middle("abcdef", 0), "");
+    }
+
+    /// 上限ちょうどは1文字も変えない（他パーサーの既存表示を変えないことの保証）
+    #[test]
+    fn elide_middleは上限ちょうどなら変更しない() {
+        let s = "あ".repeat(MATCH_DISPLAY_MAX_CHARS);
+        assert_eq!(elide_middle(&s, MATCH_DISPLAY_MAX_CHARS), s);
+    }
+
+    /// 上限を1文字超えたら中略し、結果は上限以内に収まる
+    #[test]
+    fn elide_middleは上限を1文字超えると中略する() {
+        let s = "あ".repeat(MATCH_DISPLAY_MAX_CHARS + 1);
+        let out = elide_middle(&s, MATCH_DISPLAY_MAX_CHARS);
+        assert_ne!(out, s);
+        assert_eq!(out.chars().count(), MATCH_DISPLAY_MAX_CHARS);
+    }
+
+    /// マッチ部分そのものが極端に長くなるケース（PDF の fuzzy は `\s*` が
+    /// 空行をまたいで数行先まで飲み込みうる）で、該当箇所列の表示が破綻しないこと。
+    /// `context` は前後の文脈しか制限しないため、matched 側にも上限が要る。
+    #[test]
+    fn ハイライトのマッチ部分は上限を超えると中略される() {
+        let re = build_fuzzy_pdf_pattern("AB", false, true, false).unwrap();
+        let text = format!("A{}B", " ".repeat(500));
+
+        let out = highlight_match(&text, &re, false, 40).unwrap();
+
+        let matched = out
+            .split('\x01')
+            .nth(1)
+            .and_then(|s| s.split('\x02').next())
+            .expect("マーカーで囲まれた部分が取れること");
+        assert!(
+            matched.chars().count() <= MATCH_DISPLAY_MAX_CHARS,
+            "matched が上限を超えている: {} 文字",
+            matched.chars().count()
+        );
+        // 中略しても両端は残す（何にマッチしたか分かるように）
+        assert!(matched.starts_with('A'), "got: {matched:?}");
+        assert!(matched.ends_with('B'), "got: {matched:?}");
+    }
+
+    /// 0幅マッチ（`x*` 等）が空テキストにマッチする場合、`char_map` が空 Vec になり
+    /// `normalized.char_map[s_char_norm]` の添字アクセスが index out of bounds で
+    /// panic していた実バグの回帰テスト（2026-09-09 発見）。
+    #[test]
+    fn highlight_match_zero_width_match_on_empty_text_does_not_panic() {
+        let re = build_pattern("x*", true, true, false).unwrap();
+        let result = highlight_match("", &re, false, 10);
+        assert_eq!(result, Some("\x01\x02".to_string()));
+    }
+
+    /// 空文字列は「マッチがテキスト末尾から始まる」ケースの特殊例にすぎない。
+    /// 非空テキストでも `$`（0幅マッチ）がテキスト末尾から始まれば同じ
+    /// フォールバック経路（`.unwrap_or(orig_chars.len())`）を通る。この値を
+    /// `.unwrap_or(0)` に書き換えても上のpanic回帰テストは空文字列側でしか
+    /// フォールバックに到達しない（`orig_chars.len() == 0` で両者が同値になる）ため
+    /// 通り続けてしまう。非空テキストで弁別する（レビュー指摘 C-1、2026-09-09）。
+    #[test]
+    fn highlight_match_from_zero_width_match_at_text_end_with_nonempty_text() {
+        let re = build_pattern("$", true, true, false).unwrap();
+        let m = highlight_match_from("abc", &re, false, 10, 0).unwrap();
+        assert_eq!(m.highlighted, "abc\x01\x02");
+        assert_eq!(m.start, 3);
+        assert_eq!(m.end, 3);
+    }
+
+    // --- ミューテーション検査で見つかった missed を潰すテスト（2026-09-09） ---
+    // 各テストが対応する mutants.out/missed.txt の候補をコメントで明示する。
+
+    /// missed: src/matcher.rs:33 `orig_chars[i + 1] == '\u{FF9F}'`（半角半濁点）の
+    /// `==`→`!=`、`+`→`*`。既存の `normalized_with_map_dakuten_halfwidth` は
+    /// 半角濁点（U+FF9E）しか通さないため、半濁点（U+FF9F）側の分岐が未検証だった。
+    #[test]
+    fn normalized_with_map_handakuten_halfwidth() {
+        // ﾌ（半角）+ ﾟ（半角半濁点）→ プ（全角、1文字合成）
+        let n = normalize_text_with_map("ﾌﾟ");
+        assert_eq!(n.text, "プ");
+        assert_eq!(n.char_map, vec![0usize]);
+    }
+
+    /// missed: src/matcher.rs:62 `pattern.len() > 1000` の `>`→`>=`。
+    /// 既存の境界テストは 1001 文字（エラー）のみで、ちょうど 1000 文字が
+    /// 許容されることを見ていなかった。
+    #[test]
+    fn build_pattern_boundary_1000_chars_is_ok() {
+        let pattern = "a".repeat(1000);
+        assert!(build_pattern(&pattern, true, true, false).is_ok());
+    }
+
+    /// missed: src/matcher.rs:78 `10 * 1024 * 1024` の2箇所の `*`→`+`。
+    /// `(?:a{500}){500}` の展開後サイズは実測で 10MB 上限には収まるが、
+    /// どちらかの `*` が `+` に壊れて閾値が 1,048,586 または 11,264 に
+    /// 縮むと収まらなくなり Err に変わる（閾値は手潰しで実測して選定）。
+    #[test]
+    fn build_pattern_large_repetition_within_10mb_size_limit() {
+        let pattern = "(?:a{500}){500}";
+        let re = build_pattern(pattern, true, true, false);
+        assert!(re.is_ok(), "10MB上限では収まるはず: {:?}", re.err());
+    }
+
+    /// missed: src/matcher.rs:196 の match guard
+    /// `from_char == text.chars().count()` を `true`/`false` に固定、`==`→`!=`。
+    /// 範囲外（`from_char` がテキスト長を超える）は None を返すべきで、
+    /// ガードが `true` や `!=` に壊れると誤って空スライス扱いになる。
+    /// 0幅マッチするパターンで弁別する（find("") が Some を返すため、
+    /// panic 修正後は「None かどうか」で観測できる）。
+    #[test]
+    fn highlight_match_from_out_of_range_from_char_returns_none() {
+        let re = build_pattern("x*", true, true, false).unwrap();
+        // text は3文字なので from_char=4 は範囲外
+        assert!(highlight_match_from("abc", &re, false, 10, 4).is_none());
+    }
+
+    /// missed: src/matcher.rs:196 の match guard（上記と対）。
+    /// `from_char` がちょうどテキスト末尾のときは空スライス扱いで Some を返すべき。
+    /// ガードが `false` に壊れると誤って None になる。
+    #[test]
+    fn highlight_match_from_exact_end_from_char_returns_some_empty_match() {
+        let re = build_pattern("x*", true, true, false).unwrap();
+        // text は3文字なので from_char=3 はちょうど末尾
+        let m = highlight_match_from("abc", &re, false, 10, 3).unwrap();
+        assert_eq!(m.highlighted, "...\x01\x02");
+        assert_eq!(m.start, 3);
+        assert_eq!(m.end, 3);
+    }
+
+    /// missed: src/matcher.rs:230（現在行では該当箇所参照）
+    /// `let ce_norm = (e_char_norm + context).min(...)` の `+`→`*`。
+    /// マッチ終端が far away で min によるクランプが効かない位置に置き、
+    /// 加算と乗算で結果が明確に分かれる値を選んで弁別する。
+    #[test]
+    fn highlight_match_from_context_end_uses_addition_not_multiplication() {
+        let text = format!("{}X{}", "a".repeat(20), "b".repeat(40));
+        let re = build_pattern("X", true, true, false).unwrap();
+        let m = highlight_match_from(&text, &re, false, 5, 0).unwrap();
+        assert_eq!(
+            m.highlighted,
+            format!("...{}\x01X\x02{}...", "a".repeat(5), "b".repeat(5))
+        );
+        assert_eq!(m.start, 20);
+        assert_eq!(m.end, 21);
+    }
+
+    /// missed: `if orig_cs > 0 || from_char > 0 { "..." を付ける }` の
+    /// `||`→`&&`、両辺の `>`→`==`/`<`/`>=`（計7ミューテーション）。
+    /// 真理値表の3点（両方false／片方だけtrue×2）で全パターンを弁別する。
+    #[test]
+    fn highlight_match_from_leading_ellipsis_truth_table() {
+        let re = build_pattern("X", true, true, false).unwrap();
+
+        // (1) orig_cs == 0 かつ from_char == 0 → 先頭に "..." は付かない
+        let text1 = format!("X{}", "a".repeat(8));
+        let m1 = highlight_match_from(&text1, &re, false, 10, 0).unwrap();
+        assert!(
+            !m1.highlighted.starts_with("..."),
+            "got: {:?}",
+            m1.highlighted
+        );
+
+        // (2) orig_cs > 0（context越えで切り出し）かつ from_char == 0 → 先頭に "..."
+        let text2 = format!("{}X{}", "a".repeat(10), "b".repeat(5));
+        let m2 = highlight_match_from(&text2, &re, false, 5, 0).unwrap();
+        assert!(
+            m2.highlighted.starts_with("..."),
+            "got: {:?}",
+            m2.highlighted
+        );
+
+        // (3) orig_cs == 0（スライス内では先頭）かつ from_char > 0 → 先頭に "..."
+        let text3 = format!("{}X{}", "a".repeat(5), "b".repeat(5));
+        let m3 = highlight_match_from(&text3, &re, false, 3, 5).unwrap();
+        assert!(
+            m3.highlighted.starts_with("..."),
+            "got: {:?}",
+            m3.highlighted
+        );
+    }
+
+    /// missed: `if orig_ce < orig_chars.len() { "..." を付ける }` の
+    /// `<`→`==`/`>`/`<=`（計3ミューテーション）。
+    #[test]
+    fn highlight_match_from_trailing_ellipsis_boundary() {
+        let re = build_pattern("X", true, true, false).unwrap();
+
+        // orig_ce < len（末尾まで届かず途中で切れる）→ 末尾に "..."
+        let text_a = format!("X{}", "a".repeat(10));
+        let m_a = highlight_match_from(&text_a, &re, false, 3, 0).unwrap();
+        assert!(
+            m_a.highlighted.ends_with("..."),
+            "got: {:?}",
+            m_a.highlighted
+        );
+
+        // orig_ce == len ちょうど（末尾に届く）→ "..." は付かない
+        let text_b = format!("X{}", "a".repeat(3));
+        let m_b = highlight_match_from(&text_b, &re, false, 3, 0).unwrap();
+        assert!(
+            !m_b.highlighted.ends_with("..."),
+            "got: {:?}",
+            m_b.highlighted
+        );
+    }
+
+    #[test]
+    fn fuzzy_pdf_pattern_backslash_is_literal() {
+        // fuzzy モードで use_regex=false のとき '\' がリテラルとして扱われること（Windowsパス）
+        let re = build_fuzzy_pdf_pattern(r"C:\Data", false, true, false).unwrap();
+        assert!(re.is_match(r"C:\Data"));
+        // fuzzy: 文字間に空白を挟んでもマッチする
+        assert!(re.is_match(r"C : \ Data"));
+        assert!(!re.is_match("C/Data")); // バックスラッシュはリテラル
+    }
+
+    // --- split_search_terms ---
+
+    /// `;` を含まない生文字列は、そのまま1語として扱う（前後スペースも保持）。
+    /// `crates/gui/src/app.rs` の「生入力をそのまま格納（前後スペースも保持）」の
+    /// 契約を `split_search_terms` を挟んでも維持する回帰テスト。
+    #[test]
+    fn split_search_terms_no_semicolon_returns_whole_string_as_single_term() {
+        assert_eq!(
+            split_search_terms("  hello world  ", false),
+            vec!["  hello world  "]
+        );
+        assert_eq!(split_search_terms("hello", true), vec!["hello"]);
+    }
+
+    #[test]
+    fn split_search_terms_splits_on_semicolon_and_trims_and_drops_empty() {
+        assert_eq!(split_search_terms("a; b ;;c", false), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn split_search_terms_all_empty_parts_returns_empty_vec() {
+        let empty: Vec<String> = Vec::new();
+        assert_eq!(split_search_terms(";", false), empty);
+        assert_eq!(split_search_terms(" ; ", false), empty);
+    }
+
+    /// `\;`（バックスラッシュ+セミコロン）は区切りにならず、非正規表現モードでは
+    /// アンエスケープされてリテラルの `;` を含む語になる。
+    #[test]
+    fn split_search_terms_escaped_semicolon_kept_literal_in_non_regex_mode() {
+        assert_eq!(split_search_terms(r"a\;b;c", false), vec!["a;b", "c"]);
+    }
+
+    /// 正規表現モードでは `\;` を変換せずそのまま渡す
+    /// （regex クレートが `\;` を「リテラルの `;`」として解釈するため）。
+    #[test]
+    fn split_search_terms_escaped_semicolon_left_as_is_in_regex_mode() {
+        assert_eq!(split_search_terms(r"a\;b;c", true), vec![r"a\;b", "c"]);
+    }
+
+    /// `\;` 単体は「`;` を含む」とみなして分割経路に入り、非正規表現モードでは
+    /// アンエスケープされて1語 `";"` になる（語0個のエラーにはならない）。
+    #[test]
+    fn split_search_terms_only_escaped_semicolon_is_not_zero_terms() {
+        assert_eq!(split_search_terms(r"\;", false), vec![";"]);
+    }
+
+    /// `\;` を正規表現モードで無変換のまま渡してよいことの根拠
+    /// （regex クレートが `\;` を「リテラルの `;`」として解釈することの一次確認）。
+    #[test]
+    fn regex_crate_treats_backslash_semicolon_as_literal_semicolon() {
+        let re = regex::Regex::new(r"\;").unwrap();
+        assert!(re.is_match(";"));
+    }
+
+    // --- split_filter_terms（除外パターン・ファイル除外パターン用） ---
+
+    /// 検索パターン欄と違い、`;` が無くても常に trim される
+    /// （前後スペース保持の契約は検索パターン欄だけのもの）。
+    #[test]
+    fn split_filter_terms_trims_even_without_semicolon() {
+        assert_eq!(split_filter_terms("  secret  ", false), vec!["secret"]);
+    }
+
+    /// 空文字列（既定値）は「フィルタなし」= 空の Vec になること。
+    /// `split_search_terms` のような「raw をそのまま1語」シュートカットを
+    /// 使うと、既定値の空文字列が「空文字列にマッチする語」に化けて
+    /// 除外パターン・ファイル除外パターンが常時発動してしまう回帰の防止。
+    #[test]
+    fn split_filter_terms_empty_string_returns_empty_vec() {
+        let empty: Vec<String> = Vec::new();
+        assert_eq!(split_filter_terms("", false), empty);
+        assert_eq!(split_filter_terms("   ", false), empty);
+    }
+
+    #[test]
+    fn split_filter_terms_splits_and_unescapes_like_split_search_terms() {
+        assert_eq!(split_filter_terms(r"a\;b;c", false), vec!["a;b", "c"]);
+        assert_eq!(split_filter_terms(r"a\;b;c", true), vec![r"a\;b", "c"]);
+    }
+
+    // --- build_combined_fuzzy_pdf_pattern ---
+
+    /// 各パートが独立して fuzzy 変換（文字間 `\s*` 挿入）されたうえで結合されること。
+    #[test]
+    fn combined_fuzzy_pdf_pattern_matches_each_part_with_spaces() {
+        let patterns = ["ABC", "XYZ"];
+        let re = build_combined_fuzzy_pdf_pattern(&patterns, false, true, false).unwrap();
+        assert!(
+            re.is_match("A B C"),
+            "1本目のパートが空白入りでマッチしない"
+        );
+        assert!(
+            re.is_match("X Y Z"),
+            "2本目のパートが空白入りでマッチしない"
+        );
+        assert!(!re.is_match("hello"), "無関係な文字列にマッチしてしまった");
+    }
+
+    /// `use_regex=true` のときは通常の `build_combined_pattern` と同じ動作
+    /// （`\s*` を挿入しない）になること。
+    #[test]
+    fn combined_fuzzy_pdf_pattern_use_regex_passes_through() {
+        let patterns = ["A.C"];
+        let re = build_combined_fuzzy_pdf_pattern(&patterns, true, true, false).unwrap();
+        assert!(re.is_match("ABC"));
+        assert!(
+            !re.is_match("A B C"),
+            "正規表現モードでは \\s* を挿入しない"
+        );
+    }
+
+    /// 個別パートの生パターンを渡す必要がある（結合後のエスケープ済み文字列を
+    /// 再度 fuzzy 変換すると壊れる、というのがこの関数を新設した理由そのもの）。
+    /// 特殊文字を含むパートでもリテラルとして機能することを確認する。
+    #[test]
+    fn combined_fuzzy_pdf_pattern_escapes_special_chars_per_part() {
+        let patterns = ["a.b", "c+d"];
+        let re = build_combined_fuzzy_pdf_pattern(&patterns, false, true, false).unwrap();
+        assert!(
+            re.is_match("a . b"),
+            "'.' はリテラルかつ fuzzy でマッチするはず"
+        );
+        assert!(
+            !re.is_match("axb"),
+            "'.' がワイルドカード扱いになってしまった"
+        );
+        assert!(
+            re.is_match("c + d"),
+            "'+' はリテラルかつ fuzzy でマッチするはず"
+        );
+        assert!(!re.is_match("cd"), "'+' が量化子扱いになってしまった");
+    }
+}
+
+/// 性質テスト（proptest）。手書きの例では試さない入力を機械に生成させる。
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// 本文に使う文字。任意の Unicode だけでは正規化の境目（半角カナ＋濁点、結合文字、
+    /// 1:N に展開される互換文字）をほとんど引かないので、それらを重み付きで混ぜる。
+    fn text_char() -> impl Strategy<Value = char> {
+        prop_oneof![
+            4 => prop::char::range('a', 'z'),
+            2 => prop::sample::select(vec!['A', 'Z', '0', '9', ' ', '.', '*', '+', '?', '(', ')', '[', ']', '{', '}', '|', '^', '$', '\\']),
+            3 => prop::char::range('ぁ', 'ん'),
+            3 => prop::char::range('ァ', 'ヶ'),
+            3 => prop::char::range('ｦ', 'ﾝ'),
+            2 => prop::sample::select(vec!['\u{FF9E}', '\u{FF9F}']),
+            2 => prop::sample::select(vec!['Ａ', 'ｚ', '０', '　', '①', '㍻', 'ﬁ', '™']),
+            1 => prop::sample::select(vec!['ß', '\u{212A}', 'İ', 'ᄀ', 'ᅡ', 'ᆨ', '가']),
+            // スターター同士で合成する組（オリヤ文字 U+0B47 + U+0B3E → U+0B4B）と、
+            // 合成されない結合記号を使う文字（タイ文字の母音・声調記号、デーヴァナーガリーのヴィラーマ）
+            1 => prop::sample::select(vec!['\u{0B47}', '\u{0B3E}', 'ก', '\u{0E39}', '\u{0E48}', 'क', '\u{094D}', 'ष']),
+            // 結合文字（並べ替えの起きる組み合わせを含む: U+0315 は U+0300 より後ろに並ぶ）
+            2 => prop::sample::select(vec!['\u{0300}', '\u{0301}', '\u{0302}', '\u{0315}', '\u{0323}', '\u{3099}', '\u{309A}']),
+            // 印の制御文字（DP-PARSER-7）が本文にあると、印の取り出しが本物の印と取り違える
+            1 => any::<char>().prop_filter("印の制御文字は除く", |c| !matches!(c, '\x01' | '\x02')),
+        ]
+    }
+
+    /// 文字列全体への NFKC。「正規化後の文字単位」の基準として使う。
+    fn nfkc(s: &[char]) -> String {
+        normalize_pattern(&s.iter().collect::<String>())
+    }
+
+    proptest! {
+        /// 本文側の正規化（位置対応表つき）は、検索語側と同じ「文字列全体への NFKC」になる。
+        /// 対応表は正規化後の文字ごとに 1 つあり、元テキストの位置を前から順に指す。
+        #[test]
+        fn text_normalization_equals_whole_string_nfkc(
+            chars in prop::collection::vec(text_char(), 0..40),
+        ) {
+            let text: String = chars.iter().collect();
+            let n = normalize_text_with_map(&text);
+            prop_assert_eq!(&n.text, &nfkc(&chars));
+            prop_assert_eq!(n.char_map.len(), n.text.chars().count());
+            prop_assert!(n.char_map.windows(2).all(|w| w[0] <= w[1]));
+            prop_assert!(n.char_map.iter().all(|&i| i < chars.len()));
+        }
+
+        /// 正規表現オフの検索では、本文の部分文字列で検索すれば、その本文は必ずヒットする。
+        /// パーサーの照合経路（`build_pattern` → `highlight_match`）をそのまま通す。
+        ///
+        /// 全角半角を無視するときは「正規化後の文字単位」で切った部分文字列だけを対象にする。
+        /// 本文全体の NFKC が「前・語・後ろそれぞれの NFKC の連結」と一致する切り方がそれに当たる。
+        /// `ｶﾞ`（正規化すると `ガ`）の中の `ｶ` や単独の濁点は、文字の途中で切っているので対象外。
+        #[test]
+        fn literal_search_finds_every_substring_of_the_text(
+            chars in prop::collection::vec(text_char(), 1..40),
+            range in (0usize..40, 1usize..40),
+            case_sensitive in any::<bool>(),
+            ignore_width in any::<bool>(),
+        ) {
+            let start = range.0 % chars.len();
+            let end = (start + range.1).min(chars.len());
+            let text: String = chars.iter().collect();
+            let term: String = chars[start..end].iter().collect();
+            if ignore_width {
+                let pieces = [&chars[..start], &chars[start..end], &chars[end..]].map(nfkc).concat();
+                prop_assume!(pieces == nfkc(&chars), "正規化後の文字の途中で切っている");
+            }
+
+            let re = build_pattern(&term, false, case_sensitive, ignore_width)
+                .expect("リテラル検索のパターンは常にコンパイルできる");
+            prop_assert!(
+                highlight_match(&text, &re, ignore_width, MATCH_CONTEXT_CHARS).is_some(),
+                "部分文字列で見つからない: text={:?} term={:?} case_sensitive={} ignore_width={}",
+                text, term, case_sensitive, ignore_width
+            );
+        }
+
+        /// ハイライトの印の中身（`\x01`〜`\x02`）だけを取り出して正規化しても、検索語に一致する。
+        /// 一致が正規化のまとまり（`à` + U+0301 など）の途中で終わっても、印が空になったり
+        /// 欠けたりしない。抜粋（`highlight_match`）と全文（`mark_all_matches`）の最初の印を見る。
+        #[test]
+        fn highlighted_mark_alone_matches_the_term(
+            chars in prop::collection::vec(text_char(), 1..40),
+            range in (0usize..40, 1usize..40),
+            case_sensitive in any::<bool>(),
+            ignore_width in any::<bool>(),
+        ) {
+            let start = range.0 % chars.len();
+            let end = (start + range.1).min(chars.len());
+            let text: String = chars.iter().collect();
+            let term: String = chars[start..end].iter().collect();
+            if ignore_width {
+                let pieces = [&chars[..start], &chars[start..end], &chars[end..]].map(nfkc).concat();
+                prop_assume!(pieces == nfkc(&chars), "正規化後の文字の途中で切っている");
+            }
+            let re = build_pattern(&term, false, case_sensitive, ignore_width)
+                .expect("リテラル検索のパターンは常にコンパイルできる");
+
+            let excerpt = highlight_match(&text, &re, ignore_width, MATCH_CONTEXT_CHARS)
+                .expect("部分文字列は必ず見つかる（literal_search_finds_every_substring_of_the_text）");
+            let full = mark_all_matches(&text, &re, ignore_width);
+            for (kind, marked) in [("抜粋", &excerpt), ("全文", &full)] {
+                let mark = marked
+                    .split_once('\x01')
+                    .and_then(|(_, rest)| rest.split_once('\x02'))
+                    .map(|(inside, _)| inside);
+                prop_assert!(
+                    mark.is_some_and(|m| re.is_match(&normalize_for_match(m, ignore_width))),
+                    "{}の印の中身が語に一致しない: marked={:?} text={:?} term={:?} case_sensitive={} ignore_width={}",
+                    kind, marked, text, term, case_sensitive, ignore_width
+                );
+            }
+        }
+    }
+}

@@ -1,0 +1,366 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::Instant;
+
+use crate::criteria::SearchCriteria;
+use crate::file_format::FileFormat;
+use crate::result::MatchResult;
+use crate::searcher::{SearchMsg, start_search};
+
+/// 検索ボタンの表示名。起動時のステータス文が指す名前と GUI のボタンで共有する
+/// （core が gui に依存しないよう、定数は core 側が持つ）。
+pub const SEARCH_BUTTON_LABEL: &str = "▶ 検索";
+
+/// 検索結果の統計情報
+pub struct SearchSummary {
+    pub total_hits: usize,
+    pub matched_files: usize,
+    pub excel_hits: usize,
+    pub word_hits: usize,
+    pub pptx_hits: usize,
+    pub pdf_hits: usize,
+    pub text_hits: usize,
+    pub skipped_files: usize,
+    /// 語ごとのヒット行数（語一覧順、0 件の語も含む）。語が 2 つ以上のときだけ値が入り、
+    /// 1 語以下なら空。照合は `matched_terms` の要素と語文字列の完全一致。
+    pub term_hits: Vec<(String, usize)>,
+}
+
+pub struct SearchController {
+    // ─── 実行状態 ───
+    is_searching: bool,
+    cancel_flag: Arc<AtomicBool>,
+    /// 直近の `start()` で検索パターン欄から分割した語一覧（`matcher::split_search_terms`）。
+    /// searcher の `compile_patterns` と同じ関数・同じ入力なので `TermPattern.text` と同一文字列。
+    search_terms: Vec<String>,
+    /// 直近の `start()` の主検索パターン `(general, pdf, ignore_width)`（`searcher::main_search_patterns`）。
+    /// 詳細ペインの全文の印に使う。入力欄は検索後に変えられるので、検索時の値を保存する（DP-UI-7）
+    highlight: Option<(regex::Regex, regex::Regex, bool)>,
+    receiver: Option<mpsc::Receiver<SearchMsg>>,
+
+    // ─── 進捗 ───
+    pub progress_done: usize,
+    pub progress_total: usize,
+
+    // ─── 結果 ───
+    pub results: Vec<MatchResult>,
+    pub search_done: bool,
+    pub search_start_time: Option<Instant>,
+
+    // ─── 処理状況 ───
+    /// バックグラウンドが現在処理中のファイルパス（生パス。表示時は shorten_path を呼ぶ）
+    pub current_file: String,
+    pub skipped_files: Vec<(String, String)>,
+    pub not_target_files: Vec<(String, String)>,
+    pub status_message: String,
+}
+
+impl SearchController {
+    pub fn new() -> Self {
+        Self {
+            is_searching: false,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            search_terms: Vec::new(),
+            highlight: None,
+            receiver: None,
+            progress_done: 0,
+            progress_total: 0,
+            results: Vec::new(),
+            search_done: false,
+            search_start_time: None,
+            current_file: String::new(),
+            skipped_files: Vec::new(),
+            not_target_files: Vec::new(),
+            status_message: format!(
+                "フォルダと検索パターンを入力して「{SEARCH_BUTTON_LABEL}」を押してください。"
+            ),
+        }
+    }
+
+    /// 検索中かどうか
+    pub fn is_running(&self) -> bool {
+        self.is_searching
+    }
+
+    /// テスト専用: 検索中フラグだけを立てる。
+    /// `start()` は実際にバックグラウンドスレッドを起動するため、
+    /// 「検索中の状態」だけを再現したいテストではこちらを使う。
+    ///
+    /// `#[cfg(test)]` はクレート単位で評価されるため、別クレートの
+    /// `office_grep_gui` の UI テストからは見えない。代わりに feature で
+    /// 出し分けると、gui の dev-dependency が feature を有効にする関係で
+    /// `cargo test`（全体）と `cargo test -p office_grep` とで core の
+    /// フィンガープリントが変わり、行き来のたびに core が再ビルドされる。
+    /// テストヘルパ 1 個のために feature ゲートとその再ビルドを持ち込む価値は
+    /// ないと判断し、`#[doc(hidden)] pub` で公開する。
+    #[doc(hidden)]
+    pub fn set_searching_for_test(&mut self, searching: bool) {
+        self.is_searching = searching;
+    }
+
+    /// テスト専用: 語一覧を直接差し込む（`start()` は実スレッドを起動するため）。
+    /// `set_searching_for_test` と同じ理由で `#[doc(hidden)] pub`。
+    #[doc(hidden)]
+    pub fn set_search_terms_for_test(&mut self, terms: Vec<String>) {
+        self.search_terms = terms;
+    }
+
+    /// 詳細ペインの全文に、直近の `start()` の検索パターンで印（`\x01…\x02`）を付ける。
+    /// パターンが無い（検索前・組み立て失敗）ときは `None`。
+    pub fn full_text_markup(&self, r: &MatchResult) -> Option<String> {
+        let (general, pdf, ignore_width) = self.highlight.as_ref()?;
+        let ext = crate::parser_registry::ext_key(std::path::Path::new(&r.file_path));
+        let pattern = if crate::parser_registry::format_of(&ext) == Some(FileFormat::Pdf) {
+            pdf
+        } else {
+            general
+        };
+        Some(crate::matcher::mark_all_matches(
+            &r.full_value,
+            pattern,
+            *ignore_width,
+        ))
+    }
+
+    /// テスト専用: 全文の印に使う検索パターンを差し込む（GUI クレートのテスト用。検索スレッドを
+    /// 起動せず、走査結果が届いて表示が変わることも無い）。`start()` の該当行を写したもので、
+    /// `start()` との一致はテストで守っていない（`start()` 側は
+    /// `full_text_is_marked_with_the_patterns_of_the_last_started_search` などが守る）。
+    /// `set_searching_for_test` と同じ理由で `#[doc(hidden)] pub`。
+    #[doc(hidden)]
+    pub fn set_highlight_for_test(&mut self, criteria: &SearchCriteria) {
+        self.highlight = crate::searcher::main_search_patterns(criteria)
+            .ok()
+            .map(|(general, pdf)| (general, pdf, criteria.ignore_width()));
+    }
+
+    pub fn result_count(&self) -> usize {
+        self.results.len()
+    }
+
+    /// 現在の結果から統計情報を集計して返す。検索中でも途中集計として機能する。
+    pub fn summary(&self) -> SearchSummary {
+        use std::collections::HashSet;
+        let mut files: HashSet<&str> = HashSet::new();
+        let (mut excel, mut word, mut pptx, mut pdf, mut text) =
+            (0usize, 0usize, 0usize, 0usize, 0usize);
+
+        for r in &self.results {
+            files.insert(r.file_path.as_str());
+            let ext = crate::parser_registry::ext_key(std::path::Path::new(&r.file_path));
+            match crate::parser_registry::format_of(&ext) {
+                Some(FileFormat::Excel) => excel += 1,
+                Some(FileFormat::Word) => word += 1,
+                Some(FileFormat::PowerPoint) => pptx += 1,
+                Some(FileFormat::Pdf) => pdf += 1,
+                Some(FileFormat::Text) | None => text += 1,
+                Some(FileFormat::LegacyUnsupported) => {} // .doc/.ppt は COM 非実装のためスキップ
+            }
+        }
+
+        SearchSummary {
+            total_hits: self.results.len(),
+            matched_files: files.len(),
+            excel_hits: excel,
+            word_hits: word,
+            pptx_hits: pptx,
+            pdf_hits: pdf,
+            text_hits: text,
+            skipped_files: self.skipped_files.len(),
+            term_hits: self.term_hits(),
+        }
+    }
+
+    /// 語ごとのヒット行数。語が 2 つ以上のときだけ、語一覧順に「その語を `matched_terms` に
+    /// 含む結果行数」を返す（0 件の語も含む）。語が 1 つ以下なら空。
+    fn term_hits(&self) -> Vec<(String, usize)> {
+        if self.search_terms.len() < 2 {
+            return Vec::new();
+        }
+        self.search_terms
+            .iter()
+            .map(|term| {
+                let n = self
+                    .results
+                    .iter()
+                    .filter(|r| r.matched_terms.iter().any(|t| t == term))
+                    .count();
+                (term.clone(), n)
+            })
+            .collect()
+    }
+
+    /// バックグラウンド検索を開始する
+    pub fn start(&mut self, criteria: SearchCriteria) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.cancel_flag = cancel.clone();
+        self.search_terms =
+            crate::matcher::split_search_terms(&criteria.search_pattern, criteria.use_regex);
+        self.highlight = crate::searcher::main_search_patterns(&criteria)
+            .ok()
+            .map(|(general, pdf)| (general, pdf, criteria.ignore_width()));
+        self.is_searching = true;
+        self.search_start_time = Some(Instant::now());
+        self.status_message = "検索中... ファイルを列挙しています".to_string();
+
+        let (tx, rx) = mpsc::channel();
+        self.receiver = Some(rx);
+        start_search(criteria, tx, cancel);
+    }
+
+    /// 直近の検索がキャンセルされたか（`start()` で新しいフラグに差し替わる）。
+    pub fn was_cancelled(&self) -> bool {
+        self.cancel_flag.load(Ordering::Relaxed)
+    }
+
+    /// 検索をキャンセルする。
+    /// status_message のセットは AppState 側が行う（表示関心事のため）。
+    pub fn cancel(&mut self) {
+        self.cancel_flag.store(true, Ordering::Relaxed);
+        self.is_searching = false;
+    }
+
+    /// receiver からメッセージを回収し、内部状態を更新する。
+    pub fn poll(&mut self) {
+        // receiver がない場合はスキップ
+        let msgs: Vec<SearchMsg> = match &self.receiver {
+            Some(rx) => {
+                let mut buf = Vec::new();
+                while let Ok(msg) = rx.try_recv() {
+                    buf.push(msg);
+                }
+                buf
+            }
+            None => return,
+        };
+
+        for msg in msgs {
+            match msg {
+                SearchMsg::Result(r) => {
+                    self.results.push(r);
+                }
+                SearchMsg::Progress(done, total) => {
+                    self.progress_done = done;
+                    self.progress_total = total;
+                }
+                SearchMsg::CurrentFile(path) => {
+                    // 生パスを保持する。shorten_path() は UI 描画側（results_toolbar::running_row）で呼ぶ
+                    self.current_file = path;
+                }
+                SearchMsg::Skipped(path, reason) => {
+                    self.skipped_files.push((path, reason));
+                }
+                SearchMsg::NotTarget(path, reason) => {
+                    self.not_target_files.push((path, reason));
+                }
+                SearchMsg::Error(e) => {
+                    self.status_message = format!("エラー: {}", e);
+                }
+                SearchMsg::Done => {
+                    self.is_searching = false;
+                    self.search_done = true;
+                    self.receiver = None;
+                    self.current_file.clear();
+                    // status_message のセット（完了件数・時間）は AppState 側の poll_receiver() が行う
+                }
+            }
+        }
+    }
+
+    /// 次の検索に備えて結果・状態をクリアする
+    pub fn reset(&mut self) {
+        self.results.clear();
+        self.search_done = false;
+        self.progress_done = 0;
+        self.progress_total = 0;
+        self.current_file.clear();
+        self.skipped_files.clear();
+        self.not_target_files.clear();
+        self.search_start_time = None;
+        // status_message は start() 側でセットするため、ここではクリアしない
+    }
+}
+
+impl Default for SearchController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hit(file: &str, full_value: &str) -> MatchResult {
+        MatchResult {
+            file_path: file.into(),
+            file_name: file.into(),
+            sheet_or_section: String::new(),
+            location: String::new(),
+            item_type: crate::result::ItemType::Paragraph,
+            highlighted: String::new(),
+            full_value: full_value.into(),
+            matched_terms: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn full_text_is_marked_with_the_patterns_of_the_last_started_search() {
+        let mut c = SearchController::new();
+        // 検索前は印を付けない（パターンが無い）
+        assert_eq!(c.full_text_markup(&hit("a.docx", "前語後")), None);
+
+        c.start(SearchCriteria {
+            search_pattern: "語句".into(),
+            pdf_fuzzy_whitespace: true,
+            folder_path: std::path::PathBuf::from("Z:\\存在しないフォルダ"),
+            ..Default::default()
+        });
+        assert_eq!(
+            c.full_text_markup(&hit("a.docx", "前語句後 語 句"))
+                .as_deref(),
+            Some("前\x01語句\x02後 語 句")
+        );
+        // PDF は文字間の空白を無視する PDF 用のパターンで印を付ける
+        assert_eq!(
+            c.full_text_markup(&hit("b.pdf", "前語 句後")).as_deref(),
+            Some("前\x01語 句\x02後")
+        );
+    }
+
+    /// 全角半角を無視する設定も、検索開始時の値で全文の印に渡す。
+    #[test]
+    fn full_text_marks_follow_the_width_setting_of_the_last_started_search() {
+        let mut c = SearchController::new();
+        let start = |c: &mut SearchController, distinguish_width| {
+            c.start(SearchCriteria {
+                search_pattern: "ｶﾞ".into(),
+                distinguish_width,
+                folder_path: std::path::PathBuf::from("Z:\\存在しないフォルダ"),
+                ..Default::default()
+            })
+        };
+        // パターンは全角に正規化されるので、全文の側を半角にしないと区別できない
+        start(&mut c, false);
+        assert_eq!(
+            c.full_text_markup(&hit("a.docx", "前ｶﾞ後")).as_deref(),
+            Some("前\x01ｶﾞ\x02後")
+        );
+        start(&mut c, true);
+        assert_eq!(
+            c.full_text_markup(&hit("a.docx", "前ガ後")).as_deref(),
+            Some("前ガ後")
+        );
+    }
+
+    /// 起動時のステータス文は、実在するボタンの表示名（`SEARCH_BUTTON_LABEL`）を
+    /// 「」で囲んで指す。ボタン名を変えたのに案内文が古いまま残る不具合の再発防止。
+    #[test]
+    fn initial_status_names_the_search_button() {
+        let status = SearchController::new().status_message;
+        assert!(
+            status.contains(&format!("「{SEARCH_BUTTON_LABEL}」")),
+            "初期ステータス文がボタン名を指していない: {status}"
+        );
+    }
+}

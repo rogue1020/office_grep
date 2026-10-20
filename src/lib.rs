@@ -1,0 +1,19 @@
+#[doc(hidden)]
+pub mod app_logic;
+pub mod criteria;
+pub mod excel;
+pub mod file_format;
+pub mod matcher;
+pub mod odf;
+pub mod office_opener;
+pub mod parser_registry;
+pub mod pdf;
+pub mod powerpoint;
+pub mod result;
+pub mod search_controller;
+pub mod searcher;
+pub mod session;
+pub mod text;
+pub mod word;
+pub mod xml_util;
+pub mod zip_util;

@@ -1,0 +1,40 @@
+# Rust ビルド成果物
+/target/
+
+# cargo-about 生成物（about.toml + about.hbs から再生成可能）
+license.html
+
+# cargo-mutants 実行結果（再生成可能）
+/mutants.out/
+/mutants.out.old/
+
+# テストフィクスチャ（大容量バイナリ・git管理外）
+# 別途バックアップを保管すること（cargo test --test integration -- --ignored gif_realworld:: で使用）
+# 例外: test_sample.xls は 5.6KB・機密情報を含まない最小fixtureのため git 管理する
+# （.xls パーサーの正常系テストが CI で実行されるのに必須。src/excel/xls.rs 参照）
+/tests/fixtures/*
+!/tests/fixtures/test_sample.xls
+
+# external_corpus/ は Apache POI / LibreOffice core の test-data から取得した
+# 他プロジェクト起因の実ファイル。GIF/ と同様に git 管理外・ローカル配置のまま扱う
+# （出典・ライセンスは docs/TESTING.md「外部OSS実ファイル fixture（external_corpus/）」参照）。
+# 上の `/tests/fixtures/*` にすでに含まれるため個別の否定パターンは不要。
+
+# Claude Code（内部設定・計画ドキュメント）
+.claude/
+CLAUDE.md
+docs/superpowers/
+.claudeignore
+
+# Windows OS ファイル
+Thumbs.db
+desktop.ini
+ehthumbs.db
+
+# IDE / エディタ
+.vscode/
+.idea/
+*.suo
+*.user
+*.rsuser
+.worktrees/

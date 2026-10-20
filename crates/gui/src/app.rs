@@ -1,0 +1,2463 @@
+use egui::Ui;
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+use office_grep::app_logic::{
+    FilterOrderKey, GroupOrder, ResultColumn, ResultRow, SortOrderKey, build_criteria,
+    bundle_grouped_rows, cancel_message, compute_folder_order, compute_sorted_order,
+    drilldown_files, filter_sorted_order,
+};
+use office_grep::result::MatchResult;
+use office_grep::search_controller::SearchController;
+
+/// 起動時のウィンドウ内寸（`main.rs` の `with_inner_size` に渡す）。
+///
+/// レイアウトテストが「既定ウィンドウでの見え方」を検証する基準寸法でもあるため、
+/// `main.rs` に literal を置かずここで一元管理する。
+pub const DEFAULT_WINDOW_SIZE: [f32; 2] = [1100.0, 720.0];
+
+/// ウィンドウ内寸の下限（`main.rs` の `with_min_inner_size` に渡す）。
+///
+/// レイアウトが破綻しないことを保証すべき最悪ケースの寸法。
+/// OS が下限を守るのはマウスでのリサイズだけなので、外部からのサイズ変更や保存サイズの
+/// 復元で下回った場合は `enforce_min_window_size` が毎フレーム補正する。この二段構えにより、
+/// テストはこの寸法で検証すれば足りる。単位は egui ズーム込みのポイントで、`pixels_per_point`
+/// （ズーム × DPI）が変わるたびに OS 側の下限も `MinInnerSize` で送り直す（どの倍率でも
+/// 700×420 ポイントを保証する。拡大でウィンドウが広がり、倍率を戻しても縮めない）。
+///
+/// 高さは「検索結果の 1 行目が実際に描画される」実測下限（405px 不成立・410px 成立）に
+/// 余裕を足した値。決め方と仕組みは `ARCHITECTURE.md`「ウィンドウ寸法は `app.rs` の
+/// 定数が単一の真実源」を参照（`first_result_row_is_rendered_in_the_minimum_window`
+/// がこの根拠を固定している）。
+pub const MIN_WINDOW_SIZE: [f32; 2] = [700.0, 420.0];
+
+/// 内寸の不足判定に許す誤差（論理 px）。DPI 換算の丸めで 699.99… と観測されても
+/// 補正を要求しないための余裕で、実測の不足（16px / 39px）に比べ十分小さい。
+const MIN_SIZE_EPSILON: f32 = 0.5;
+
+/// 内寸が `MIN_WINDOW_SIZE` を下回っているとき、広げる先の内寸を返す（egui 非依存）。
+///
+/// `with_min_inner_size` はウィンドウマネージャ任せで、外部からのプログラム的な
+/// サイズ変更や永続化からの復元では守られない。そのとき毎フレーム呼んで補正する。
+///
+/// - 広げる方向のみ・不足している軸だけ補正する（足りている軸は現在値を維持）。
+/// - 最小化・最大化・フルスクリーン中、内寸が不明なときは `None`。
+/// - `last_requested_for` は「最後に補正を要求したときの観測内寸」。同じ観測内寸に
+///   対しては再送しない。抑止できるのは「補正要求が無視されて同じ内寸が観測され続ける」
+///   場合だけで、補正が効いて内寸が最小値以上に戻ればクリアされるため、その後に外部が
+///   縮め直せば再び補正する（縮小のたびに 1 回ずつの往復。回数上限は設けていない）。
+fn min_size_correction(
+    inner: Option<[f32; 2]>,
+    minimized: Option<bool>,
+    maximized: Option<bool>,
+    fullscreen: Option<bool>,
+    last_requested_for: &mut Option<[f32; 2]>,
+    min: [f32; 2],
+) -> Option<[f32; 2]> {
+    if minimized == Some(true) || maximized == Some(true) || fullscreen == Some(true) {
+        return None;
+    }
+    let inner = inner?;
+    let short = |cur: f32, lo: f32| cur < lo - MIN_SIZE_EPSILON;
+    if !short(inner[0], min[0]) && !short(inner[1], min[1]) {
+        *last_requested_for = None;
+        return None;
+    }
+    if *last_requested_for == Some(inner) {
+        return None;
+    }
+    *last_requested_for = Some(inner);
+    Some([
+        if short(inner[0], min[0]) {
+            min[0]
+        } else {
+            inner[0]
+        },
+        if short(inner[1], min[1]) {
+            min[1]
+        } else {
+            inner[1]
+        },
+    ])
+}
+
+/// 進捗バー（結果ツールバーの検索中表示）の幅。
+///
+/// 元は 300px で、件数テキストをバーに `.text()` として重ねて描画していた
+/// （ダークモードで読めなくなる不具合の原因。詳細: `ARCHITECTURE.md` DP-UI-4）。
+/// 件数をバー外の `Label` に分離した際、テキスト分の横幅が要らなくなったため
+/// 160px に縮めた（不確定表示の `.animate(true)` バーも同じ値で揃える）。
+pub(crate) const PROGRESS_BAR_WIDTH: f32 = 160.0;
+
+/// スキップ一覧（ポップオーバー内）のスクロール領域の高さ上限。
+/// ポップオーバーは Area でレイアウトを押さないので、結果テーブルの予算には影響しない。
+pub(crate) const SKIPPED_LIST_MAX_HEIGHT: f32 = 240.0;
+
+/// ☰ メニューの項目「条件を保存」のラベル。
+///
+/// メニューを開くテストがこの項目を引くため、UI とテストで共有する。テスト側に literal を
+/// 書くと、文言変更でセレクタが黙って外れる（テストは緑のまま、検証対象を失う）。
+pub(crate) const SAVE_CRITERIA_BUTTON: &str = "条件を保存";
+/// 「非表示を除く」チェックボックスのラベル。`exclude_hidden` の実効範囲は Excel の
+/// シート・行・列に限らない（形式ごとの範囲は `docs/PARSERS.md` の対応表が正典）。
+pub(crate) const EXCLUDE_HIDDEN_LABEL: &str = "非表示シート・スライド・隠し文字を除く";
+
+/// バックグラウンドスレッドから UI への通知型
+#[derive(Debug)]
+enum CsvResult {
+    /// CSV保存成功 → トースト（緑）
+    CsvSuccess(String),
+    /// CSV保存エラー → トースト（赤・永続）
+    CsvError(String),
+    /// 条件保存の結果メッセージ → status_message
+    SessionMsg(String),
+}
+
+/// スキップ一覧（ポップオーバー）のタブ選択
+#[derive(PartialEq, Clone, Copy)]
+pub(crate) enum SkippedTab {
+    Errors,
+    NotTarget,
+}
+
+/// 結果の表示形式。トグルは状態だけを変える（検索中の描画は T8 が一覧に固定する）。
+#[derive(PartialEq, Eq, Clone, Copy, Debug, Default)]
+pub(crate) enum ViewMode {
+    /// ファイル別グループ表示（既定）
+    #[default]
+    Grouped,
+    /// 一覧表示
+    List,
+}
+
+/// 表示順キャッシュ第3段（グループ行）のキー。
+///
+/// `Sorted` の並びは並べ替え列に依存しない（Folder・昇順に固定）ので、`sort` は `Arrival`
+/// （第2段の順序を使う）のときだけ入れる。`Sorted` で入れると、一覧での列ソートの変更が
+/// 無関係な再構築を起こす。
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct GroupCacheKey {
+    result_len: usize,
+    filter: String,
+    sort: Option<SortOrderKey>,
+    collapsed_rev: u64,
+    order: GroupOrder,
+}
+
+/// ファイル別表示（`Sorted`）の絞り込み済み順序のキー。Folder・昇順の並びは件数だけに依存する。
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct FolderFilterKey {
+    result_len: usize,
+    filter: String,
+}
+
+/// 既定の「開く」処理（OS の関連付け）。失敗は無視する。
+fn default_open_path(p: &std::path::Path) {
+    let _ = open::that(p.as_os_str());
+}
+
+/// 既定の Office の開き方（`OfficeOpener::open`）。
+fn default_open_office(
+    opener: &office_grep::office_opener::OfficeOpener,
+    p: &std::path::Path,
+    read_only: bool,
+) {
+    opener.open(p, read_only);
+}
+
+/// 入力エラーで警告色の枠を付ける欄。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InputErrorField {
+    Folder,
+    Pattern,
+}
+
+/// アプリの状態
+pub struct AppState {
+    // ─── フォームフィールド（永続化可能） ───
+    pub form: office_grep::session::FormState,
+
+    // ─── 検索コントローラ ───
+    pub search: SearchController,
+
+    // ─── エラー / ステータス ───
+    pub(crate) regex_error: Option<String>,
+    /// 検索開始の検証で弾かれた欄（枠を警告色にする）。その欄を編集するか検索が始まれば `None`。
+    pub(crate) input_error: Option<InputErrorField>,
+
+    // ─── IME 状態（日本語入力中に Enter で検索が起動しないよう）───
+    pub(crate) ime_composing: bool,
+    pub(crate) ime_committed_this_frame: bool,
+    /// このフレーム / 直前のフレームに、マウスの押下かクリックでフォーカスを失った入力欄。
+    pub(crate) field_left_by_click_this_frame: Option<egui::Id>,
+    pub(crate) field_left_by_click_last_frame: Option<egui::Id>,
+
+    // ─── スキップ一覧ポップオーバーのタブの記憶（開閉は egui が持つ）───
+    pub(crate) skipped_tab: SkippedTab,
+
+    // ─── 検索にかかった秒数（完了・中断の時点で確定。結果ツールバーの表示用）───
+    pub(crate) search_elapsed_secs: Option<f64>,
+
+    // ─── 表示制御 ───
+    pub(crate) view_mode: ViewMode,
+    pub(crate) result_filename_filter: String,
+
+    // ─── ドリルダウン ───
+    pub(crate) drilldown_files: Vec<PathBuf>,
+
+    // ─── ソート状態 ───
+    pub(crate) sort_column: Option<ResultColumn>,
+    pub(crate) sort_ascending: bool,
+
+    // ─── フィルタ/ソートキャッシュ（ランタイムのみ）───
+    //
+    // 二段構成。ソート順序は絞り込み文字列に依存しないため、両者を別のキーでキャッシュする。
+    // 同居させると絞り込みボックスの打鍵ごとに全件ソートが走る
+    // （詳細: `ARCHITECTURE.md`「注意事項・設計判断」）。
+    /// 第1段: ソート順序のキャッシュキー。
+    /// `sort_column` は `AppState::sort_column` そのものではなく、
+    /// 検索中は `None` になる実効値（`SortOrderKey` の doc 参照）。
+    cached_sort_key: Option<SortOrderKey>,
+    /// 第1段: 全結果をソートした並び順（絞り込み前）
+    cached_sorted_order: Vec<usize>,
+    /// 第2段: 絞り込みのキャッシュキー。`FilterOrderKey` が第1段のキーを構造として含むため、
+    /// 「第2段キーは第1段キーの上位集合」という不変条件が型で保たれる。
+    cached_filter_key: Option<FilterOrderKey>,
+    pub(crate) cached_filtered_indices: Vec<usize>,
+    pub(crate) cached_drilldown_files: Vec<PathBuf>,
+    /// ファイル別表示（`Sorted`）用: 全結果を Folder・昇順に並べた順序と、その作成時の件数。
+    /// 件数が変わったとき（と検索完了時）にだけ作り直す。打鍵・▼/▶ では再ソートしない（DP-SORT-10）。
+    cached_folder_order_len: Option<usize>,
+    cached_folder_order: Vec<usize>,
+    /// ファイル別表示（`Sorted`）用: 上の順序を絞り込んだもの（O(n) の走査で作る）。
+    cached_folder_filter_key: Option<FolderFilterKey>,
+    cached_folder_filtered: Vec<usize>,
+    /// 第3段: グループ表示の行のキャッシュキー。
+    /// グループ表示で描くときだけ計算する（一覧・検索中は `None`）。
+    cached_group_key: Option<GroupCacheKey>,
+    /// 第3段: グループ表示の行。**読むのは描画時点の値だけ**（テーブルの行数もここから取る）。
+    /// 更新は `refresh_view_order` の中でだけ行う（Task 5 の panic 修正と同じ原則）。
+    pub(crate) cached_rows: Vec<ResultRow>,
+
+    // ─── 行選択・折りたたみ（ランタイムのみ）───
+    /// 折りたたんだグループの `file_path`。新しい検索でクリアする。
+    pub(crate) collapsed: HashSet<String>,
+    /// `collapsed` を変えるたびに増やす（第3段キャッシュのキー）。
+    pub(crate) collapsed_rev: u64,
+    /// 選択中のヒット（`results` のインデックス）。絞り込み・折りたたみで見えなくなっても保持し、
+    /// 新しい検索でクリアする。
+    pub(crate) selected: Option<usize>,
+    /// フレームの先頭で文字入力欄にフォーカスがあったか。結果テーブルのキー操作の判定に使う
+    /// （検索語欄は Enter を押したフレームのうちにフォーカスを手放すので、表の描画時点の
+    /// `text_edit_focused()` だけでは、Enter が検索語欄と選択行の両方に効く）。
+    pub(crate) text_edit_focused_at_frame_start: bool,
+    /// ファイル・フォルダを開く処理（テストで差し替える）。
+    pub(crate) open_path: fn(&std::path::Path),
+    /// Office ファイルを開く処理（テストで差し替える。引数は開く対象と read_only）。
+    pub(crate) open_office: fn(&office_grep::office_opener::OfficeOpener, &std::path::Path, bool),
+
+    // ─── バックグラウンドモード（セッション保存なし）───
+    pub(crate) background_mode: bool,
+
+    // ─── ファイル保存通知 ───
+    csv_inbox: egui_inbox::UiInbox<CsvResult>,
+    pub(crate) toasts: egui_notify::Toasts,
+
+    // ─── Office ファイルオープナー ───
+    pub(crate) office_opener: office_grep::office_opener::OfficeOpener,
+
+    // ─── ウィンドウ内寸の下限補正（ランタイム専用・永続化しない）───
+    /// 最後に `InnerSize` 補正を要求したときの観測内寸。同じ内寸が観測され続ける間だけ
+    /// 再送を抑える（補正成功でクリアされる。詳細は `min_size_correction`）。
+    last_min_size_request: Option<[f32; 2]>,
+    /// 最後に `MinInnerSize` を送ったときの pixels_per_point（zoom × native scale）（`None` は未送信＝初回フレームで必ず送る）。
+    last_min_inner_size_ppp: Option<f32>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            form: office_grep::session::FormState::default(),
+            search: SearchController::new(),
+            regex_error: None,
+            input_error: None,
+            ime_composing: false,
+            ime_committed_this_frame: false,
+            field_left_by_click_this_frame: None,
+            field_left_by_click_last_frame: None,
+            skipped_tab: SkippedTab::Errors,
+            search_elapsed_secs: None,
+            view_mode: ViewMode::default(),
+            result_filename_filter: String::new(),
+            drilldown_files: Vec::new(),
+            sort_column: None,
+            sort_ascending: true,
+            cached_sort_key: None,
+            cached_sorted_order: Vec::new(),
+            cached_filter_key: None,
+            cached_filtered_indices: Vec::new(),
+            cached_drilldown_files: Vec::new(),
+            cached_folder_order_len: None,
+            cached_folder_order: Vec::new(),
+            cached_folder_filter_key: None,
+            cached_folder_filtered: Vec::new(),
+            cached_group_key: None,
+            cached_rows: Vec::new(),
+            collapsed: HashSet::new(),
+            collapsed_rev: 0,
+            selected: None,
+            text_edit_focused_at_frame_start: false,
+            open_path: default_open_path,
+            open_office: default_open_office,
+            background_mode: office_grep::app_logic::DEFAULT_BACKGROUND_MODE,
+            csv_inbox: egui_inbox::UiInbox::new(),
+            toasts: egui_notify::Toasts::default(),
+            office_opener: office_grep::office_opener::OfficeOpener::new(),
+            last_min_size_request: None,
+            last_min_inner_size_ppp: None,
+        }
+    }
+}
+
+impl AppState {
+    /// バックグラウンドチャネルを受信して状態を更新する（update() の冒頭で呼ぶ）
+    fn poll_receiver(&mut self, ui: &egui::Ui) {
+        // 検索メッセージ処理を SearchController に委譲
+        self.search.poll();
+
+        // Done 後のステータスメッセージ組み立て
+        if self.search.search_done && self.search.status_message.starts_with("検索中") {
+            let skip_note = if self.search.skipped_files.is_empty() {
+                String::new()
+            } else {
+                format!("（エラー {} 件）", self.search.skipped_files.len())
+            };
+            self.search_elapsed_secs = self
+                .search
+                .search_start_time
+                .map(|t: std::time::Instant| t.elapsed().as_secs_f64());
+            let elapsed = self
+                .search_elapsed_secs
+                .map(|secs| format!("（{secs:.1} 秒）"))
+                .unwrap_or_default();
+            // ステータスバーには件数を出さない（結果ツールバーと重複するため。D13）。
+            let status = format!(
+                "検索完了 — 処理 {} / {} ファイル{}{}",
+                self.search.progress_done, self.search.progress_total, elapsed, skip_note
+            );
+            // トーストは件数を含める（ステータスバーとは別の文言）。
+            let toast = format!(
+                "検索完了: {} 件ヒット{}{}",
+                self.search.results.len(),
+                skip_note,
+                elapsed
+            );
+            self.search.status_message = status;
+            self.toasts
+                .info(toast)
+                .duration(std::time::Duration::from_secs(4));
+        }
+
+        // CSV保存・条件保存の結果通知をUIに反映
+        let messages: Vec<CsvResult> = self.csv_inbox.read(ui).collect();
+        for result in messages {
+            match result {
+                CsvResult::CsvSuccess(msg) => {
+                    self.toasts
+                        .success(msg)
+                        .duration(std::time::Duration::from_secs(5));
+                }
+                CsvResult::CsvError(msg) => {
+                    self.toasts
+                        .error(msg)
+                        .duration(Option::<std::time::Duration>::None);
+                }
+                CsvResult::SessionMsg(msg) => {
+                    self.search.status_message = msg;
+                }
+            }
+        }
+    }
+
+    /// 結果ツールバーに表示すべきものがあるか。
+    ///
+    /// ツールバーは高さ固定（`TOOLBAR_HEIGHT`）の 1 行で、中身が空でも場所を取る。
+    /// 縦が狭いときに結果テーブルをそのぶん圧迫するので、表示するものが何も無いときは
+    /// パネルごと描かない。ドリルダウン中は「解除」がツールバーにしか無いので、
+    /// 結果が 0 件でも描く（描かないと解除できなくなる）。
+    pub(crate) fn has_progress_content(&self) -> bool {
+        self.search.is_running()
+            || self.search.progress_total > 0
+            || !self.search.results.is_empty()
+            || !self.search.skipped_files.is_empty()
+            || !self.search.not_target_files.is_empty()
+            || !self.drilldown_files.is_empty()
+    }
+
+    /// 実行中の検索を中断し、ステータスバーに中断の文言を出す（Esc とキャンセルボタン共通）。
+    pub(crate) fn cancel_search(&mut self) {
+        let total = self.search.result_count();
+        let elapsed = self
+            .search
+            .search_start_time
+            .map(|t: std::time::Instant| t.elapsed().as_secs_f64())
+            .unwrap_or(0.0);
+        self.search.cancel();
+        self.search_elapsed_secs = Some(elapsed);
+        self.search.status_message = cancel_message(total, elapsed);
+    }
+
+    /// 絞り込み中のファイルだけを対象に、すぐ再検索する（旧ドリルダウン、spec §1.4 P1）。
+    pub(crate) fn start_drilldown_search(&mut self) {
+        self.drilldown_files = self.cached_drilldown_files.clone();
+        self.start_search();
+    }
+
+    pub(crate) fn start_search(&mut self) {
+        // バリデーション
+        // G-1: UNC パス拒否（SMB 認証による NTLM ハッシュ漏洩防止）
+        // Windows では \\server\share も //server/share も UNC パスとして有効
+        let trimmed_path = self.form.folder_path.trim();
+        if office_grep::app_logic::is_unc_path(trimmed_path) {
+            self.input_error = Some(InputErrorField::Folder);
+            self.search.status_message = "⚠ UNC パス（\\\\server\\share）は対象外です".to_string();
+            return;
+        }
+        let folder = PathBuf::from(self.form.folder_path.trim());
+        if !folder.is_dir() {
+            self.input_error = Some(InputErrorField::Folder);
+            self.search.status_message = "⚠ フォルダが存在しません".to_string();
+            return;
+        }
+        if self.form.search_pattern.trim().is_empty() {
+            self.input_error = Some(InputErrorField::Pattern);
+            self.regex_error = None;
+            self.search.status_message = "⚠ 検索パターンを入力してください".to_string();
+            return;
+        }
+        let actual_pattern = self.form.search_pattern.clone(); // 生入力をそのまま格納（前後スペースも保持）
+        // A2（複数キーワード一括検索）: `;` 区切りの語ごとに個別検証する
+        // （語ごとの構文エラーはここで拾う。結合後にしか分からないエラー
+        // ── 同名キャプチャグループ・DFA サイズ上限〈`docs/SECURITY.md` S-4〉──は
+        // 検索側で報告する。`docs/KNOWN_LIMITATIONS.md` 参照）。
+        let terms = office_grep::matcher::split_search_terms(&actual_pattern, self.form.use_regex);
+        if terms.is_empty() {
+            self.input_error = Some(InputErrorField::Pattern);
+            self.regex_error = None;
+            self.search.status_message = "⚠ 検索パターンを入力してください".to_string();
+            return;
+        }
+        // フォルダとパターンの空検証はここまでで通った（正規表現エラーは別の帯で示す）。
+        self.input_error = None;
+        for term in &terms {
+            if let Err(e) = office_grep::matcher::build_pattern(
+                term,
+                self.form.use_regex, // 追加
+                self.form.case_sensitive,
+                !self.form.distinguish_width,
+            ) {
+                self.regex_error = Some(format!("無効な正規表現: {}", e));
+                return;
+            }
+        }
+        self.regex_error = None;
+
+        let actual_exclude = self.form.exclude_pattern.trim().to_string(); // 生入力をそのまま格納
+
+        // SearchController のリセット
+        self.search.reset();
+        self.cached_sort_key = None;
+        self.cached_sorted_order = Vec::new();
+        self.cached_filter_key = None;
+        self.cached_filtered_indices = Vec::new();
+        self.cached_drilldown_files = Vec::new();
+        self.cached_folder_order_len = None;
+        self.cached_folder_order = Vec::new();
+        self.cached_folder_filter_key = None;
+        self.cached_folder_filtered = Vec::new();
+        self.cached_group_key = None;
+        self.cached_rows = Vec::new();
+        self.collapsed.clear();
+        self.collapsed_rev += 1;
+        self.selected = None;
+        self.search_elapsed_secs = None;
+        self.result_filename_filter.clear();
+        // SearchCriteria を組み立てて検索開始
+        let criteria = build_criteria(
+            &self.form,
+            actual_pattern,
+            actual_exclude,
+            self.background_mode,
+            self.drilldown_files.clone(),
+        );
+        self.search.start(criteria);
+    }
+
+    /// 結果に含まれる全ファイルのグループを折りたたむ（絞り込みで見えていないファイルも含む）。
+    /// `selected` は変えない（DP-UI-6）。全件ソートは走らない（`collapsed_rev` を進めるだけ）。
+    pub(crate) fn collapse_all_groups(&mut self) {
+        self.collapsed = self
+            .search
+            .results
+            .iter()
+            .map(|r| r.file_path.clone())
+            .collect();
+        self.collapsed_rev += 1;
+    }
+
+    /// 折りたたんだグループをすべて展開する。`selected` は変えない。
+    pub(crate) fn expand_all_groups(&mut self) {
+        self.collapsed.clear();
+        self.collapsed_rev += 1;
+    }
+
+    /// 表示順キャッシュ（並べ替え → 絞り込み → ドリルダウン対象）を最新化する。
+    ///
+    /// **描画より前に呼ぶこと（フレームの先頭で 1 回。`results_view::show` も、ツールバーによる表示の切り替えを拾うため描画直前にもう一度呼ぶ。キーが同じなら何もしない）。** 以前はこの計算が
+    /// `show_results_table()`（現 `results_view::show`） の中にあったため、`save_results_dialog()` /
+    /// 「保存 (N 件)」ボタンなど他の読み手が「今フレームで結果テーブルが描画された」
+    /// ことに暗黙依存していた。`show_results_table()` は結果が空なら早期 return するので、
+    /// その経路を通ったフレームでは古い（または空の）キャッシュが読まれる。
+    pub(crate) fn refresh_view_order(&mut self) {
+        // 検索中は並べ替えを保留する。
+        //
+        // `results` は検索中ほぼ毎フレーム増えるため `results.len()` が変わり続け、
+        // ソートすると O(n log n) が毎フレーム走る（全体では O(n² log n)）。
+        // 10万件では 1 フレーム約 312ms ≒ 3fps まで落ちる（実測: `docs/PERFORMANCE.md`）。
+        // 検索中の並びはどのみち毎フレーム変わって読めないので、完了後に一度だけ並べ替える。
+        let sort_key = SortOrderKey {
+            result_len: self.search.results.len(),
+            sort_column: if self.search.is_running() {
+                None
+            } else {
+                self.sort_column
+            },
+            ascending: self.sort_ascending,
+        };
+
+        // 第1段: ソート順序（絞り込み文字列に依存しないので、打鍵では再計算しない）
+        if self.cached_sort_key != Some(sort_key) {
+            self.cached_sorted_order = compute_sorted_order(&self.search.results, &sort_key);
+            self.cached_sort_key = Some(sort_key);
+        }
+
+        // 第2段: 結果のファイル名絞り込みフィルタ（dirty flag キャッシュ）
+        // ソート済み順序を走査するだけなので、全順序が保たれる
+        // （回帰テスト: tests/integration/app_logic.rs の
+        //   filtering_a_sorted_list_equals_sorting_the_filtered_list）
+        let filter_key = FilterOrderKey {
+            sort: sort_key,
+            filter: self.result_filename_filter.clone(),
+        };
+        if self.cached_filter_key.as_ref() != Some(&filter_key) {
+            self.cached_filtered_indices = filter_sorted_order(
+                &self.search.results,
+                &self.cached_sorted_order,
+                &filter_key.filter,
+            );
+            self.cached_drilldown_files =
+                drilldown_files(&self.search.results, &self.cached_filtered_indices);
+            self.cached_filter_key = Some(filter_key);
+        }
+
+        // 第3段: グループ表示の行。グループ表示で描くときだけ計算する。
+        match crate::results_view::effective_view(self) {
+            crate::results_view::Effective::Grouped(order) => {
+                let result_len = self.search.results.len();
+                let key = GroupCacheKey {
+                    result_len,
+                    filter: self.result_filename_filter.clone(),
+                    sort: match order {
+                        GroupOrder::Sorted => None,
+                        GroupOrder::Arrival => Some(sort_key),
+                    },
+                    collapsed_rev: self.collapsed_rev,
+                    order,
+                };
+                if self.cached_group_key.as_ref() != Some(&key) {
+                    // 並びの元になる順序。Sorted は Folder・昇順の全件ソートを件数が変わるまで使い回し、
+                    // 打鍵では絞り込むだけ、▼/▶ では束ね直すだけにする（どちらもソートなし）。
+                    let ordered: &[usize] = match order {
+                        GroupOrder::Arrival => &self.cached_filtered_indices,
+                        GroupOrder::Sorted => {
+                            if self.cached_folder_order_len != Some(result_len) {
+                                self.cached_folder_order =
+                                    compute_folder_order(&self.search.results);
+                                self.cached_folder_order_len = Some(result_len);
+                                self.cached_folder_filter_key = None;
+                            }
+                            let fkey = FolderFilterKey {
+                                result_len,
+                                filter: self.result_filename_filter.clone(),
+                            };
+                            if self.cached_folder_filter_key.as_ref() != Some(&fkey) {
+                                self.cached_folder_filtered = filter_sorted_order(
+                                    &self.search.results,
+                                    &self.cached_folder_order,
+                                    &fkey.filter,
+                                );
+                                self.cached_folder_filter_key = Some(fkey);
+                            }
+                            &self.cached_folder_filtered
+                        }
+                    };
+                    self.cached_rows =
+                        bundle_grouped_rows(&self.search.results, ordered, &self.collapsed);
+                    self.cached_group_key = Some(key);
+                }
+            }
+            crate::results_view::Effective::List => {
+                self.cached_group_key = None;
+                self.cached_rows = Vec::new();
+            }
+        }
+    }
+
+    /// 検索結果保存ダイアログを開く（絞り込み中は絞り込み結果のみ保存）
+    pub(crate) fn save_results_dialog(&self) {
+        let results: Vec<MatchResult> = self
+            .cached_filtered_indices
+            .iter()
+            .map(|&i| self.search.results[i].clone())
+            .collect();
+
+        let skipped = self.search.skipped_files.clone();
+        let timestamp = chrono::Local::now().format("%Y%m%d_%H%M").to_string();
+        let session_data = self.to_session();
+        let result_count = results.len();
+        let skip_count = skipped.len();
+        let sender = self.csv_inbox.sender();
+
+        std::thread::spawn(move || {
+            if let Some(folder) = rfd::FileDialog::new()
+                .set_title("検索結果を保存するフォルダを選択")
+                .pick_folder()
+            {
+                let csv_result =
+                    office_grep::result::save_results_to_folder(&folder, &results, &skipped);
+                let json_path = folder.join(format!("OfficeGrep_条件_{}.json", timestamp));
+                let json_result = office_grep::session::save_session(&session_data, &json_path);
+
+                match (csv_result, json_result) {
+                    (Ok(()), Ok(())) => {
+                        let folder_str = folder.to_string_lossy().into_owned();
+                        let msg = if skip_count > 0 {
+                            format!(
+                                "保存完了 — 結果 {}件、スキップ {}件\n保存先: {}",
+                                result_count, skip_count, folder_str
+                            )
+                        } else {
+                            format!("保存完了 — {}件\n保存先: {}", result_count, folder_str)
+                        };
+                        let _ = sender.send(CsvResult::CsvSuccess(msg));
+                    }
+                    (Err(e), _) | (_, Err(e)) => {
+                        let _ = sender.send(CsvResult::CsvError(format!("⚠ 保存エラー: {}", e)));
+                    }
+                }
+            }
+        });
+    }
+
+    fn to_session(&self) -> office_grep::session::FormState {
+        self.form.clone()
+    }
+
+    fn apply_session(&mut self, data: office_grep::session::FormState) {
+        self.form = data;
+        // フォームを丸ごと置き換えるので、入力エラーの枠も解除する（D14）
+        self.input_error = None;
+        // use_regex=true で保存されたセッションの distinguish_width を強制補正
+        // グレーアウトは UI レベルのロックのみで値を保護しないため、ここで担保する
+        if self.form.use_regex {
+            self.form.distinguish_width = true;
+        }
+        // Gap-2: max_search_threads を CPU 数上限にクランプ（JSON 経由の過大値防止）
+        // unwrap_or は UI スライダー描画（app.rs:780 付近）の 8 と揃える
+        let cpu_max = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(8);
+        if self.form.max_search_threads > cpu_max {
+            self.form.max_search_threads = cpu_max;
+        }
+    }
+
+    pub(crate) fn save_session_dialog(&self) {
+        let data = self.to_session();
+        let timestamp = chrono::Local::now().format("%Y%m%d_%H%M").to_string();
+        let default_name = format!("OfficeGrep_条件_{}.json", timestamp);
+        let sender = self.csv_inbox.sender();
+        std::thread::spawn(move || {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("検索条件を保存")
+                .add_filter("JSON", &["json"])
+                .set_file_name(&default_name)
+                .save_file()
+            {
+                let msg = match office_grep::session::save_session(&data, &path) {
+                    Ok(()) => format!("条件を保存しました: {}", path.display()),
+                    Err(e) => format!("⚠ 条件保存エラー: {}", e),
+                };
+                let _ = sender.send(CsvResult::SessionMsg(msg));
+            }
+        });
+    }
+
+    pub(crate) fn load_session_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("検索条件を読み込み")
+            .add_filter("JSON", &["json"])
+            .pick_file()
+        {
+            match office_grep::session::load_session(&path) {
+                Ok(data) => {
+                    self.apply_session(data);
+                    self.search.status_message = "検索条件を読み込みました".to_string();
+                }
+                Err(e) => {
+                    self.search.status_message = format!("読み込みエラー: {}", e);
+                }
+            }
+        }
+    }
+}
+
+/// 内寸が `MIN_WINDOW_SIZE` を下回っていれば `InnerSize` で広げるよう要求する（毎フレーム 1 回）。
+///
+/// `with_min_inner_size` が効かない経路（外部からのプログラム的リサイズ・永続化からの復元）の
+/// 補正。判定は `min_size_correction`。追加のフレーム要求はしない。
+fn enforce_min_window_size(ctx: &egui::Context, state: &mut AppState) {
+    let (inner, minimized, maximized, fullscreen) = ctx.input(|i| {
+        let v = i.viewport();
+        (
+            v.inner_rect.map(|r| [r.width(), r.height()]),
+            v.minimized,
+            v.maximized,
+            v.fullscreen,
+        )
+    });
+    // OS の下限（`with_min_inner_size`）は生成時の zoom で固定される。egui-winit は
+    // `MinInnerSize` を「ポイント × 現在の pixels_per_point」で物理 px にし、winit は
+    // それを Physical で保持して DPI 変化で換算し直さない。よって pixels_per_point
+    // （= zoom × native scale）が変わるたび（初回フレームを含む）に送り直すと、
+    // どの倍率・どのモニタでも 700×420 ポイントになる。
+    // native scale の変化は raw input 経由で、同じ pass の `ctx.pixels_per_point()` に反映される。
+    let ppp = ctx.pixels_per_point();
+    let ppp_changed = state.last_min_inner_size_ppp != Some(ppp);
+    if ppp_changed {
+        state.last_min_inner_size_ppp = Some(ppp);
+        ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(MIN_WINDOW_SIZE.into()));
+        // ズーム変更の pass は `viewport().inner_rect` が旧倍率のポイントのままなのに、
+        // `InnerSize` は新しい倍率で換算されて単位が混ざる。DPI 変化では単位は混ざらないが、
+        // 判定を単純に保つため一律に補正を次フレームに回す（1 フレームの遅れで害はない）。
+        return;
+    }
+
+    if let Some(size) = min_size_correction(
+        inner,
+        minimized,
+        maximized,
+        fullscreen,
+        &mut state.last_min_size_request,
+        MIN_WINDOW_SIZE,
+    ) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size.into()));
+    }
+}
+
+/// egui アプリ本体
+pub struct OfficeGrepApp {
+    state: AppState,
+}
+
+impl OfficeGrepApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        // フォント・配色は theme.rs が単一の真実源（コントラスト比はそこでテストしている）
+        crate::theme::configure_context(&cc.egui_ctx);
+
+        Self {
+            state: AppState::default(),
+        }
+    }
+}
+
+/// アプリ 1 フレーム分の描画。
+///
+/// `eframe::Frame` に public コンストラクタが無いため、テストから駆動できるよう
+/// `eframe::App` の実装から本体を分離している。`_frame` は元々未使用だった。
+pub(crate) fn draw_app(ui: &mut egui::Ui, state: &mut AppState) {
+    enforce_min_window_size(ui.ctx(), state);
+    state.text_edit_focused_at_frame_start = ui.ctx().text_edit_focused();
+
+    // バックグラウンドからの結果を受信
+    state.poll_receiver(ui);
+
+    // U-2: Escape キーで検索を中断
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) && state.search.is_running() {
+        state.cancel_search();
+    }
+
+    // 表示順キャッシュを「描画より前」かつ「検索状態を変えうる処理より後」に更新する（`results_view::show` も、ここより後に描かれるツールバーの操作を拾うため描画直前にもう一度呼ぶ。キーが同じなら何もしない）。
+    //
+    // - 描画より前: 「保存 (N 件)」ボタン（入力パネル）は CentralPanel の結果テーブルより
+    //   先に描画されるため、テーブル側で計算していると1フレーム古い値を読む。
+    // - Escape 中断より後: `cancel()` が `is_running()` を即座に false にするので、
+    //   ここより前で計算すると「並べ替え保留」のまま1フレーム古い並びが残る
+    //   （`request_repaint_after` は `is_running()` が false になった後なので発火しない）。
+    //   検索の正常完了は `poll_receiver` が先行するので元から影響しない。
+    state.refresh_view_order();
+
+    // IME コンポジション追跡（日本語入力の確定前に Enter で検索が起動しないよう）
+    //
+    // 【重要】Commit イベントと Enter キーは同一フレームに届く。
+    // Commit で ime_composing を false にするだけでは同フレームの Enter を捕捉できないため、
+    // 「今フレームで確定した」フラグを別途持ち、次フレームの先頭でリセットする。
+    state.ime_committed_this_frame = false;
+    // 押下かクリックでフォーカスを失った欄の記録（`handle_input_field_enter`）。`lost_focus()` は
+    // 失った次のフレームまで真なので、直前フレームの記録も残す。
+    state.field_left_by_click_last_frame = state.field_left_by_click_this_frame.take();
+    ui.input(|i| {
+        for event in &i.events {
+            if let egui::Event::Ime(ime_event) = event {
+                match ime_event {
+                    // egui 0.36 で `Preedit` はタプル→構造体バリアントに変更（`text` フィールド化）。
+                    // 空の preedit 文字列は IME が解除されたことを示す（egui 側のドキュメント通り）。
+                    egui::ImeEvent::Preedit { text, .. } => {
+                        state.ime_composing = !text.is_empty();
+                    }
+                    egui::ImeEvent::Commit(_) => {
+                        state.ime_composing = false;
+                        state.ime_committed_this_frame = true;
+                    }
+                    // egui 0.36 で追加（カーソル周辺テキストの削除要求）。
+                    // 編集自体は egui の TextEdit 側が処理するため、ここではコンポジション状態の
+                    // 追跡のみを目的として無視する。
+                    egui::ImeEvent::DeleteSurrounding { .. } => {}
+                    // egui 0.36 で "No longer used by egui" として非推奨化され、現行の
+                    // egui-winit はもう発行しないが、enum が存続する限り exhaustive match のため残す。
+                    // `Disabled` は非推奨だが到達したら安全側に倒し、元の解除処理を維持しておく
+                    // （将来のバックエンドが発行しても composing フラグが残留しないようにする防御）。
+                    #[allow(deprecated)]
+                    egui::ImeEvent::Enabled => {}
+                    #[allow(deprecated)]
+                    egui::ImeEvent::Disabled => {
+                        state.ime_composing = false;
+                    }
+                }
+            }
+        }
+    });
+
+    // 検索中は再描画を継続
+    if state.search.is_running() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
+    }
+
+    // ─── 上部パネル（入力部）───
+    //
+    // 内容の高さに追従させる（`min_size`・`max_size` を付けない）。高さはウィンドウに依存せず、
+    // 最小ウィンドウでの予算は `input_panel::INPUT_PANEL_BUDGET` がテストで固定する。
+    // 背の高い設定はチップのポップオーバー（Area）に出すので、パネルの高さには影響しない。
+    egui::Panel::top("input_panel_v2").show(ui, |ui| {
+        ui.add_space(4.0);
+        crate::input_panel::show(ui, state);
+    });
+
+    // ─── 結果ツールバー（表示するものがあるときだけ）───
+    //
+    // 高さは `TOOLBAR_HEIGHT` に固定。スキップ一覧はポップオーバー（Area）なので、
+    // レイアウトを押さず、結果テーブルの予算を食わない。
+    // ツールバーはテーブルより先に描かれるので、再検索・キャンセル・解除で結果やキャッシュが
+    // 空になっても、テーブルは描画時点の状態を読む（古い長さで空のキャッシュを引かない）。
+    if state.has_progress_content() {
+        egui::Panel::top("results_toolbar")
+            .exact_size(crate::results_toolbar::TOOLBAR_HEIGHT)
+            .show(ui, |ui| crate::results_toolbar::show(ui, state));
+    }
+
+    // ─── ステータスバー（下部）───
+    egui::Panel::bottom("status_bar").show(ui, |ui| {
+        ui.separator();
+        ui.horizontal(|ui| {
+            let msg = &state.search.status_message;
+            if msg.starts_with('⚠') {
+                ui.colored_label(ui.visuals().warn_fg_color, msg);
+            } else {
+                ui.label(msg);
+            }
+        });
+    });
+
+    // ─── 詳細ペイン（右）───
+    //
+    // 判定はウィンドウ内寸の幅（`content_rect`）。`ui.available_width()` はルートの余白ぶん
+    // 小さくなり、境界（1000）の判定が崩れる。パネルの直下に ScrollArea は置かない
+    // （`detail_pane::show` が見出し行の下に置く）。ステータスバーの後、CentralPanel の前。
+    if ui.ctx().content_rect().width() >= crate::detail_pane::DETAIL_PANE_MIN_WINDOW_WIDTH {
+        egui::Panel::right("detail_pane")
+            .default_size(crate::detail_pane::DETAIL_PANE_WIDTH)
+            .resizable(true)
+            .size_range(
+                crate::detail_pane::DETAIL_PANE_MIN_WIDTH
+                    ..=crate::detail_pane::DETAIL_PANE_MAX_WIDTH,
+            )
+            .show(ui, |ui| crate::detail_pane::show(ui, state));
+    }
+
+    // ─── 結果テーブル（中央） ───
+    egui::CentralPanel::default().show(ui, |ui| {
+        crate::results_view::show(ui, state);
+    });
+
+    // ─── トースト通知 ───
+    state.toasts.show(ui.ctx());
+}
+
+impl eframe::App for OfficeGrepApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        draw_app(ui, &mut self.state);
+    }
+}
+
+// ─── ユーティリティ ───
+
+/// テキスト入力フィールドの IME + Enter 検索起動ロジック。
+/// IME 確定直後は Enter を無視し、フォーカスを維持する。
+/// マウスクリックでフォーカスが外れた場合はフォーカス保護を行わない（`left_by_click` ガード）。
+/// 確定でも変換中でもない場合にのみ Enter で検索を開始する。
+pub(crate) fn handle_input_field_enter(ui: &Ui, response: &egui::Response, state: &mut AppState) {
+    if !response.lost_focus() {
+        return;
+    }
+    // egui 0.36 では、空白やボタンのクリックで欄のフォーカスが外れるのはクリック成立（解放）の
+    // フレーム（既定の `SurrenderFocusOn::Clicks`）、別のテキスト欄へ移るときは押下のフレーム。
+    // `lost_focus()` はその次のフレームまで真なので、失ったフレームに押下かクリックがあった欄を
+    // 記録し、次のフレームでも見る。
+    // 「直近のクリック」だけで判定してはならない: 欄の中や別の欄のクリックの次フレームに Enter で
+    // 失った `lost_focus()` を、マウスで離れたと取り違える。仕組みは ARCHITECTURE.md「IME 制御」。
+    if ui.input(|i| i.pointer.any_pressed() || i.pointer.any_click()) {
+        state.field_left_by_click_this_frame = Some(response.id);
+    }
+    let left_by_click = [
+        state.field_left_by_click_this_frame,
+        state.field_left_by_click_last_frame,
+    ]
+    .contains(&Some(response.id));
+    // IME 確定直後のフォーカス喪失を保護（lock_focus 漏れへのフォールバック）。
+    // クリックで離れた欄は引き戻さないが、このフレームの Enter はその欄のものではない
+    // （離れた次のフレームも `lost_focus()` が真なので、移った先の欄の確定＋Enter がここに届く）。
+    if state.ime_committed_this_frame {
+        if !left_by_click {
+            response.request_focus();
+        }
+        return;
+    }
+    if !state.ime_composing
+        && !state.search.is_running()
+        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+    {
+        state.start_search();
+    }
+}
+
+/// スキップ一覧（エラー / 対象外タブ共通）の2列リストを描画する。
+///
+/// **`show_rows()` は行仮想化 API であり、見た目のための選択ではない。**
+/// `ScrollArea::show()` + 全件ループに戻すと、レイアウトコストが件数に比例して
+/// **毎フレーム**かかる（実測: 1千件 1.1ms / 1万件 12ms / 10万件 141ms ≒ 7fps）。
+/// `not_target_files` は検索対象外の拡張子をすべて積むため容易に数万件へ達する。
+///
+/// 2026-04-09 の e395abb が「ソート・行選択・ヘッダーが不要だから `TableBuilder` は過剰」
+/// という理由で `body.rows()`（= 仮想化 API）ごと素のループへ置き換え、この仮想化を
+/// 意図せず失った経緯がある。TableBuilder が過剰という判断自体は妥当だったが、
+/// `.rows()` が同時に仮想化 API でもある点が見落とされた。
+/// 回帰テスト: `skipped_panel_tests::skipped_panel_rows_are_virtualized`
+pub(crate) fn show_skipped_list(
+    ui: &mut Ui,
+    grid_id: &str,
+    items: &[(String, String)],
+    max_height: f32,
+) {
+    // Grid の行ピッチと show_rows の見積もりを一致させる。ずれるとコンテンツ高が
+    // スクロール位置によって揺れ、スクロールバーのつまみ寸法と最大オフセットが安定しない。
+    //
+    // Grid の行高は `max(ウィジェット高, min_row_height)` で、`min_row_height` の既定は
+    // `interact_size.y`（= 18.0。egui `grid.rs` の `unwrap_or_else`）。
+    // Body の行高（フォント次第でおよそ 16）より大きいため、**下限側が効く**。
+    // `text_style_height` だけを渡すと約10%短く見積もることになる。
+    let row_height = ui
+        .text_style_height(&egui::TextStyle::Body)
+        .max(ui.spacing().interact_size.y);
+    // 1 行も入らない予算しか無いときは描かない（防御）。本番では常に `SKIPPED_LIST_MAX_HEIGHT`（240）が
+    // 渡るのでここには届かない。予算 0 でも `show_rows` は 1 行ぶんに満たない高さを消費するため、
+    // 描いても読めないだけになる。
+    if items.is_empty() || max_height < row_height {
+        return;
+    }
+
+    // 高さは「内容の高さと上限の小さいほう」に**固定**する（上下限を同じ値で挟む）。
+    // 可用領域に委ねると、パネルの高さが内容から決まる作りと噛み合って不動点にハマり、
+    // 既定 `min_scrolled_size`（64px）の床でしか止まらない。修正前はこの床のせいで
+    // `max_height(120.0)` が一度も効かず、ウィンドウをどれだけ広げても 64px 止まりだった
+    // （詳細: `ARCHITECTURE.md`「永続化される UI 状態に注意」）。
+    // 回帰テスト: `results_toolbar::tests::skipped_list_viewport_fits_every_row_under_the_cap`
+    //
+    // 内容高は `show_rows` の内部式と同じものを使う（`scroll_area.rs:966`:
+    // `(row_height + item_spacing.y) * n - item_spacing.y`）。行間を落とすと
+    // ビューポートが内容より短くなり、上限に当たらない件数でも常にスクロールバーが出て
+    // 最終行が数 px 切れる。
+    let spacing = ui.spacing().item_spacing.y;
+    let content_height = ((row_height + spacing) * items.len() as f32 - spacing).max(0.0);
+    let height = content_height.min(max_height);
+    egui::ScrollArea::vertical()
+        .max_height(height)
+        .min_scrolled_height(height)
+        .show_rows(ui, row_height, items.len(), |ui, range| {
+            // start_row で縞模様の位相を絶対行番号に合わせる（スクロールで縞が反転しないように）
+            let start = range.start;
+            egui::Grid::new(grid_id)
+                .striped(true)
+                .min_col_width(300.0)
+                .start_row(start)
+                .show(ui, |ui| {
+                    for (path, reason) in &items[range] {
+                        ui.add(egui::Label::new(path).truncate());
+                        ui.label(reason);
+                        ui.end_row();
+                    }
+                });
+        });
+}
+
+/// 統計バー末尾に足す「語ごとのヒット」表示（A2 複数語検索）。
+pub(crate) struct TermHitsNote {
+    /// バーに出す 1 行の文言。
+    pub(crate) text: String,
+    /// ホバーで出す内訳（語一覧順、`語: N 件` を改行区切り）。
+    pub(crate) tooltip: String,
+    /// ヒット 0 件の語があるか（警告色で描く）。
+    pub(crate) has_missing: bool,
+}
+
+/// `SearchSummary::term_hits` から統計バーの追加表示を組み立てる。空なら `None`。
+pub(crate) fn term_hits_note(
+    term_hits: &[(String, usize)],
+    cancelled: bool,
+) -> Option<TermHitsNote> {
+    if term_hits.is_empty() {
+        return None;
+    }
+    let missing = term_hits.iter().filter(|(_, n)| *n == 0).count();
+    let mut text = if missing > 0 {
+        format!("⚠ ヒットなし {missing} 語")
+    } else {
+        format!("✔ 全 {} 語ヒット", term_hits.len())
+    };
+    if cancelled {
+        text.push_str("（中断）");
+    }
+    let mut lines: Vec<String> = Vec::new();
+    if cancelled {
+        lines.push("検索を中断したため、中断時点の件数です".to_string());
+    }
+    lines.extend(term_hits.iter().map(|(term, n)| format!("{term}: {n} 件")));
+    let tooltip = lines.join("\n");
+    Some(TermHitsNote {
+        text,
+        tooltip,
+        has_missing: missing > 0,
+    })
+}
+
+#[cfg(test)]
+mod skipped_panel_tests {
+    use super::*;
+
+    /// ヘッドレス egui で1フレーム描画し、**レイアウトされたテキスト数**を返す。
+    ///
+    /// 図形数ではなくテキストレイアウト数を見るのは、`ScrollArea` が描画をクリップするため
+    /// 図形数は仮想化の有無で変わらないから。行仮想化が効くのはレイアウト段階であり、
+    /// そこを測らないと退行を検出できない。
+    fn draw_panel_layout_count(item_count: usize, tab: SkippedTab) -> usize {
+        let mut state = AppState::default();
+        let items: Vec<(String, String)> = (0..item_count)
+            .map(|i| (format!("C:/work/file{i}.png"), "対象外の拡張子".to_string()))
+            .collect();
+        match tab {
+            SkippedTab::NotTarget => state.search.not_target_files = items,
+            SkippedTab::Errors => state.search.skipped_files = items,
+        }
+        state.skipped_tab = tab;
+
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        // egui 0.36: FullOutput を drop 時に textures_delta 未処理のまま捨てると panic するため
+        // （epaint の Debug ビルド保護）、テスト用の使い捨て実行でも明示的に clear する。
+        let mut output = ctx.run_ui(input, |ui| {
+            // 上限を十分に大きく取り、スクロール領域が SKIPPED_LIST_MAX_HEIGHT
+            // いっぱいまで使える状態（＝仮想化が効いていなければ galley が溢れる状態）にする
+
+            crate::results_toolbar::show_skipped_contents(ui, &mut state, SKIPPED_LIST_MAX_HEIGHT);
+        });
+        output.textures_delta.clear();
+        ctx.fonts(|f| f.num_galleys_in_cache())
+    }
+
+    /// スキップ一覧は行仮想化されていること。
+    ///
+    /// **この panel から `ScrollArea::show_rows` を外すとこのテストが落ちる。**
+    /// 2026-04-09 の e395abb は「ソート・行選択・ヘッダー不要なので TableBuilder は過剰」
+    /// という理由で `body.rows()`（= 仮想化 API）ごと素のループに置き換え、
+    /// 行仮想化を意図せず失った。同じ判断が再び来ても気づけるようにするための回帰テスト。
+    #[test]
+    fn skipped_panel_rows_are_virtualized() {
+        // 件数を100倍にしても描画コストが比例しないこと
+        let small = draw_panel_layout_count(100, SkippedTab::NotTarget);
+        let large = draw_panel_layout_count(10_000, SkippedTab::NotTarget);
+        assert!(
+            large < small * 3,
+            "行仮想化が失われている: 100件={small} → 10000件={large}（比例していたら仮想化なし）"
+        );
+    }
+
+    /// エラータブ側も同様に仮想化されていること（2タブで実装が分かれているため両方固定する）。
+    #[test]
+    fn skipped_panel_errors_tab_is_virtualized() {
+        let small = draw_panel_layout_count(100, SkippedTab::Errors);
+        let large = draw_panel_layout_count(10_000, SkippedTab::Errors);
+        assert!(
+            large < small * 3,
+            "エラータブの行仮想化が失われている: 100件={small} → 10000件={large}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input_panel::{CHIP_ADVANCED, FOLDER_FIELD_LABEL, PATTERN_FIELD_LABEL};
+    use egui_kittest::kittest::Queryable;
+    use office_grep::session::FormState;
+
+    use crate::test_support::{
+        EXCEL_HIT_CELL_LABEL, app_harness, copied_text, default_window, min_window,
+        state_with_one_excel_hit,
+    };
+    // ─── 一括折りたたみ／展開 ───
+
+    #[test]
+    fn collapse_all_groups_includes_files_hidden_by_the_filter() {
+        let mut state = crate::test_support::state_with_hits(&[("a.docx", 2), ("b.xlsx", 1)]);
+        state.result_filename_filter = "a.docx".into();
+        state.refresh_view_order();
+        let rev = state.collapsed_rev;
+        state.collapse_all_groups();
+        let want: HashSet<String> = ["C:/tmp/a.docx", "C:/tmp/b.xlsx"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(state.collapsed, want, "絞り込みで見えない b.xlsx も閉じる");
+        assert_eq!(state.collapsed_rev, rev + 1);
+    }
+
+    #[test]
+    fn expand_all_groups_clears_and_bumps_rev() {
+        let mut state = crate::test_support::state_with_hits(&[("a.docx", 2), ("b.xlsx", 1)]);
+        state.collapse_all_groups();
+        let rev = state.collapsed_rev;
+        state.expand_all_groups();
+        assert!(state.collapsed.is_empty());
+        assert_eq!(state.collapsed_rev, rev + 1);
+    }
+
+    #[test]
+    fn bulk_collapse_and_expand_keep_the_selection() {
+        let mut state = crate::test_support::state_with_hits(&[("a.docx", 2), ("b.xlsx", 1)]);
+        state.selected = Some(1);
+        state.collapse_all_groups();
+        assert_eq!(state.selected, Some(1), "折りたたみで隠れても選択は保持");
+        state.expand_all_groups();
+        assert_eq!(state.selected, Some(1));
+    }
+
+    // ─── min_size_correction（内寸下限の補正判定）───
+
+    const MIN: [f32; 2] = MIN_WINDOW_SIZE;
+
+    fn correct(inner: Option<[f32; 2]>, last: &mut Option<[f32; 2]>) -> Option<[f32; 2]> {
+        min_size_correction(inner, None, None, None, last, MIN)
+    }
+
+    #[test]
+    fn correction_widens_only_the_short_axes() {
+        // 実測の 684×381 は両軸不足
+        assert_eq!(correct(Some([684.0, 381.0]), &mut None), Some(MIN));
+        // 幅だけ不足: 高さは現在値を維持する（広げすぎない）
+        assert_eq!(
+            correct(Some([600.0, 900.0]), &mut None),
+            Some([700.0, 900.0])
+        );
+        // 高さだけ不足: 幅は現在値を維持する
+        assert_eq!(
+            correct(Some([1100.0, 400.0]), &mut None),
+            Some([1100.0, 420.0])
+        );
+    }
+
+    #[test]
+    fn correction_is_none_at_or_above_minimum() {
+        assert_eq!(correct(Some(MIN), &mut None), None);
+        assert_eq!(correct(Some([1100.0, 720.0]), &mut None), None);
+        // DPI 換算の丸め誤差（許容内）は補正しない
+        assert_eq!(correct(Some([699.6, 419.6]), &mut None), None);
+        // 許容の境界ちょうど（min - 0.5）も補正しない。超えたら補正する
+        assert_eq!(correct(Some([699.5, 420.0]), &mut None), None);
+        assert_eq!(
+            correct(Some([699.0, 420.0]), &mut None),
+            Some([700.0, 420.0])
+        );
+    }
+
+    #[test]
+    fn correction_is_skipped_when_minimized_maximized_fullscreen_or_unknown() {
+        let small = Some([100.0, 100.0]);
+        for (min_, max_, full) in [
+            (Some(true), None, None),
+            (None, Some(true), None),
+            (None, None, Some(true)),
+        ] {
+            assert_eq!(
+                min_size_correction(small, min_, max_, full, &mut None, MIN),
+                None
+            );
+        }
+        // 内寸が取得できないときは何もしない
+        assert_eq!(correct(None, &mut None), None);
+        // Some(false) は制限にならない
+        assert_eq!(
+            min_size_correction(small, Some(false), Some(false), Some(false), &mut None, MIN),
+            Some(MIN)
+        );
+    }
+
+    #[test]
+    fn correction_is_not_resent_for_the_same_observed_size() {
+        let mut last = None;
+        assert_eq!(correct(Some([684.0, 381.0]), &mut last), Some(MIN));
+        assert_eq!(last, Some([684.0, 381.0]));
+        // 外部が同じ寸法に縮め続けても再送しない
+        assert_eq!(correct(Some([684.0, 381.0]), &mut last), None);
+        // 観測内寸が変わったら（別の不足寸法）再度補正する
+        assert_eq!(
+            correct(Some([650.0, 381.0]), &mut last),
+            Some([700.0, 420.0])
+        );
+        assert_eq!(last, Some([650.0, 381.0]));
+    }
+
+    #[test]
+    fn correction_hold_is_cleared_when_size_recovers() {
+        let mut last = None;
+        assert_eq!(correct(Some([684.0, 381.0]), &mut last), Some(MIN));
+        // 最小値以上に戻ったら保持をクリアする
+        assert_eq!(correct(Some(MIN), &mut last), None);
+        assert_eq!(last, None);
+        // 同じ不足寸法へ再び縮められたら、また補正する
+        assert_eq!(correct(Some([684.0, 381.0]), &mut last), Some(MIN));
+    }
+
+    #[test]
+    fn correction_hold_survives_minimize_and_unknown_frames() {
+        let mut last = None;
+        assert_eq!(correct(Some([684.0, 381.0]), &mut last), Some(MIN));
+        // 最小化中・内寸不明のフレームでは保持を変えない（復帰後に再送しない）
+        assert_eq!(
+            min_size_correction(Some([684.0, 381.0]), Some(true), None, None, &mut last, MIN),
+            None
+        );
+        assert_eq!(correct(None, &mut last), None);
+        assert_eq!(last, Some([684.0, 381.0]));
+        assert_eq!(correct(Some([684.0, 381.0]), &mut last), None);
+    }
+
+    // ─── 内寸下限の補正（draw_app 入口の配線）───
+
+    /// 直近フレームでルートビューポートへ発行された `InnerSize` コマンドを返す。
+    fn last_inner_size_command(
+        harness: &egui_kittest::Harness<'static, AppState>,
+    ) -> Option<egui::Vec2> {
+        harness
+            .output()
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .and_then(|v| {
+                v.commands.iter().rev().find_map(|c| match c {
+                    egui::ViewportCommand::InnerSize(size) => Some(*size),
+                    _ => None,
+                })
+            })
+    }
+
+    /// ウィンドウマネージャが報告する内寸（`viewport().inner_rect`）を差し替えて 1 フレーム進める。
+    fn step_with_inner_size(
+        harness: &mut egui_kittest::Harness<'static, AppState>,
+        size: egui::Vec2,
+    ) {
+        harness
+            .input_mut()
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .inner_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size));
+        harness.step();
+    }
+
+    #[test]
+    fn app_requests_inner_size_when_window_is_below_minimum() {
+        let mut harness = app_harness(default_window(), AppState::default());
+        harness.run();
+        step_with_inner_size(&mut harness, egui::vec2(684.0, 381.0));
+        assert_eq!(last_inner_size_command(&harness), Some(min_window()));
+    }
+
+    #[test]
+    fn app_does_not_request_inner_size_at_or_above_minimum() {
+        let mut harness = app_harness(default_window(), AppState::default());
+        harness.run();
+        step_with_inner_size(&mut harness, min_window());
+        assert_eq!(last_inner_size_command(&harness), None);
+        step_with_inner_size(&mut harness, default_window());
+        assert_eq!(last_inner_size_command(&harness), None);
+    }
+
+    #[test]
+    fn app_does_not_resend_inner_size_for_the_same_observed_size() {
+        let mut harness = app_harness(default_window(), AppState::default());
+        harness.run();
+        step_with_inner_size(&mut harness, egui::vec2(684.0, 381.0));
+        assert!(last_inner_size_command(&harness).is_some());
+        // 外部が同じ寸法に縮め続けている状況: 2 フレーム目は送らない
+        step_with_inner_size(&mut harness, egui::vec2(684.0, 381.0));
+        assert_eq!(last_inner_size_command(&harness), None);
+    }
+
+    /// 直近フレームでルートビューポートへ発行された `MinInnerSize` コマンドを返す。
+    fn last_min_inner_size_command(
+        harness: &egui_kittest::Harness<'static, AppState>,
+    ) -> Option<egui::Vec2> {
+        harness
+            .output()
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .and_then(|v| {
+                v.commands.iter().rev().find_map(|c| match c {
+                    egui::ViewportCommand::MinInnerSize(size) => Some(*size),
+                    _ => None,
+                })
+            })
+    }
+
+    #[test]
+    fn app_does_not_request_inner_size_while_minimized_or_maximized() {
+        for (minimized, maximized) in [(Some(true), None), (None, Some(true))] {
+            let mut harness = app_harness(default_window(), AppState::default());
+            harness.run();
+            let vp = harness
+                .input_mut()
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap();
+            vp.minimized = minimized;
+            vp.maximized = maximized;
+            step_with_inner_size(&mut harness, egui::vec2(684.0, 381.0));
+            assert_eq!(last_inner_size_command(&harness), None);
+        }
+    }
+
+    #[test]
+    fn app_does_not_request_inner_size_while_fullscreen() {
+        let mut harness = app_harness(default_window(), AppState::default());
+        harness.run();
+        harness
+            .input_mut()
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .fullscreen = Some(true);
+        step_with_inner_size(&mut harness, egui::vec2(684.0, 381.0));
+        assert_eq!(last_inner_size_command(&harness), None);
+    }
+
+    #[test]
+    fn app_skips_inner_size_on_the_frame_where_zoom_changes() {
+        // 倍率が変わったフレームの `viewport().inner_rect` は旧倍率のポイントのまま
+        // （egui context.rs の new_zoom_factor 処理）。単位が混ざるので、そのフレームは
+        // InnerSize を出さず、次のフレームで（まだ不足なら）出す。
+        let mut harness = app_harness(default_window(), AppState::default());
+        harness.run();
+        harness.ctx.set_zoom_factor(2.0);
+        step_with_inner_size(&mut harness, egui::vec2(684.0, 381.0));
+        assert_eq!(last_inner_size_command(&harness), None);
+        harness.step();
+        assert_eq!(last_inner_size_command(&harness), Some(min_window()));
+    }
+
+    fn set_native_ppp(harness: &mut egui_kittest::Harness<'static, AppState>, ppp: f32) {
+        harness
+            .input_mut()
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(ppp);
+    }
+
+    #[test]
+    fn app_resends_min_inner_size_when_native_scale_changes_only() {
+        // winit は MinInnerSize を Physical で保持し DPI 変化で換算し直さない。
+        // モニタ移動（native_pixels_per_point の変化）でも送り直す必要がある。
+        let mut harness = app_harness(default_window(), AppState::default());
+        harness.run();
+        set_native_ppp(&mut harness, 1.5);
+        harness.step();
+        assert_eq!(last_min_inner_size_command(&harness), Some(min_window()));
+        // 同じ値のままなら再送しない
+        set_native_ppp(&mut harness, 1.5);
+        harness.step();
+        assert_eq!(last_min_inner_size_command(&harness), None);
+        // 戻したときも送り直す
+        set_native_ppp(&mut harness, 1.0);
+        harness.step();
+        assert_eq!(last_min_inner_size_command(&harness), Some(min_window()));
+    }
+
+    #[test]
+    fn app_skips_inner_size_on_the_frame_where_native_scale_changes() {
+        let mut harness = app_harness(default_window(), AppState::default());
+        harness.run();
+        set_native_ppp(&mut harness, 1.5);
+        step_with_inner_size(&mut harness, egui::vec2(684.0, 381.0));
+        assert_eq!(last_inner_size_command(&harness), None);
+        harness.step();
+        assert_eq!(last_inner_size_command(&harness), Some(min_window()));
+    }
+
+    #[test]
+    fn app_sends_min_inner_size_when_zoom_changes_only() {
+        let mut harness = app_harness(default_window(), AppState::default());
+        harness.run();
+        // 倍率が変わった次のフレームで OS の下限を送り直す（値はポイント単位の最小寸法）
+        harness.ctx.set_zoom_factor(2.0);
+        harness.step();
+        assert_eq!(last_min_inner_size_command(&harness), Some(min_window()));
+        // 倍率が変わらなければ再送しない
+        harness.step();
+        assert_eq!(last_min_inner_size_command(&harness), None);
+        harness.step();
+        assert_eq!(last_min_inner_size_command(&harness), None);
+        // 戻したときも送り直す
+        harness.ctx.set_zoom_factor(1.0);
+        harness.step();
+        assert_eq!(last_min_inner_size_command(&harness), Some(min_window()));
+    }
+
+    #[test]
+    fn app_sends_min_inner_size_on_the_first_frame() {
+        // 永続化で倍率が復元される場合に備え、初回フレームで必ず 1 回送る
+        let ctx = egui::Context::default();
+        crate::theme::configure_context(&ctx);
+        let mut state = AppState::default();
+        let sent = |out: &egui::FullOutput| {
+            out.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .iter()
+                .any(|c| matches!(c, egui::ViewportCommand::MinInnerSize(s) if *s == min_window()))
+        };
+        // 未適用のテクスチャ差分を持ったまま drop すると二重 panic になるので clear する
+        let mut first = ctx.run_ui(egui::RawInput::default(), |ui| draw_app(ui, &mut state));
+        let (first_sent, _) = (sent(&first), first.textures_delta.clear());
+        let mut second = ctx.run_ui(egui::RawInput::default(), |ui| draw_app(ui, &mut state));
+        let (second_sent, _) = (sent(&second), second.textures_delta.clear());
+        assert!(first_sent);
+        assert!(!second_sent);
+    }
+
+    #[test]
+    fn harness_can_drive_the_app() {
+        let mut harness = app_harness(default_window(), AppState::default());
+        harness.run();
+        assert!(
+            harness.query_by_label(CHIP_ADVANCED).is_some(),
+            "入力部のチップ行のノードが見つからない"
+        );
+    }
+
+    #[test]
+    fn start_search_marks_the_offending_field() {
+        let mut s = AppState::default();
+        s.start_search();
+        assert_eq!(s.input_error, Some(InputErrorField::Folder));
+        let dir = tempfile::tempdir().unwrap();
+        s.form.folder_path = dir.path().to_string_lossy().into_owned();
+        s.start_search();
+        assert_eq!(s.input_error, Some(InputErrorField::Pattern));
+        s.form.folder_path = "\\\\server\\share".into();
+        s.start_search();
+        assert_eq!(s.input_error, Some(InputErrorField::Folder));
+    }
+
+    #[test]
+    fn successful_start_search_clears_the_input_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = AppState::default();
+        s.form.folder_path = dir.path().to_string_lossy().into_owned();
+        s.start_search();
+        assert_eq!(s.input_error, Some(InputErrorField::Pattern));
+        s.form.search_pattern = "x".into();
+        s.start_search();
+        assert_eq!(s.input_error, None);
+        s.search.cancel();
+    }
+
+    #[test]
+    fn editing_the_offending_field_clears_the_error() {
+        let state = AppState {
+            input_error: Some(InputErrorField::Pattern),
+            ..Default::default()
+        };
+        let mut h = app_harness(default_window(), state);
+        h.run();
+        h.get_by_label(PATTERN_FIELD_LABEL).focus();
+        h.run();
+        h.get_by_label(PATTERN_FIELD_LABEL).type_text("x");
+        h.run();
+        assert_eq!(h.state().form.search_pattern, "x", "入力が届いていない");
+        assert_eq!(h.state().input_error, None);
+    }
+
+    #[test]
+    fn editing_the_other_field_keeps_the_error() {
+        let state = AppState {
+            input_error: Some(InputErrorField::Pattern),
+            ..Default::default()
+        };
+        let mut h = app_harness(default_window(), state);
+        h.run();
+        h.get_by_label(FOLDER_FIELD_LABEL).focus();
+        h.run();
+        h.get_by_label(FOLDER_FIELD_LABEL).type_text("x");
+        h.run();
+        assert!(
+            h.state().form.folder_path.ends_with('x'),
+            "入力が届いていない"
+        );
+        assert_eq!(h.state().input_error, Some(InputErrorField::Pattern));
+    }
+
+    #[test]
+    fn done_status_message_has_no_hit_count() {
+        let mut state = state_with_one_excel_hit();
+        // poll_receiver の完了分岐に入る条件（search_done && status が「検索中」で始まる）
+        state.search.status_message = "検索中...".into();
+        state.search.search_done = true;
+        state.search.progress_done = 3;
+        state.search.progress_total = 3;
+        state.search.search_start_time = Some(std::time::Instant::now());
+        state
+            .search
+            .skipped_files
+            .push(("a.xlsx".into(), "壊れている".into()));
+        let mut h = app_harness(default_window(), state);
+        // トーストのアニメーションが再描画を要求し続けるので、`run` でなく 1 フレームだけ進める。
+        h.step();
+        let msg = h.state().search.status_message.clone();
+        let secs = h
+            .state()
+            .search_elapsed_secs
+            .expect("経過秒数が確定している");
+        assert_eq!(
+            msg,
+            format!("検索完了 — 処理 3 / 3 ファイル（{secs:.1} 秒）（エラー 1 件）")
+        );
+        assert!(!msg.contains("件ヒット"), "{msg}");
+        // トーストの文言は kittest から観測できない（アクセシビリティノードを持たない）ため未検証。
+    }
+
+    /// レビュー指摘（Minor, 2026-09-20）: 無効な正規表現でバナーが立った後、
+    /// 検索パターンを空にして再度検索すると、語0個の早期 return
+    /// （`self.form.search_pattern.trim().is_empty()`）が `regex_error` を
+    /// クリアしないまま return していたため、前回のバナーが残っていた。
+    #[test]
+    fn start_search_clears_stale_regex_error_when_pattern_becomes_empty() {
+        let mut state = AppState::default();
+        state.form.folder_path = std::env::temp_dir().to_string_lossy().to_string();
+        state.form.use_regex = true;
+        state.form.search_pattern = "(".to_string(); // 無効な正規表現
+        state.start_search();
+        assert!(
+            state.regex_error.is_some(),
+            "無効な正規表現でバナーが立つはず"
+        );
+
+        state.form.search_pattern = "   ".to_string(); // trim で空 → 早期 return
+        state.start_search();
+        assert!(
+            state.regex_error.is_none(),
+            "前回の「無効な正規表現」バナーが残ってはいけない"
+        );
+    }
+
+    /// 最小ウィンドウで、検索結果の 1 行目が実際に描画されること。
+    ///
+    /// `input_panel::input_panel_fits_its_budget_in_the_minimum_window` は未検索状態しか通らないため、
+    /// 進捗パネルが積まれた**検索後**の状態はこのテストだけが踏む。
+    /// レイアウトの仕組みと寸法の根拠は
+    /// `ARCHITECTURE.md`「ウィンドウ寸法は `app.rs` の定数が単一の真実源」を参照。
+    ///
+    /// ヘッダー行の有無では検出できない。結果領域が潰れてもヘッダーは描かれるため。
+    /// egui_table はビューポートに入る行だけを構築するので、行の AccessKit
+    /// ノードが在るかどうかが「実際に見えているか」の直接の観測になる。
+    ///
+    /// 比較相手はステータスバー（下部パネル）の上端であって画面下端ではない。
+    /// 画面下端と比べると、行がステータスバーの裏に完全に隠れていても通ってしまう。
+    /// 実測ではこの 2 つの差がそのまま成否を分けており、egui_table が行を出す条件
+    /// そのものを見ていることになる（閾値の実数は上記 ARCHITECTURE.md 側にある）。
+    ///
+    /// 上に積まれるものが伸びる経路 2 つ（正規表現エラー帯・ドリルダウン中の表示）を組み合わせて
+    /// 4 通り踏む。スキップ一覧はポップオーバー（Area）でレイアウトを押さないので、軸に入れない
+    /// （`results_toolbar::tests::skipped_popover_does_not_move_the_first_row` が固定する）。
+    #[test]
+    fn first_result_row_is_rendered_in_the_minimum_window() {
+        for regex_error in [false, true] {
+            for drilldown in [false, true] {
+                let mut state = state_with_one_excel_hit();
+                if drilldown {
+                    state.drilldown_files = vec![PathBuf::from("C:/tmp/sub/book.xlsx")];
+                }
+                state.regex_error = regex_error.then(|| "x".to_owned());
+                // ステータスバーのラベル文字列。既定値は非空なのでノードを引ける。
+                let status = state.search.status_message.clone();
+                let case = format!("正規表現エラー帯 {regex_error} / ドリルダウン中 {drilldown}");
+                let mut harness = app_harness(min_window(), state);
+                harness.run();
+
+                assert!(
+                    harness.query_by_label(CHIP_ADVANCED).is_some(),
+                    "最小ウィンドウで入力部のチップ行が消えている（{case}）"
+                );
+                let Some(row) = harness
+                    .query_by_label(EXCEL_HIT_CELL_LABEL)
+                    .map(|n| n.rect())
+                else {
+                    panic!(
+                        "最小ウィンドウ {:?} で結果テーブルの 1 行目が構築されていない（{case}）",
+                        min_window()
+                    );
+                };
+                let status_top = harness.get_by_label(&status).rect().top();
+                assert!(
+                    row.bottom() <= status_top,
+                    "結果テーブルの 1 行目がステータスバーに隠れている\
+                     （行下端 {}, ステータスバー上端 {status_top}, {case}）",
+                    row.bottom()
+                );
+            }
+        }
+    }
+
+    /// 「処理中: &lt;ファイル&gt;」ラベルは `TextStyle::Small` を使うべきだが `.size(11.0)` を
+    /// 直書きしていた（`theme.rs` U-1「Small を 11→12.5pt に」の統一からすり抜けていた）。
+    /// 期待値はリテラルではなく実際の `Small` スタイル設定から引く
+    /// （リテラルで固定すると、U-1 が将来 Small の値を動かしたときに今回と
+    /// 同じ「サイズ直書きがすり抜ける」事故を再現するだけになる）。
+    #[test]
+    fn processing_file_label_uses_small_text_style_size() {
+        let mut state = AppState::default();
+        state.search.set_searching_for_test(true);
+        state.search.progress_total = 10;
+        state.search.progress_done = 3;
+        state.search.current_file = "sample.docx".to_owned();
+
+        let mut harness = app_harness(default_window(), state);
+        // is_running() 中は毎フレーム request_repaint_after を積むため
+        // （app.rs 561-564）、run() は収束せず max_steps 超過で panic する。
+        // 固定回数（レイアウトの収束に必要な最小値ではなく安全側の値）だけ進める。
+        harness.run_steps(3);
+        let rendered_height = harness.get_by_label("処理中: sample.docx").rect().height();
+
+        let small_font_id = harness
+            .ctx
+            .global_style()
+            .text_styles
+            .get(&egui::TextStyle::Small)
+            .expect("TextStyle::Small が未設定")
+            .clone();
+        let expected_height = harness.ctx.fonts_mut(|f| f.row_height(&small_font_id));
+
+        assert!(
+            (rendered_height - expected_height).abs() < 1.0,
+            "処理中ラベルの高さ {rendered_height} が TextStyle::Small の行高 {expected_height} \
+             と一致しない（.size() の直書きが残っている疑い）"
+        );
+    }
+
+    /// CRITICAL回帰（詳細: `ARCHITECTURE.md` DP-UI-4）。件数テキストが **アクセシブル
+    /// ロール `Label`** のノードとして存在することだけを固定する（描画位置そのものは
+    /// 見ていない）。egui `progress_bar.rs` は `.text()` 使用時に
+    /// `WidgetInfo::labeled(WidgetType::ProgressIndicator, ...)` を発行しロールが
+    /// `ProgressIndicator` に変わるため、`.text()` へ戻すとこのロールでの検索が
+    /// `None` になり検出できる。
+    #[test]
+    fn progress_count_label_has_the_plain_label_role_not_progress_indicator() {
+        let mut state = AppState::default();
+        state.search.set_searching_for_test(true);
+        state.search.progress_total = 10;
+        state.search.progress_done = 3;
+
+        let mut harness = app_harness(default_window(), state);
+        harness.run_steps(3);
+
+        let expected = "3 / 10 ファイル  (0 件ヒット)";
+        assert!(
+            harness
+                .query_by_role_and_label(egui::accesskit::Role::Label, expected)
+                .is_some(),
+            "件数 '{expected}' が Label ロールのノードとして見つからない \
+             （ProgressBar の .text() に戻っている可能性がある）"
+        );
+    }
+
+    /// 最小ウィンドウで検索実行中（`progress_total > 0`）のとき、進捗バー＋件数ラベル＋
+    /// キャンセルボタンの行が横に収まること。
+    ///
+    /// 件数ラベルをバーから分離した際にバー幅を 300→160px（`PROGRESS_BAR_WIDTH`）へ
+    /// 縮めたが、他の最小ウィンドウ系テストは検索完了後の状態
+    /// （`state_with_one_excel_hit` = `search_done`、`progress_total` は 0 のまま）しか
+    /// 踏んでおらず、検索中の3要素が並ぶ行の横幅は固定されていなかった。
+    #[test]
+    fn progress_row_fits_in_the_minimum_window_while_searching() {
+        let mut state = AppState::default();
+        state.search.set_searching_for_test(true);
+        // 桁数を現実的な最大まで振る。桁数が少ないと 300px 時代の余裕にそのまま収まって
+        // しまい、160px への変更を守るテストとして機能しない。
+        state.search.progress_total = 999_999;
+        state.search.progress_done = 123_456;
+        state.search.results = (0..99_999)
+            .map(|i| office_grep::result::MatchResult {
+                file_path: format!("f{i}.docx"),
+                file_name: format!("f{i}.docx"),
+                sheet_or_section: "本文".to_owned(),
+                location: String::new(),
+                item_type: office_grep::result::ItemType::Paragraph,
+                highlighted: "hit".to_owned(),
+                full_value: "hit".to_owned(),
+                matched_terms: Vec::new(),
+            })
+            .collect();
+
+        let mut harness = app_harness(min_window(), state);
+        harness.run_steps(3);
+
+        // キャンセルは右寄せの唯一の部品で、その右端は常にパネルの右端になる（恒真）。
+        // 左の最後の要素（件数ラベル）がキャンセルと重ならないことを測る。
+        let count = harness.get_by_label_contains("ファイル  (").rect();
+        let cancel = harness.get_by_label("  キャンセル (Esc)  ").rect();
+        assert!(
+            count.right() <= cancel.left(),
+            "検索中の進捗行で件数ラベルの右端 {} がキャンセルボタンの左端 {} に食い込む",
+            count.right(),
+            cancel.left()
+        );
+        assert!(cancel.right() <= min_window().x);
+    }
+
+    /// 結果テーブルの既定列幅が、そのヘッダー文字を収めきれるかを実測で検証する。
+    ///
+    /// ヘッダーは `ui.button()` 描画なので左右の button_padding を伴い、
+    /// ソート中の列にはさらにインジケータ（" ▼"）が付く。目測や
+    /// 「全角 1 文字 = フォントサイズ px」という概算では取りこぼすため、
+    /// 本番と同一のフォント（NotoSansJP）とテキストスタイルで galley を実測する。
+    #[test]
+    fn default_column_widths_fit_their_headers() {
+        let ctx = egui::Context::default();
+        crate::theme::configure_fonts_and_text_styles(&ctx);
+
+        // 折り返しで幅が過小に出ないよう、十分広い画面を与える
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(4000.0, 2000.0),
+            )),
+            ..Default::default()
+        };
+
+        // 実際の Button ウィジェットを組み立てて実測する。padding も
+        // フォントメトリクスも egui 自身に計算させるのが最も忠実。
+        // フォントアトラスが温まるまで 1 パスでは値が安定しないことがあるため 2 パス回す。
+        let mut measured: Vec<(&str, f32, f32)> = Vec::new();
+        // egui 0.36: FullOutput を drop 時に textures_delta 未処理のまま捨てると panic するため
+        // （epaint の Debug ビルド保護)、テスト用の使い捨て実行でも明示的に clear する。
+        for _ in 0..2 {
+            measured.clear();
+            let mut output = ctx.run_ui(input.clone(), |ui| {
+                // 一覧とグループの両方の列定義を検証する（グループのヘッダーは強調文字だが、
+                // 並べ替えボタンと同じ寸法で測れば十分に保守的）。
+                let list = crate::results_view::LIST_COLUMNS
+                    .iter()
+                    .map(|(_, n, w)| (*n, *w));
+                let grouped = crate::results_view::GROUPED_COLUMNS.iter().copied();
+                for (name, width) in list.chain(grouped) {
+                    // ソート中の列にはインジケータが付く
+                    let rect = ui.button(format!("{name} ▼")).rect;
+                    measured.push((name, width, rect.width()));
+                }
+            });
+            output.textures_delta.clear();
+        }
+
+        // 最初の 1 件で止めず、全列の不足をまとめて報告する
+        let shortfalls: Vec<String> = measured
+            .iter()
+            .filter(|(_, width, needed)| width < needed)
+            .map(|(name, width, needed)| {
+                format!("列「{name}」: 既定幅 {width}px < 必要 {needed:.1}px")
+            })
+            .collect();
+        assert!(
+            shortfalls.is_empty(),
+            "ヘッダー文字が収まらない列がある:\n  {}",
+            shortfalls.join("\n  ")
+        );
+    }
+
+    /// 既定列幅の合計が、既定ウィンドウから詳細ペインを引いた幅に収まること。
+    ///
+    /// 既定サイズ（1100）では詳細ペイン（300）が出るので、結果表示に使えるのは 800。
+    /// 比較対象はウィンドウの外寸なので、CentralPanel の内側余白と縦スクロールバーの
+    /// 幅は差し引いていない（＝ここを通っても数 px の横スクロールは起こり得る）。
+    /// 厳密化するとフォント・スタイル既定値の変化で列幅の見直しを迫られるため、
+    /// 「明らかにはみ出す変更」を止める下限のガードとして意図的にこの粒度に留める。
+    #[test]
+    fn default_column_widths_fit_the_default_window() {
+        let total: f32 = crate::results_view::LIST_COLUMNS
+            .iter()
+            .map(|(_, _, w)| w)
+            .sum();
+        let width = DEFAULT_WINDOW_SIZE[0] - crate::detail_pane::DETAIL_PANE_WIDTH;
+        assert!(total < width, "既定列幅の合計 {total}px >= {width}px");
+    }
+
+    /// 条件を読み込むと、入力エラーの枠が解除される（D14）。
+    #[test]
+    fn apply_session_clears_the_input_error() {
+        let mut state = AppState {
+            input_error: Some(InputErrorField::Folder),
+            ..Default::default()
+        };
+        state.apply_session(FormState::default());
+        assert_eq!(state.input_error, None);
+    }
+
+    /// use_regex=true で保存されたセッションを apply_session で復元したとき、
+    /// distinguish_width が true に強制補正されることを確認する。
+    #[test]
+    fn apply_session_corrects_distinguish_width_when_use_regex_true() {
+        let mut state = AppState::default();
+        let data = FormState {
+            use_regex: true,
+            distinguish_width: false,
+            ..Default::default()
+        };
+        state.apply_session(data);
+        assert!(
+            state.form.distinguish_width,
+            "use_regex=true のとき distinguish_width は true に補正されること"
+        );
+    }
+
+    /// use_regex=false の場合は distinguish_width を補正しないことを確認する。
+    #[test]
+    fn apply_session_does_not_correct_distinguish_width_when_use_regex_false() {
+        let mut state = AppState::default();
+        let data = FormState {
+            use_regex: false,
+            distinguish_width: false,
+            ..Default::default()
+        };
+        state.apply_session(data);
+        assert!(
+            !state.form.distinguish_width,
+            "use_regex=false のとき distinguish_width はそのまま false であること"
+        );
+    }
+
+    // ── S-10: max_search_threads を CPU 数でクランプ ──────────────────────
+
+    /// S-10-1: JSON 経由で過大な max_search_threads が渡されたとき、
+    /// apply_session() が CPU 数以下にクランプすることを確認する。
+    #[test]
+    fn apply_session_clamps_max_search_threads_to_cpu_count() {
+        let cpu_max = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(8);
+        let mut state = AppState::default();
+        let data = FormState {
+            max_search_threads: cpu_max * 100,
+            ..Default::default()
+        };
+        state.apply_session(data);
+        assert!(
+            state.form.max_search_threads <= cpu_max,
+            "クランプ後のスレッド数({})は CPU 数({})以下であること",
+            state.form.max_search_threads,
+            cpu_max
+        );
+        assert_eq!(
+            state.form.max_search_threads, cpu_max,
+            "クランプ後はちょうど CPU 数上限になること"
+        );
+    }
+
+    /// 表示定義の並びが `ResultColumn::ALL` と一致すること。
+    ///
+    /// `cell_ui` は `col_nr`（`LIST_COLUMNS` 上の位置）を `ResultColumn::from_index`
+    /// （`ALL` 上の位置）で解決する。両者がずれると、列見出しと中身が食い違ったまま
+    /// コンパイルも通り、テストも他に落ちるものが無い。
+    #[test]
+    fn result_columns_match_enum_order() {
+        let displayed: Vec<ResultColumn> = crate::results_view::LIST_COLUMNS
+            .iter()
+            .map(|(c, _, _)| *c)
+            .collect();
+        assert_eq!(displayed, ResultColumn::ALL.to_vec());
+    }
+
+    fn make_result(file_name: &str, sheet: &str, loc: &str) -> office_grep::result::MatchResult {
+        office_grep::result::MatchResult {
+            file_path: format!("C:/tmp/{}", file_name),
+            file_name: file_name.to_owned(),
+            sheet_or_section: sheet.to_owned(),
+            location: loc.to_owned(),
+            item_type: office_grep::result::ItemType::Cell,
+            highlighted: format!("hit {}", loc),
+            full_value: format!("hit {}", loc),
+            matched_terms: Vec::new(),
+        }
+    }
+
+    /// 表示順キャッシュは描画に依存せず更新されること。
+    ///
+    /// 以前はこの計算が `show_results_table()` の中にあったため、
+    /// 結果テーブルを描画しないフレームでは `save_results_dialog()` /
+    /// 「保存 (N 件)」が空のキャッシュを読んで 0 件の CSV を書き得た。
+    #[test]
+    fn refresh_view_order_updates_cache_without_drawing() {
+        let mut state = AppState::default();
+        state.search.results = vec![
+            make_result("b.xlsx", "Sheet1", "A1"),
+            make_result("a.xlsx", "Sheet1", "A2"),
+        ];
+
+        state.refresh_view_order();
+
+        assert_eq!(
+            state.cached_filtered_indices.len(),
+            2,
+            "描画を経ずに絞り込み結果が構築されること: {:?}",
+            state.cached_filtered_indices
+        );
+        assert_eq!(
+            state.cached_drilldown_files.len(),
+            2,
+            "ドリルダウン対象も同時に構築されること"
+        );
+    }
+
+    /// 絞り込み文字列も描画を経ずに反映されること。
+    #[test]
+    fn refresh_view_order_applies_filename_filter() {
+        let mut state = AppState::default();
+        state.search.results = vec![
+            make_result("report.xlsx", "Sheet1", "A1"),
+            make_result("notes.docx", "Sheet1", "A2"),
+        ];
+        state.result_filename_filter = "report".to_string();
+
+        state.refresh_view_order();
+
+        assert_eq!(state.cached_filtered_indices, vec![0]);
+    }
+
+    /// S-10-2: usize::MAX を渡しても apply_session() がクランプして正常値になること。
+    #[test]
+    fn apply_session_clamps_usize_max_threads_to_cpu_count() {
+        let cpu_max = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(8);
+        let mut state = AppState::default();
+        let data = FormState {
+            max_search_threads: usize::MAX,
+            ..Default::default()
+        };
+        state.apply_session(data);
+        assert_eq!(
+            state.form.max_search_threads, cpu_max,
+            "usize::MAX も apply_session() により CPU 数上限にクランプされること"
+        );
+    }
+
+    /// S-10-3: 0（自動）は apply_session() でクランプされずそのまま保持されること
+    /// （0 = CPU 数自動の意味）。
+    #[test]
+    fn apply_session_does_not_clamp_zero_threads() {
+        let mut state = AppState::default();
+        let data = FormState {
+            max_search_threads: 0,
+            ..Default::default()
+        };
+        state.apply_session(data);
+        assert_eq!(
+            state.form.max_search_threads, 0,
+            "0 は apply_session() でクランプされずそのまま保持されること"
+        );
+    }
+
+    // ── クリック可能セルの sense 回帰テスト ──────────────────────────────
+    //
+    // 場所列は `Label` に `sense` が無く `clicked()` が恒久的に false という
+    // バグが実装以来ずっと存在していた（ツールチップだけが「クリックでコピー」と
+    // 表示され続けていた）。ノードの存在だけを見ても検出できない（sense が無い
+    // Label でも AccessKit ノードは生成される）ため、振る舞いを直接観測する。
+
+    /// 場所列のクリックでセル番地がコピーされること。
+    ///
+    /// ノードの存在だけを見ても意味がない。sense が無い Label でも
+    /// AccessKit ノードは生成されるため、元のバグ（clicked() が恒久的に false）は
+    /// 振る舞いを直接観測しないと捕まえられない。
+    ///
+    /// クリック後は `run()` ではなく `step()` を 1 回だけ呼ぶ。`run()` は
+    /// リペイント要求が収まるまでフレームを進め続けるため、`clicked()` が
+    /// true になる「離す」フレームの直後にもう1フレーム進んでしまい、
+    /// クリップボードコマンドのような単発の platform_output が
+    /// 次のフレームの出力で上書きされて消える（実測で確認済み）。
+    /// `click()` が積む3イベント（hover/press/release）は `step()` 1回の
+    /// 内部ループで処理され切るため、`step()` 1回で「離す」フレームの
+    /// 出力がそのまま残る。
+    #[test]
+    fn location_cell_click_copies_cell_address() {
+        let mut harness = app_harness(default_window(), state_with_one_excel_hit());
+        harness.run();
+
+        harness.get_by_label(EXCEL_HIT_CELL_LABEL).click();
+        harness.step();
+
+        let copied = harness
+            .output()
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|c| match c {
+                egui::OutputCommand::CopyText(s) => Some(s.clone()),
+                _ => None,
+            });
+        assert_eq!(
+            copied.as_deref(),
+            Some("Sheet1!A1"),
+            "場所列のクリックでコピーコマンドが発行されていない"
+        );
+    }
+
+    /// 結果 1 件（file_name は searcher と同じ相対パス形式）だけを積んだ AppState。
+    fn state_with_hit(file_path: &str, file_name: &str, sheet: &str, location: &str) -> AppState {
+        let mut state = AppState::default();
+        state.search.search_done = true;
+        state.search.results.push(office_grep::result::MatchResult {
+            file_path: file_path.to_owned(),
+            file_name: file_name.to_owned(),
+            sheet_or_section: sheet.to_owned(),
+            location: location.to_owned(),
+            item_type: office_grep::result::ItemType::Paragraph,
+            highlighted: "hit".to_owned(),
+            full_value: "hit".to_owned(),
+            matched_terms: Vec::new(),
+        });
+        state
+    }
+
+    /// Excel 以外（docx）の場所クリックで `ファイル名 区分 場所` がコピーされること。
+    #[test]
+    fn location_cell_click_copies_file_section_location_for_docx() {
+        let state = state_with_hit(
+            "C:/tmp/sub/基本設計.docx",
+            "sub\\基本設計.docx",
+            "本文",
+            "脚注",
+        );
+        let mut harness = app_harness(default_window(), state);
+        harness.run();
+
+        harness.get_by_label("本文 脚注").click();
+        harness.step();
+
+        assert_eq!(
+            copied_text(&harness).as_deref(),
+            Some("sub\\基本設計.docx 本文 脚注")
+        );
+    }
+
+    /// 場所が空の行（PDF）でも、場所列の表示（`ページ3`）を押して `ファイル名 区分` がコピーされること。
+    #[test]
+    fn location_cell_click_copies_file_and_section_when_location_is_empty() {
+        let state = state_with_hit("C:/tmp/sub/手順書.pdf", "sub\\手順書.pdf", "ページ3", "");
+        let mut harness = app_harness(default_window(), state);
+        harness.run();
+
+        harness.get_by_label("ページ3").click();
+        harness.step();
+
+        assert_eq!(
+            copied_text(&harness).as_deref(),
+            Some("sub\\手順書.pdf ページ3")
+        );
+    }
+
+    /// 場所の表示ラベルが空（区分も場所も空）の行は `コピー` を出し、押すと `ファイル名` がコピーされること。
+    /// 列の作り直し（`location_label` 表示）で、旧テストが通っていた `コピー` 経路を通らなくなったため追加。
+    #[test]
+    fn location_cell_shows_copy_label_when_location_label_is_empty() {
+        let state = state_with_hit("C:/tmp/sub/手順書.pdf", "sub\\手順書.pdf", "", "");
+        let mut harness = app_harness(default_window(), state);
+        harness.run();
+
+        harness.get_by_label("コピー").click();
+        harness.step();
+
+        assert_eq!(copied_text(&harness).as_deref(), Some("sub\\手順書.pdf"));
+    }
+
+    /// ファイル名列が Tab フォーカスを取れること。
+    /// 既定がグループ表示のため、ここで見ているのは見出し行のファイル名。一覧のセルは
+    /// `results_view::tests::list_folder_and_file_name_cells_are_focusable` が受け持つ。
+    /// selectable(true) に戻すと select_sense から FOCUSABLE が外れるため落ちる。
+    #[test]
+    fn file_name_cell_is_focusable() {
+        let mut harness = app_harness(default_window(), state_with_one_excel_hit());
+        harness.run();
+
+        harness.get_by_label("book.xlsx").focus();
+        harness.run();
+
+        assert!(
+            harness.get_by_label("book.xlsx").is_focused(),
+            "ファイル名列がフォーカスを取れない（キーボードでファイルを開けない）"
+        );
+    }
+
+    /// フォルダ列がフォーカスを取れること。
+    ///
+    /// フォルダ列のラベルは `file_path` ではなく `file_name` の親パスから
+    /// 導出される（`cell_ui` 参照）。`searcher.rs` は `file_name` を検索
+    /// ルートからの相対パスへ上書きするため、フィクスチャの `file_name` も
+    /// ディレクトリを含む "sub\book.xlsx" にしてある（実運用の値に合わせた
+    /// 形）。このためフォルダ列には 一覧では "sub"、見出し行では "sub\" が表示される。
+    /// 既定がグループ表示のため、ここで見ているのは見出し行のフォルダ。一覧のセルは
+    /// `results_view::tests::list_folder_and_file_name_cells_are_focusable` が受け持つ。
+    #[test]
+    fn folder_cell_is_focusable() {
+        let mut harness = app_harness(default_window(), state_with_one_excel_hit());
+        harness.run();
+
+        harness.get_by_label("sub\\").focus();
+        harness.run();
+
+        assert!(
+            harness.get_by_label("sub\\").is_focused(),
+            "フォルダ列がフォーカスを取れない"
+        );
+    }
+
+    fn hits(pairs: &[(&str, usize)]) -> Vec<(String, usize)> {
+        pairs.iter().map(|(t, n)| (t.to_string(), *n)).collect()
+    }
+
+    /// `term_hits` が空（語が 1 つ以下）なら何も足さない。
+    #[test]
+    fn term_hits_note_is_none_when_empty() {
+        assert!(term_hits_note(&[], false).is_none());
+    }
+
+    /// 0 件の語があれば `⚠ ヒットなし N 語`（警告色フラグ立て）。内訳は語一覧順の `語: N 件`。
+    #[test]
+    fn term_hits_note_reports_missing_terms_with_breakdown() {
+        let note = term_hits_note(&hits(&[("apple", 3), ("zzz", 0), ("yyy", 0)]), false).unwrap();
+        assert_eq!(note.text, "⚠ ヒットなし 2 語");
+        assert!(note.has_missing);
+        assert_eq!(
+            note.tooltip,
+            "apple: 3 件
+zzz: 0 件
+yyy: 0 件"
+        );
+    }
+
+    /// 全語ヒットなら `✔ 全 N 語ヒット`（警告色ではない）。
+    #[test]
+    fn term_hits_note_reports_all_terms_hit() {
+        let note = term_hits_note(&hits(&[("a", 1), ("b", 2)]), false).unwrap();
+        assert_eq!(note.text, "✔ 全 2 語ヒット");
+        assert!(!note.has_missing);
+    }
+
+    /// キャンセルされた検索では末尾に `（中断）` が付く（両パターンとも）。
+    #[test]
+    fn term_hits_note_marks_cancelled_search() {
+        let missing = term_hits_note(&hits(&[("a", 1), ("b", 0)]), true).unwrap();
+        assert_eq!(missing.text, "⚠ ヒットなし 1 語（中断）");
+        let all = term_hits_note(&hits(&[("a", 1), ("b", 2)]), true).unwrap();
+        assert_eq!(all.text, "✔ 全 2 語ヒット（中断）");
+    }
+
+    /// キャンセル時のみ、ツールチップ先頭に中断の説明 1 行が内訳行の前に付く。
+    #[test]
+    fn term_hits_note_cancelled_tooltip_starts_with_interruption_line() {
+        let h = hits(&[("a", 1), ("b", 0)]);
+        let cancelled = term_hits_note(&h, true).unwrap();
+        assert_eq!(
+            cancelled.tooltip,
+            "検索を中断したため、中断時点の件数です
+a: 1 件
+b: 0 件"
+        );
+        let normal = term_hits_note(&h, false).unwrap();
+        assert_eq!(
+            normal.tooltip,
+            "a: 1 件
+b: 0 件"
+        );
+    }
+
+    /// P6: 検索中に入力欄で Enter を押しても、検索を二重に起動しない。
+    /// `start_search` は古い cancel_flag を立てずに差し替えるため、二重起動すると
+    /// 前の検索スレッドが走り続ける（`search_controller.rs:156`）。
+    #[test]
+    fn enter_in_pattern_field_does_not_restart_a_running_search() {
+        let mut state = AppState::default();
+        state.search.set_searching_for_test(true);
+        state.search.status_message = "検索中".to_owned();
+        let mut h = crate::test_support::app_harness(crate::test_support::default_window(), state);
+        // 検索中はスピナーが再描画を要求し続けるため、run() ではなく固定回数だけ進める
+        h.run_steps(3);
+        h.get_by_label(PATTERN_FIELD_LABEL).focus();
+        h.run_steps(2);
+        assert!(h.get_by_label(PATTERN_FIELD_LABEL).is_focused());
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        assert_eq!(h.state().search.status_message, "検索中");
+    }
+
+    #[test]
+    fn enter_in_pattern_field_starts_search_when_idle() {
+        let mut h = crate::test_support::app_harness(
+            crate::test_support::default_window(),
+            AppState::default(),
+        );
+        h.run();
+        h.get_by_label(PATTERN_FIELD_LABEL).focus();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert!(h.state().search.status_message.starts_with('⚠'));
+    }
+
+    /// フォルダ欄もラベルと結ばれていて、kittest から欄として取れる。
+    #[test]
+    fn folder_field_is_labelled() {
+        let mut h = crate::test_support::app_harness(
+            crate::test_support::default_window(),
+            AppState::default(),
+        );
+        h.run();
+        h.get_by_label(FOLDER_FIELD_LABEL).focus();
+        h.run();
+        assert!(h.get_by_label(FOLDER_FIELD_LABEL).is_focused());
+    }
+
+    /// P1: ドリルダウンは対象を絞って**すぐに**再検索する（ツールチップどおり）。
+    #[test]
+    fn drilldown_starts_search_immediately() {
+        // tempdir はフォルダの存在チェックを通すためだけ。ドリルダウン対象（C:/tmp/a.txt）は存在しないので、
+        // 検索スレッドはすぐ Error と Done を返す。ここは poll しないので開始直後の状態を確かめられる。
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::test_support::state_with_hits(&[("a.txt", 1)]);
+        state.form.folder_path = dir.path().to_string_lossy().into_owned();
+        state.form.search_pattern = "hit".to_owned();
+        state.refresh_view_order();
+        state.start_drilldown_search();
+        assert_eq!(state.drilldown_files.len(), 1);
+        assert!(state.search.is_running());
+        state.search.cancel();
+    }
+
+    /// P1 の配線: 結果ツールバーの「この N ファイルで再検索」を押すと、その場で再検索が始まる。
+    #[test]
+    fn drilldown_button_starts_search_immediately() {
+        // tempdir はフォルダの存在チェックを通すためだけ。ドリルダウン対象（C:/tmp/a.txt）は存在しないので、検索はすぐ Error と Done を返す。
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::test_support::state_with_hits(&[("a.txt", 1)]);
+        state.form.folder_path = dir.path().to_string_lossy().into_owned();
+        state.form.search_pattern = "hit".to_owned();
+        let mut h = crate::test_support::app_harness(crate::test_support::default_window(), state);
+        h.run();
+        h.get_by_label_contains("ファイルで再検索").click();
+        // クリックを処理したフレームの直後に確かめる（poll はフレーム先頭なので、Done を受け取る前）。
+        // 2 フレーム以上進めると、対象が存在せず即 Done を返す検索が終わってしまい不安定になる。
+        h.step();
+        assert_eq!(h.state().drilldown_files.len(), 1);
+        assert!(h.state().search.is_running());
+        h.state_mut().search.cancel();
+    }
+
+    // ─── 最小ウィンドウの受け入れテスト（spec §5 の 1・3）───
+
+    /// ステータスバーの上端より上に下端がある行ラベルの数。
+    fn visible_rows(h: &egui_kittest::Harness<'static, AppState>, labels: &[String]) -> usize {
+        let status_top = h
+            .get_by_label(&h.state().search.status_message)
+            .rect()
+            .top();
+        labels
+            .iter()
+            .filter(|l| {
+                h.query_by_label(l)
+                    .is_some_and(|n| n.rect().bottom() <= status_top)
+            })
+            .count()
+    }
+
+    fn hit_labels() -> Vec<String> {
+        (1..=20).map(|g| format!("本文 {g}")).collect()
+    }
+
+    /// 正規表現エラー帯・ドリルダウン中・「ℹ 正規表現」を同時に出す（入力部とツールバーの最悪ケース）。
+    fn apply_min_window_stress(state: &mut AppState) {
+        state.regex_error = Some("x".to_owned());
+        state.drilldown_files = vec![PathBuf::from("C:/tmp/sub/book.xlsx")];
+        state.form.use_regex = true;
+    }
+
+    #[test]
+    fn min_window_list_view_shows_enough_hit_rows() {
+        for stress in [false, true] {
+            let names: Vec<String> = (1..=20).map(|i| format!("f{i}.docx")).collect();
+            let files: Vec<(&str, usize)> = names.iter().map(|n| (n.as_str(), 1)).collect();
+            let mut state = crate::test_support::state_with_hits(&files);
+            state.view_mode = ViewMode::List;
+            if stress {
+                apply_min_window_stress(&mut state);
+            }
+            let mut h = app_harness(min_window(), state);
+            h.run();
+            let n = visible_rows(&h, &hit_labels());
+            let need = if stress { 7 } else { 8 };
+            assert!(
+                n >= need,
+                "一覧で見えるヒット行 {n} < {need}（stress {stress}）"
+            );
+            assert_eq!(visible_rows(&h, &["本文 1".to_owned()]), 1, "1 行目");
+        }
+    }
+
+    /// Task 8 からの持ち越し: 該当箇所が長くても、見出し行の右寄せ「N 件」が
+    /// 横スクロールなしで（ウィンドウ内に）見える。
+    #[test]
+    fn min_window_grouped_view_keeps_the_count_visible_with_long_matches() {
+        let mut state = crate::test_support::state_with_hits(&[("f1.docx", 20)]);
+        let long = "あ".repeat(500);
+        for r in &mut state.search.results {
+            r.highlighted = format!("{}{long}", r.highlighted);
+            r.full_value = r.highlighted.clone();
+        }
+        let mut h = app_harness(min_window(), state);
+        h.run();
+        // ツールバーの「20 件」(上) ではなく、見出し行の方（テーブルの中）を引く。
+        let head = h.get_by_label("f1.docx").rect();
+        let counts: Vec<egui::Rect> = h
+            .query_all_by_label("20 件")
+            .map(|n| n.rect())
+            .filter(|r| r.top() >= head.top() - 1.0 && r.bottom() <= head.bottom() + 1.0)
+            .collect();
+        assert_eq!(counts.len(), 1, "見出し行の「20 件」が引けない: {counts:?}");
+        assert!(
+            counts[0].right() <= min_window().x,
+            "見出し行の「20 件」の右端 {} がウィンドウ幅 {} の外",
+            counts[0].right(),
+            min_window().x
+        );
+    }
+
+    /// 右へスクロールしても、見出し行の「N 件」は表示領域の右端に留まる
+    /// （行の矩形の右端に置くと、スクロール量に応じて動いてしまう）。
+    #[test]
+    fn min_window_grouped_view_keeps_the_count_visible_when_scrolled_right() {
+        let mut state = crate::test_support::state_with_hits(&[("f1.docx", 20)]);
+        let long = "あ".repeat(500);
+        for r in &mut state.search.results {
+            r.highlighted = format!("{}{long}", r.highlighted);
+            r.full_value = r.highlighted.clone();
+        }
+        let mut h = app_harness(min_window(), state);
+        h.run();
+        h.input_mut()
+            .events
+            .push(egui::Event::PointerMoved(egui::pos2(350.0, 250.0)));
+        h.input_mut().events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(-1500.0, 0.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Default::default(),
+        });
+        h.step();
+        h.run_steps(30);
+        let row1 = h.get_by_label_contains("本文 1あ").rect();
+        assert!(row1.left() < 0.0, "横スクロールできていない（行 {row1:?}）");
+        let head = h.get_by_label("f1.docx").rect();
+        let counts: Vec<egui::Rect> = h
+            .query_all_by_label("20 件")
+            .map(|n| n.rect())
+            .filter(|r| r.top() >= head.top() - 1.0 && r.bottom() <= head.bottom() + 1.0)
+            .collect();
+        assert_eq!(counts.len(), 1, "見出し行の「20 件」が引けない: {counts:?}");
+        assert!(
+            counts[0].right() <= min_window().x && counts[0].left() >= 0.0,
+            "スクロール後の「20 件」が表示領域の外: {:?}",
+            counts[0]
+        );
+    }
+
+    #[test]
+    fn min_window_grouped_view_shows_header_and_seven_hits() {
+        for stress in [false, true] {
+            let mut state = crate::test_support::state_with_hits(&[("f1.docx", 20)]);
+            if stress {
+                apply_min_window_stress(&mut state);
+            }
+            let mut h = app_harness(min_window(), state);
+            h.run();
+            assert_eq!(
+                visible_rows(&h, &["f1.docx".to_owned()]),
+                1,
+                "見出し行（stress {stress}）"
+            );
+            let n = visible_rows(&h, &hit_labels());
+            assert!(
+                n >= 7,
+                "グループ表示で見えるヒット行 {n} < 7（stress {stress}）"
+            );
+        }
+    }
+}

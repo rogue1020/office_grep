@@ -1,0 +1,443 @@
+use quick_xml::events::{BytesEnd, BytesStart};
+use regex::Regex;
+use std::collections::HashSet;
+use std::path::Path;
+
+use crate::criteria::SearchCriteria;
+use crate::result::{ItemType, MatchResult};
+use crate::xml_util::{XmlParseHandler, run_xml_loop};
+
+use super::{attr_str, col_to_label, push_if_match, style_name};
+
+pub fn search_ods_file(
+    path: &Path,
+    criteria: &SearchCriteria,
+    pattern: &Regex,
+) -> Result<Vec<MatchResult>, String> {
+    super::search_odf_file("ODS", path, criteria, |content, _styles, strike| {
+        parse_ods_xml(content, criteria, pattern, strike)
+    })
+}
+
+// 状態遷移:
+// <table>              → table_depth++, 最外のとき sheet_name/table_row/hidden_col_ranges/col_counter を初期化
+//                        display="false" 属性で sheet_hidden を設定
+//   <table-column>     → (on_empty) 列の非表示範囲を hidden_col_ranges に記録
+//   <table-row>        → table_row++, table_col=0, visibility 属性で row_hidden を設定
+//   <table-cell>/<covered-table-cell>
+//                      → table_col++, cell_col_repeated を記録, cell_depth++
+//                        非表示条件 (sheet/row/col) を cell_hidden に反映
+//     <annotation>     → annotation_depth++, inner の位置情報（col/row/sheet）を記憶
+//     <p>（annotation 内）
+//                      → inner_p_depth==0 のとき inner_buf.clear() してから inner_p_depth++
+//     <p>（セル内）    → outer_p_depth==0 のとき outer_buf.clear() してから outer_p_depth++
+//     <span>           → strike_styles に一致したとき strike_depth++
+//     text             → annotation 内なら inner_buf、セル内なら outer_buf に蓄積
+//     </p>（annotation 内）
+//                      → inner_p_depth--, 0 のとき push_if_match（Comment）
+//     </p>（セル内）   → outer_p_depth--, 0 のとき push_if_match（Cell）
+//   </table-cell>      → cell_depth--, number-columns-repeated 分 table_col を進める
+//   </annotation>      → annotation_depth--
+// </table>             → table_depth--
+struct OdsXmlHandler<'a> {
+    criteria: &'a SearchCriteria,
+    pattern: &'a Regex,
+    strike_styles: &'a HashSet<String>,
+
+    sheet_name: String,
+    table_depth: u32,
+    table_row: usize,
+    table_col: usize,
+    cell_col_repeated: usize,
+    cell_depth: u32,
+    annotation_depth: u32,
+
+    // 非表示フィルタリング
+    sheet_hidden: bool,
+    row_hidden: bool,
+    cell_hidden: bool,
+    hidden_col_ranges: Vec<(usize, usize)>, // (min, max) 1-indexed
+    col_counter: usize,
+
+    outer_p_depth: u32,
+    outer_buf: String,
+
+    inner_p_depth: u32,
+    inner_buf: String,
+    inner_col: usize,
+    inner_row: usize,
+    inner_sheet: String,
+
+    strike_depth: u32,
+
+    results: Vec<MatchResult>,
+}
+
+impl<'a> OdsXmlHandler<'a> {
+    fn new(
+        criteria: &'a SearchCriteria,
+        pattern: &'a Regex,
+        strike_styles: &'a HashSet<String>,
+    ) -> Self {
+        Self {
+            criteria,
+            pattern,
+            strike_styles,
+            sheet_name: String::new(),
+            table_depth: 0,
+            table_row: 0,
+            table_col: 0,
+            cell_col_repeated: 1,
+            cell_depth: 0,
+            annotation_depth: 0,
+            sheet_hidden: false,
+            row_hidden: false,
+            cell_hidden: false,
+            hidden_col_ranges: Vec::new(),
+            col_counter: 0,
+            outer_p_depth: 0,
+            outer_buf: String::new(),
+            inner_p_depth: 0,
+            inner_buf: String::new(),
+            inner_col: 0,
+            inner_row: 0,
+            inner_sheet: String::new(),
+            strike_depth: 0,
+            results: Vec::new(),
+        }
+    }
+}
+
+impl XmlParseHandler for OdsXmlHandler<'_> {
+    fn on_start(&mut self, e: &BytesStart<'_>) {
+        match e.local_name().as_ref() {
+            // --- シート境界: 最外のとき各カウンターを初期化 ---
+            "table" => {
+                if self.table_depth == 0 {
+                    self.sheet_name = String::new();
+                    self.table_row = 0;
+                    self.hidden_col_ranges.clear();
+                    self.col_counter = 0;
+                    self.sheet_hidden = false;
+                    for attr in e.attributes().flatten() {
+                        match attr.key.local_name().as_ref() {
+                            "name" => {
+                                self.sheet_name = attr_str(&attr.value);
+                            }
+                            "display" => {
+                                self.sheet_hidden = attr_str(&attr.value) == "false";
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                self.table_depth += 1;
+            }
+            // --- 行境界: 非表示属性を row_hidden に反映 ---
+            "table-row" if self.table_depth > 0 => {
+                self.table_row += 1;
+                self.table_col = 0;
+                self.row_hidden = e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.local_name().as_ref() == "visibility")
+                    .map(|a| {
+                        let v = attr_str(&a.value);
+                        v == "collapse" || v == "filter"
+                    })
+                    .unwrap_or(false);
+            }
+            // --- セル境界: 非表示判定を cell_hidden に反映 ---
+            "table-cell" | "covered-table-cell" if self.table_depth > 0 => {
+                self.table_col += 1;
+                self.cell_col_repeated = e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.local_name().as_ref() == "number-columns-repeated")
+                    .and_then(|a| attr_str(&a.value).parse::<usize>().ok())
+                    .unwrap_or(1);
+                self.cell_depth += 1;
+                self.cell_hidden = self.criteria.exclude_hidden
+                    && (self.sheet_hidden
+                        || self.row_hidden
+                        || self
+                            .hidden_col_ranges
+                            .iter()
+                            .any(|&(min, max)| self.table_col >= min && self.table_col <= max));
+            }
+            // --- コメント境界: inner の位置情報を確定 ---
+            "annotation" if self.cell_depth > 0 => {
+                self.annotation_depth += 1;
+                self.inner_col = self.table_col;
+                self.inner_row = self.table_row;
+                self.inner_sheet = self.sheet_name.clone();
+            }
+            // --- 段落開始: annotation 内は inner、セル内は outer ---
+            "p" => {
+                if self.annotation_depth > 0 {
+                    if self.inner_p_depth == 0 {
+                        self.inner_buf.clear();
+                    }
+                    self.inner_p_depth += 1;
+                } else if self.cell_depth > 0 {
+                    if self.outer_p_depth == 0 {
+                        self.outer_buf.clear();
+                    }
+                    self.outer_p_depth += 1;
+                }
+            }
+            // --- 取り消し線スパン検出 ---
+            "span"
+                if self.criteria.skip_strikethrough
+                    && self.strike_styles.contains(&style_name(e)) =>
+            {
+                self.strike_depth += 1;
+            }
+            _ => {}
+        }
+    }
+
+    fn on_empty(&mut self, e: &BytesStart<'_>) {
+        match e.local_name().as_ref() {
+            // --- 非表示列の記録（ヘッダー行より前に出現）---
+            "table-column" if self.table_depth > 0 && self.table_row == 0 => {
+                let mut repeated = 1usize;
+                let mut hidden = false;
+                for attr in e.attributes().flatten() {
+                    match attr.key.local_name().as_ref() {
+                        "number-columns-repeated" => {
+                            repeated = attr_str(&attr.value).parse().unwrap_or(1);
+                        }
+                        "visibility" => {
+                            let v = attr_str(&attr.value);
+                            hidden = v == "collapse" || v == "filter";
+                        }
+                        _ => {}
+                    }
+                }
+                if hidden {
+                    self.hidden_col_ranges
+                        .push((self.col_counter + 1, self.col_counter + repeated));
+                }
+                self.col_counter += repeated;
+            }
+            "s" if (self.outer_p_depth > 0 || self.inner_p_depth > 0) && self.strike_depth == 0 => {
+                let count = e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.local_name().as_ref() == "c")
+                    .and_then(|a| attr_str(&a.value).parse::<usize>().ok())
+                    .unwrap_or(1);
+                let target = if self.annotation_depth > 0 {
+                    &mut self.inner_buf
+                } else {
+                    &mut self.outer_buf
+                };
+                target.extend(std::iter::repeat_n(' ', count));
+            }
+            "tab"
+                if (self.outer_p_depth > 0 || self.inner_p_depth > 0) && self.strike_depth == 0 =>
+            {
+                if self.annotation_depth > 0 {
+                    self.inner_buf.push('\t');
+                } else {
+                    self.outer_buf.push('\t');
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_text(&mut self, text: &str) {
+        if self.strike_depth > 0 {
+            // skip
+        } else if self.annotation_depth > 0 && self.inner_p_depth > 0 {
+            self.inner_buf.push_str(text);
+        } else if self.outer_p_depth > 0 {
+            self.outer_buf.push_str(text);
+        }
+    }
+
+    fn on_end(&mut self, e: &BytesEnd<'_>) {
+        match e.local_name().as_ref() {
+            "table" if self.table_depth > 0 => {
+                self.table_depth -= 1;
+            }
+            "table-cell" | "covered-table-cell" if self.cell_depth > 0 => {
+                self.cell_depth -= 1;
+                self.table_col += self.cell_col_repeated - 1;
+                self.cell_col_repeated = 1;
+            }
+            "annotation" if self.annotation_depth > 0 => self.annotation_depth -= 1,
+            "p" => {
+                if self.annotation_depth > 0 && self.inner_p_depth > 0 {
+                    self.inner_p_depth -= 1;
+                    if self.inner_p_depth == 0 && !self.cell_hidden {
+                        let loc = format!("{}{}", col_to_label(self.inner_col), self.inner_row);
+                        push_if_match(
+                            &mut self.results,
+                            &self.inner_buf,
+                            self.pattern,
+                            self.criteria,
+                            self.inner_sheet.clone(),
+                            ItemType::Comment,
+                            loc,
+                        );
+                    }
+                } else if self.outer_p_depth > 0 {
+                    self.outer_p_depth -= 1;
+                    if self.outer_p_depth == 0 && !self.cell_hidden {
+                        let loc = format!("{}{}", col_to_label(self.table_col), self.table_row);
+                        push_if_match(
+                            &mut self.results,
+                            &self.outer_buf,
+                            self.pattern,
+                            self.criteria,
+                            self.sheet_name.clone(),
+                            ItemType::Cell,
+                            loc,
+                        );
+                    }
+                }
+            }
+            "span" if self.strike_depth > 0 => self.strike_depth -= 1,
+            _ => {}
+        }
+    }
+}
+
+pub(crate) fn parse_ods_xml(
+    xml: &str,
+    criteria: &SearchCriteria,
+    pattern: &Regex,
+    strike_styles: &HashSet<String>,
+) -> Vec<MatchResult> {
+    let mut handler = OdsXmlHandler::new(criteria, pattern, strike_styles);
+    run_xml_loop(xml, &mut handler);
+    handler.results
+}
+
+pub(crate) struct OdsParser;
+
+impl crate::parser_registry::FileSearcher for OdsParser {
+    fn extensions(&self) -> &[&'static str] {
+        &["ods"]
+    }
+    fn format(&self) -> crate::file_format::FileFormat {
+        crate::file_format::FileFormat::Excel
+    }
+    fn search(
+        &self,
+        path: &std::path::Path,
+        criteria: &crate::criteria::SearchCriteria,
+        pattern: &regex::Regex,
+    ) -> Result<Vec<crate::result::MatchResult>, String> {
+        search_ods_file(path, criteria, pattern)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::criteria::SearchCriteria;
+    use crate::matcher::build_pattern;
+    use crate::result::ItemType;
+
+    fn make_criteria() -> SearchCriteria {
+        SearchCriteria {
+            ..Default::default()
+        }
+    }
+
+    const SAMPLE_XML: &str = r#"<?xml version="1.0"?>
+<office:document-content
+  xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+  xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+  xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+  <office:body>
+    <office:spreadsheet>
+      <table:table table:name="Sheet1">
+        <table:table-row>
+          <table:table-cell><text:p>Alpha</text:p></table:table-cell>
+          <table:table-cell><text:p>Beta</text:p></table:table-cell>
+        </table:table-row>
+        <table:table-row>
+          <table:table-cell>
+            <text:p>WithComment</text:p>
+            <office:annotation><text:p>AnnotationText</text:p></office:annotation>
+          </table:table-cell>
+        </table:table-row>
+      </table:table>
+      <table:table table:name="Sheet2">
+        <table:table-row>
+          <table:table-cell><text:p>Sheet2Cell</text:p></table:table-cell>
+        </table:table-row>
+      </table:table>
+    </office:spreadsheet>
+  </office:body>
+</office:document-content>"#;
+
+    #[test]
+    fn ods_cell_matched() {
+        let criteria = make_criteria();
+        let pattern = build_pattern("Alpha", false, false, false).unwrap();
+        let results = parse_ods_xml(SAMPLE_XML, &criteria, &pattern, &Default::default());
+        assert!(
+            results.iter().any(|r| r.sheet_or_section == "Sheet1"
+                && r.item_type == ItemType::Cell
+                && r.location == "A1"),
+            "Sheet1!A1 がヒットするはず: {:?}",
+            results
+        );
+    }
+
+    #[test]
+    fn ods_annotation_matched() {
+        let criteria = make_criteria();
+        let pattern = build_pattern("Annotation", false, false, false).unwrap();
+        let results = parse_ods_xml(SAMPLE_XML, &criteria, &pattern, &Default::default());
+        assert!(
+            results.iter().any(|r| r.item_type == ItemType::Comment),
+            "コメントがヒットするはず: {:?}",
+            results
+        );
+    }
+
+    #[test]
+    fn ods_second_sheet_matched() {
+        let criteria = make_criteria();
+        let pattern = build_pattern("Sheet2Cell", false, false, false).unwrap();
+        let results = parse_ods_xml(SAMPLE_XML, &criteria, &pattern, &Default::default());
+        assert!(
+            results.iter().any(|r| r.sheet_or_section == "Sheet2"),
+            "Sheet2 がヒットするはず: {:?}",
+            results
+        );
+    }
+
+    #[test]
+    fn ods_entity_ref_kept_in_cell_text() {
+        // XML 実体参照（&amp;）がセルテキストから欠落しないこと。
+        let xml = r#"<?xml version="1.0"?>
+<office:document-content
+  xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+  xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+  xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+  <office:body><office:spreadsheet>
+    <table:table table:name="Sheet1">
+      <table:table-row>
+        <table:table-cell><text:p>R&amp;D Division</text:p></table:table-cell>
+      </table:table-row>
+    </table:table>
+  </office:spreadsheet></office:body>
+</office:document-content>"#;
+        let criteria = make_criteria();
+        let pattern = build_pattern("R&D", false, false, false).unwrap();
+        let results = parse_ods_xml(xml, &criteria, &pattern, &Default::default());
+        assert!(
+            results.iter().any(|r| r.full_value.contains("R&D")),
+            "実体参照 &amp; が復元され R&D がヒットするはず: {:?}",
+            results
+        );
+    }
+}

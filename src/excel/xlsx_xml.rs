@@ -1,0 +1,2594 @@
+use quick_xml::Reader;
+use quick_xml::XmlVersion;
+use quick_xml::events::{BytesEnd, BytesStart, Event};
+use std::collections::HashSet;
+
+use crate::xml_util::{
+    RunFilter, TextBuffer, WmlRunState, XmlParseHandler, collect_tag_texts, dml_is_strike,
+    run_xml_loop, wml_is_on,
+};
+
+struct ExtractHfTextHandler<'a> {
+    tag: &'a str,
+    inside: bool,
+    buf: String,
+}
+
+impl XmlParseHandler for ExtractHfTextHandler<'_> {
+    fn on_start(&mut self, e: &BytesStart<'_>) {
+        if e.local_name().as_ref() == self.tag {
+            self.inside = true;
+        }
+    }
+    fn on_empty(&mut self, e: &BytesStart<'_>) {
+        self.on_start(e);
+    }
+    fn on_text(&mut self, text: &str) {
+        if self.inside {
+            self.buf.push_str(text);
+        }
+    }
+    fn on_end(&mut self, e: &BytesEnd<'_>) {
+        if e.local_name().as_ref() == self.tag {
+            self.inside = false;
+        }
+    }
+}
+
+/// ヘッダー/フッター XML タグから文字列を取得
+pub fn extract_hf_text(xml: &str, tag: &str) -> Option<String> {
+    let mut handler = ExtractHfTextHandler {
+        tag,
+        inside: false,
+        buf: String::new(),
+    };
+    run_xml_loop(xml, &mut handler);
+    if handler.buf.is_empty() {
+        None
+    } else {
+        Some(handler.buf)
+    }
+}
+
+/// 表示形式の書式文字列（`numFmt` の `formatCode`）が日付・時刻を表すか。
+///
+/// 最初の区画（`;` より前）に、年月日時分秒の記号 `y` `m` `d` `h` `s` があれば日付・時刻とする。
+/// 引用符の中・`\` の次・`_` と `*` の次の文字・`[…]` の中（色・条件・ロケール）は書式記号ではない。
+/// `[h]` `[mm]` などの経過時間は日付ではない。
+pub fn is_date_format_code(code: &str) -> bool {
+    let mut chars = code.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            ';' => return false,
+            '"' => {
+                for q in chars.by_ref() {
+                    if q == '"' {
+                        break;
+                    }
+                }
+            }
+            '\\' | '_' | '*' => {
+                chars.next();
+            }
+            '[' => {
+                let inner: String = chars.by_ref().take_while(|&b| b != ']').collect();
+                let lower = inner.to_ascii_lowercase();
+                let mut letters = lower.chars();
+                if let Some(first) = letters.next()
+                    && matches!(first, 'h' | 'm' | 's')
+                    && letters.all(|l| l == first)
+                {
+                    return false;
+                }
+            }
+            _ if matches!(c.to_ascii_lowercase(), 'y' | 'm' | 'd' | 'h' | 's') => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// workbook.xml の `workbookPr/@date1904`（日付のシリアル値が 1904 年基準か）。
+pub fn parse_date1904(xml: &str) -> bool {
+    let mut reader = Reader::from_str(xml);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e))
+                if e.local_name().as_ref() == "workbookPr" =>
+            {
+                // xsd:boolean なので "1" と "true" が真
+                return e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.local_name().as_ref() == "date1904")
+                    .is_some_and(|a| matches!(attr_str(&a).as_str(), "1" | "true"));
+            }
+            Ok(Event::Eof) | Err(_) => return false,
+            _ => {}
+        }
+    }
+}
+
+/// styles.xml の `cellXfs` のうち、日付・時刻の表示形式を持つ xf の番号の集合。
+///
+/// `numFmt` 要素を書かずに番号だけで参照できる組み込み書式（ISO/IEC 29500-1 numFmt の一覧）
+/// のうち日付・時刻は、全言語共通の 14〜22・45・47 と、ja-JP / zh-TW / zh-CN / ko-KR の
+/// 27〜36・50〜58（いずれの言語でも日付・時刻）。46 `[h]:mm:ss` は経過時間なので含めない。
+/// `numFmt` で書式文字列が明示された番号は、組み込みの意味より明示を優先する。
+pub fn parse_date_xf_indices(xml: &str) -> HashSet<u32> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut explicit: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
+    let mut xf_formats: Vec<u32> = Vec::new();
+    // numFmt は numFmts の中だけ（dxfs の差分書式の numFmt は番号の意味を変えない）、
+    // xf は cellXfs の中だけを数える。空要素の <numFmts/> <cellXfs/> は中身を持たない
+    let (mut in_numfmts, mut in_cellxfs) = (false, false);
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) if e.local_name().as_ref() == "numFmts" => in_numfmts = true,
+            Ok(Event::Start(e)) if e.local_name().as_ref() == "cellXfs" => in_cellxfs = true,
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => match e.local_name().as_ref() {
+                "numFmt" if in_numfmts => {
+                    let (mut id, mut code) = (None, String::new());
+                    for attr in e.attributes().flatten() {
+                        match attr.key.local_name().as_ref() {
+                            "numFmtId" => id = attr_str(&attr).parse::<u32>().ok(),
+                            "formatCode" => code = attr_str(&attr),
+                            _ => {}
+                        }
+                    }
+                    if let Some(id) = id {
+                        explicit.insert(id, is_date_format_code(&code));
+                    }
+                }
+                "xf" if in_cellxfs => {
+                    let id = e
+                        .attributes()
+                        .flatten()
+                        .find(|a| a.key.local_name().as_ref() == "numFmtId")
+                        .and_then(|a| attr_str(&a).parse::<u32>().ok())
+                        .unwrap_or(0);
+                    xf_formats.push(id);
+                }
+                _ => {}
+            },
+            Ok(Event::End(e)) => match e.local_name().as_ref() {
+                "numFmts" => in_numfmts = false,
+                "cellXfs" => in_cellxfs = false,
+                _ => {}
+            },
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    xf_formats
+        .into_iter()
+        .enumerate()
+        .filter(|&(_, id)| {
+            explicit.get(&id).copied().unwrap_or(matches!(
+                id,
+                14..=22 | 27..=36 | 45 | 47 | 50..=58
+            ))
+        })
+        .map(|(i, _)| i as u32)
+        .collect()
+}
+
+/// ヘッダー/フッターの区画（ISO/IEC 29500-1 evenHeader の `&L` / `&C` / `&R`）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HfSection {
+    Left,
+    Center,
+    Right,
+}
+
+/// ヘッダー/フッターの生文字列を区画ごとの表示テキストに分ける。
+///
+/// 区画マーカーが無い文字列は中央とみなす。戻り値は左・中央・右の順で、空の区画は含めない。
+pub fn split_hf_sections(raw: &str) -> Vec<(HfSection, String)> {
+    let mut texts = [String::new(), String::new(), String::new()];
+    let mut current = 1; // 中央
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '&' {
+            texts[current].push(c);
+            continue;
+        }
+        match chars.peek().copied() {
+            Some('L') => current = 0,
+            Some('C') => current = 1,
+            Some('R') => current = 2,
+            // `&&` は文字の `&`
+            Some('&') => texts[current].push('&'),
+            // ページ番号の加減（`&P+1`）
+            Some(op @ ('+' | '-')) => texts[current].push(op),
+            // 印刷時に値が入るフィールド。Excel のヘッダー編集画面の表記に倣う
+            Some(f @ ('P' | 'N' | 'D' | 'T' | 'Z' | 'F' | 'A' | 'G')) => {
+                texts[current].push_str(match f {
+                    'P' => "&[ページ番号]",
+                    'N' => "&[総ページ数]",
+                    'D' => "&[日付]",
+                    'T' => "&[時刻]",
+                    'Z' => "&[パス]",
+                    'F' => "&[ファイル名]",
+                    'A' => "&[シート名]",
+                    _ => "&[図]",
+                });
+            }
+            // 装飾の切り替え（太字・斜体・下線・二重下線・取り消し線・上付き・下付き・輪郭・影）
+            Some('B' | 'I' | 'U' | 'E' | 'S' | 'X' | 'Y' | 'O' | 'H') => {}
+            // &"フォント名,種類"
+            Some('"') => {
+                chars.next();
+                for q in chars.by_ref() {
+                    if q == '"' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            // &フォントサイズ（ポイント）
+            Some(d) if d.is_ascii_digit() => {
+                while chars.next_if(char::is_ascii_digit).is_some() {}
+                continue;
+            }
+            Some('K') => {
+                chars.next();
+                skip_hf_color(&mut chars);
+                continue;
+            }
+            _ => {
+                texts[current].push(c);
+                continue;
+            }
+        }
+        chars.next();
+    }
+    [HfSection::Left, HfSection::Center, HfSection::Right]
+        .into_iter()
+        .zip(texts)
+        .filter(|(_, t)| !t.is_empty())
+        .collect()
+}
+
+/// `&K` に続く色指定を読み飛ばす。RGB は `RRGGBB`、テーマ色は `TT±NN`。
+/// テーマ色は仕様上 `TTSNN` の 5 文字だが、`&K01+000` のように明度を 3 桁で
+/// 書くファイルにも備えて、符号の後の数字は 3 桁まで読む（実ファイルでは未確認）。
+fn skip_hf_color(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    let ahead: Vec<char> = chars.clone().take(3).collect();
+    if ahead.len() == 3 && matches!(ahead[2], '+' | '-') {
+        for _ in 0..3 {
+            chars.next();
+        }
+        for _ in 0..3 {
+            if chars.next_if(char::is_ascii_digit).is_none() {
+                break;
+            }
+        }
+    } else {
+        for _ in 0..6 {
+            if chars.next_if(char::is_ascii_hexdigit).is_none() {
+                break;
+            }
+        }
+    }
+}
+
+// ─── ふりがな（`<rPh>`）の扱い ────────────────────────────────────
+//
+// `<si>` と `<is>` は同じ CT_Rst 型で、本文（`<t>` / `<r><t>`）の後に
+// ふりがな `<rPh sb=".." eb=".."><t>ケイヒ</t></rPh>` と `<phoneticPr/>` を持てる。
+// ふりがなも本文と同じ `<t>` を使うため、素朴に `<t>` を拾うと本文と連結され
+// 「経費」＋「ケイヒ」→ "経費ケイヒ" になる。**これは除外する。**
+//   - `full_value` / `highlighted` は UI・CSV に出るため、表示テキストが壊れる
+//   - 基底文字列と読みをまたぐ誤マッチが起きる（"経費ケイヒ" に対する "費ケ" 等）
+//   - ふりがなは IME 変換時の自動生成で、編集されない限り本文の著述内容ではない
+//   - 読み側の再現率は失っても本文でヒットするため回復可能。誤マッチは回復不能
+//   - calamine の xlsx リーダーも `is_phonetic_text` フラグで `<rPh>` 配下の `<t>` を
+//     除外している（`calamine/src/xlsx/mod.rs`）。本プロジェクトが .xls で使う BIFF
+//     リーダーは別実装だが、ふりがなを含む ExtRst ブロックを読み飛ばすため
+//     （`calamine/src/xls.rs`）、結果として .xls 側とも挙動が揃う
+//   - 採らなかった選択肢: ふりがなを別 `ItemType` として出す（コメント等と同じ形）。
+//     本文を汚さず読み側の再現率も保てるが、需要が観測されておらず `<rPh>` の
+//     実ファイル出力形式も未検証のため現時点では採らない
+//
+// 実装上の注意: 「`<rPh>` 配下にいる」フラグは **Start イベントでしか立てない**。
+// 各ハンドラーの `on_empty` は Start と同じ処理に転送する（`<strike/>` 等の空要素を
+// 拾うため）ので、空要素 `<rPh/>` でフラグを立てると `</rPh>` が来ずに
+// 立ちっぱなしになり、以降の本文が丸ごと落ちる。
+// `<f t="shared" si="N"/>` と同じ罠（`ParseCellFormulasHandler::on_empty` 参照）。
+// 回帰テスト: `parse_shared_strings_empty_phonetic_element_keeps_base_text` /
+// `inline_string_empty_phonetic_element_keeps_base_text`
+
+/// `parse_shared_strings` 用ハンドラー
+struct ParseSharedStringsHandler {
+    filter: RunFilter,
+    strings: Vec<String>,
+    in_si: bool,
+    run: WmlRunState,
+    current: String,
+    /// `<rPh>`（ふりがな）配下にいるか（上の「ふりがな（`<rPh>`）の扱い」参照）
+    in_rph: bool,
+}
+
+impl ParseSharedStringsHandler {
+    /// Start / Empty 共通処理。
+    ///
+    /// `<rPh>` のフラグ立てだけはここに含めない（空要素で立ててはいけないため）。
+    fn handle_start(&mut self, e: &BytesStart<'_>) {
+        match e.local_name().as_ref() {
+            "si" => {
+                self.in_si = true;
+                self.current.clear();
+                self.run = WmlRunState::new(self.filter);
+                self.in_rph = false;
+            }
+            _ => {
+                self.run.on_start(e, self.in_si && !self.in_rph);
+            }
+        }
+    }
+}
+
+impl XmlParseHandler for ParseSharedStringsHandler {
+    fn on_start(&mut self, e: &BytesStart<'_>) {
+        if e.local_name().as_ref() == "rPh" {
+            self.in_rph = true;
+        }
+        self.handle_start(e);
+    }
+    fn on_empty(&mut self, e: &BytesStart<'_>) {
+        // 空要素 `<rPh/>` では in_rph を立てない（立てると以降の本文が落ちる）
+        self.handle_start(e);
+    }
+    fn on_text(&mut self, text: &str) {
+        if self.run.in_t {
+            self.run.on_text(text);
+        }
+    }
+    fn on_end(&mut self, e: &BytesEnd<'_>) {
+        match e.local_name().as_ref() {
+            "si" => {
+                self.strings.push(self.current.clone());
+                self.in_si = false;
+                self.in_rph = false;
+            }
+            "rPh" => {
+                self.in_rph = false;
+            }
+            _ => {
+                // `WmlRunState::on_end` は `"t"` で `in_t` に関係なく Some を返すため、
+                // 呼んだうえで `in_rph` のときだけ結果を捨てる
+                // （`on_start` 側のゲートが将来緩んでも取りこぼさないため）
+                let text = self.run.on_end(e);
+                if !self.in_rph
+                    && let Some(t) = text
+                {
+                    self.current.push_str(&t);
+                }
+            }
+        }
+    }
+}
+
+/// sharedStrings.xml を解析して文字列テーブルを返す
+/// skip_strikethrough=true のとき <strike/> を持つ run のテキストを除外する
+/// ふりがな（`<rPh>`）配下のテキストは除外する（理由: 上の解説ブロック）
+pub fn parse_shared_strings(xml: &str, skip_strikethrough: bool) -> Vec<String> {
+    let filter = RunFilter {
+        skip_strikethrough,
+        exclude_hidden: false,
+    };
+    let mut handler = ParseSharedStringsHandler {
+        filter,
+        strings: Vec::new(),
+        in_si: false,
+        run: WmlRunState::new(filter),
+        current: String::new(),
+        in_rph: false,
+    };
+    run_xml_loop(xml, &mut handler);
+    handler.strings
+}
+
+/// workbook.xml からシート名と rId のマッピングを返す
+pub fn parse_workbook_sheets(xml: &str) -> Vec<(String, String, String)> {
+    // returns vec of (sheet_name, r:id, state)
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut sheets = Vec::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Empty(e)) | Ok(Event::Start(e)) if e.local_name().as_ref() == "sheet" => {
+                let mut name = String::new();
+                let mut rid = String::new();
+                let mut state = String::new();
+                for attr in e.attributes().flatten() {
+                    let key = attr.key.local_name();
+                    let val = attr
+                        .normalized_value(XmlVersion::Implicit1_0)
+                        .unwrap_or_default()
+                        .to_string();
+                    match key.as_ref() {
+                        "name" => name = val,
+                        "id" => rid = val, // r:id → local name = "id"
+                        "state" => state = val,
+                        _ => {}
+                    }
+                }
+                if !name.is_empty() {
+                    sheets.push((name, rid, state));
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+    }
+    sheets
+}
+
+/// セル参照文字列（例: "B3", "AA12"）から列番号（1始まり）を返す
+pub fn col_str_to_num(cell_ref: &str) -> u32 {
+    let mut num = 0u32;
+    for c in cell_ref.chars() {
+        if c.is_ascii_alphabetic() {
+            num = num * 26 + (c.to_ascii_uppercase() as u32 - b'A' as u32 + 1);
+        } else {
+            break;
+        }
+    }
+    num
+}
+
+// 状態遷移:
+// <col>          → 非表示列の範囲を hidden_col_mins に記録
+// <row>          → current_row を更新、hidden=1 のとき hidden_rows に追加
+// <c>            → cell_ref/cell_type/cell_style を記録、is_cell_in_hidden_col を更新
+//                  in_c=true, value_buf/is_buf をクリア、WmlRunState をリセット
+//   <v>          → in_v=true, value_buf.clear()
+//   text          → in_v のとき value_buf、run.in_t のとき run に蓄積
+//   </v>         → in_v=false, セル値を確定:
+//                  t="s" → 共有文字列インデックスを shared_strings で解決
+//                  t="str"/"inlineStr" → value_buf をそのまま使用
+//                  t="n"/""（数値。"" は既定値 n）→ 格納値をそのまま使用
+//                  t="b"/"e"/"d" → スキップ
+//   <rPh>        → in_rph=true（Start のみ。空要素 `<rPh/>` では立てない）
+//   <r>/<t> 等  → in_c かつ非 in_rph のとき WmlRunState に委譲（inlineStr の run 収集）
+//   </t>         → run 単位のテキストが確定し is_buf に追記（取り消し線 run は除外）
+//                  ふりがな（in_rph）配下のテキストは捨てる
+//   </rPh>       → in_rph=false
+// </c>           → in_c=false, in_rph=false,
+//                  t="inlineStr" かつ is_buf が空でなければ results に push
+// ※ 非表示行/列・取り消し線スタイルはセル確定時に skip 判定する
+// ※ inlineStr を run ごとでなくセル単位で push するのは sharedStrings（`</si>` で連結）と
+//    粒度を揃えるため。揃っていないと run をまたぐ語が格納方式次第でヒットしなくなる。
+/// セル単位のスキップ判定に必要な状態。
+///
+/// `parse_sheet_cells_with_dates`（セル値）と `parse_cell_formulas`（数式）は、
+/// 収集する中身は違うが「どのセルを飛ばすか」の判断材料は完全に同じ。
+/// `<col>` / `<row>` / `<c>` の解釈とスキップ条件をここに集約する。
+struct CellContext<'a> {
+    exclude_hidden: bool,
+    strike_xf_indices: &'a HashSet<u32>,
+    hidden_rows: HashSet<u32>,
+    hidden_col_mins: Vec<(u32, u32)>, // (min, max) for hidden cols
+    current_row: u32,
+    cell_ref: String,
+    cell_type: String,
+    cell_style: u32, // s 属性値（スタイルインデックス）
+    is_cell_in_hidden_col: bool,
+}
+
+impl<'a> CellContext<'a> {
+    fn new(exclude_hidden: bool, strike_xf_indices: &'a HashSet<u32>) -> Self {
+        Self {
+            exclude_hidden,
+            strike_xf_indices,
+            hidden_rows: HashSet::new(),
+            hidden_col_mins: Vec::new(),
+            current_row: 0,
+            cell_ref: String::new(),
+            cell_type: String::new(),
+            cell_style: u32::MAX,
+            is_cell_in_hidden_col: false,
+        }
+    }
+
+    /// `<col>` / `<row>` / `<c>` を解釈する。処理したときだけ `true` を返す。
+    ///
+    /// 呼び出し側は `true` かつ `<c>` のとき、自身の収集バッファをリセットする。
+    /// `<c>` 以外の要素（`<v>` / `<t>` / `<f>`）は各ハンドラーの責務なので触らない。
+    ///
+    /// **不変条件: `false` を返す経路では自身の状態を一切変更しない。**
+    /// `ParseCellFormulasHandler::on_empty` はシート内のあらゆる空要素を
+    /// この関数に通すため（対象要素のリストを持たせないための設計）、
+    /// 対象外の要素が状態を書き換えないことが正しさの前提になっている。
+    fn handle_start(&mut self, e: &BytesStart<'_>) -> bool {
+        match e.local_name().as_ref() {
+            "col" => {
+                let mut hidden = false;
+                let mut min = 0u32;
+                let mut max = 0u32;
+                for attr in e.attributes().flatten() {
+                    match attr.key.local_name().as_ref() {
+                        "hidden" => {
+                            let v = attr_str(&attr);
+                            hidden = v == "1" || v.eq_ignore_ascii_case("true");
+                        }
+                        "min" => min = attr_str(&attr).parse().unwrap_or(0),
+                        "max" => max = attr_str(&attr).parse().unwrap_or(0),
+                        _ => {}
+                    }
+                }
+                if hidden {
+                    self.hidden_col_mins.push((min, max));
+                }
+                true
+            }
+            "row" => {
+                let mut row_num = 0u32;
+                let mut hidden = false;
+                for attr in e.attributes().flatten() {
+                    match attr.key.local_name().as_ref() {
+                        "r" => row_num = attr_str(&attr).parse().unwrap_or(0),
+                        "hidden" => {
+                            let v = attr_str(&attr);
+                            hidden = v == "1" || v.eq_ignore_ascii_case("true");
+                        }
+                        _ => {}
+                    }
+                }
+                self.current_row = row_num;
+                if hidden {
+                    self.hidden_rows.insert(row_num);
+                }
+                true
+            }
+            "c" => {
+                self.cell_ref.clear();
+                self.cell_type.clear();
+                self.cell_style = u32::MAX;
+                for attr in e.attributes().flatten() {
+                    match attr.key.local_name().as_ref() {
+                        "r" => self.cell_ref = attr_str(&attr),
+                        "t" => self.cell_type = attr_str(&attr),
+                        "s" => self.cell_style = attr_str(&attr).parse().unwrap_or(u32::MAX),
+                        _ => {}
+                    }
+                }
+                // 列番号を取得して非表示チェック
+                let col_num = col_str_to_num(&self.cell_ref);
+                self.is_cell_in_hidden_col = self
+                    .hidden_col_mins
+                    .iter()
+                    .any(|&(min, max)| col_num >= min && col_num <= max);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// 非表示行/列・取り消し線スタイルによるスキップ判定
+    fn should_skip_cell(&self) -> bool {
+        (self.exclude_hidden
+            && (self.hidden_rows.contains(&self.current_row) || self.is_cell_in_hidden_col))
+            || (!self.strike_xf_indices.is_empty()
+                && self.strike_xf_indices.contains(&self.cell_style))
+    }
+}
+
+/// `parse_sheet_cells_with_dates` 用ハンドラー
+///
+/// inlineStr は `<is>` 配下の run（`<r>`）を `WmlRunState` で収集し、`</c>` で
+/// 1セル1エントリとして確定する。sharedStrings 側が `</si>` で run を連結するのと
+/// 粒度を揃えるため（揃っていないと、同じ見た目のセルでも格納方式次第で
+/// run をまたぐ語がヒットしなくなる）。
+///
+/// run コンテナの判定に `<is>` ではなく `in_c` を使うのは意図的:
+/// `<is>` を省いて `<c t="inlineStr"><t>…</t></c>` と書く生成系があった場合でも
+/// 取りこぼさない。`</c>` は空要素 `<c/>` を除いて必ず来るので push 地点として安全。
+///
+/// ただし `<rPh>`（ふりがな）配下の `<t>` は本文ではないので委譲しない
+/// （理由と実装上の注意: 上の「ふりがな（`<rPh>`）の扱い」）。
+struct ParseSheetCellsHandler<'a> {
+    shared_strings: &'a [String],
+    ctx: CellContext<'a>,
+    /// 日付・時刻の表示形式を持つ xf の番号（`parse_date_xf_indices`）
+    date_xf_indices: &'a HashSet<u32>,
+    results: Vec<SheetCell>,
+    in_v: bool,
+    value_buf: String,
+    /// `<c>` の内側にいるか（inlineStr の run コンテナ判定）
+    in_c: bool,
+    filter: RunFilter,
+    run: WmlRunState,
+    /// セル単位の inlineStr テキスト（run をまたいで蓄積する）
+    is_buf: String,
+    /// `<rPh>`（ふりがな）配下にいるか（「ふりがな（`<rPh>`）の扱い」参照）
+    in_rph: bool,
+}
+
+impl ParseSheetCellsHandler<'_> {
+    /// Start / Empty 共通処理。
+    ///
+    /// `<rPh>` のフラグ立てだけはここに含めない（空要素で立ててはいけないため）。
+    fn handle_start(&mut self, e: &BytesStart<'_>) {
+        // --- 非表示行/列の記録・セル境界（共通） ---
+        if self.ctx.handle_start(e) {
+            if e.local_name().as_ref() == "c" {
+                self.value_buf.clear();
+                self.is_buf.clear();
+                self.in_c = true;
+                self.run = WmlRunState::new(self.filter);
+                self.in_rph = false;
+            }
+            return;
+        }
+        // --- テキスト収集 ---
+        if e.local_name().as_ref() == "v" {
+            self.in_v = true;
+            self.value_buf.clear();
+            return;
+        }
+        // `<r>` / `<rPr>` / `<strike>` / `<t>` は run 収集に委譲する
+        // （ふりがな配下では委譲しない = `<rPh><t>` を拾わない）
+        self.run.on_start(e, self.in_c && !self.in_rph);
+    }
+}
+
+impl XmlParseHandler for ParseSheetCellsHandler<'_> {
+    fn on_start(&mut self, e: &BytesStart<'_>) {
+        if e.local_name().as_ref() == "rPh" {
+            self.in_rph = true;
+        }
+        self.handle_start(e);
+    }
+    fn on_empty(&mut self, e: &BytesStart<'_>) {
+        // 空要素 `<rPh/>` では in_rph を立てない（立てると以降の本文が落ちる）
+        self.handle_start(e);
+    }
+    fn on_text(&mut self, text: &str) {
+        if self.in_v {
+            self.value_buf.push_str(text);
+        } else if self.run.in_t {
+            self.run.on_text(text);
+        }
+    }
+    fn on_end(&mut self, e: &BytesEnd<'_>) {
+        match e.local_name().as_ref() {
+            "v" => {
+                self.in_v = false;
+                // セル値を確定: 型に応じて共有文字列解決または直接利用
+                if !self.ctx.should_skip_cell() {
+                    let text = if self.ctx.cell_type == "s" {
+                        // 共有文字列インデックス
+                        self.value_buf
+                            .trim()
+                            .parse::<usize>()
+                            .ok()
+                            .and_then(|i| self.shared_strings.get(i))
+                            .cloned()
+                            .unwrap_or_default()
+                    } else if self.ctx.cell_type == "str"
+                        || self.ctx.cell_type == "inlineStr"
+                        // 数値は格納値のまま返す。日付・時刻の書式なら is_date を立て、
+                        // 呼び出し側が日付の書き方にする（DP-PARSER-14）。
+                        // `t` 省略は既定値 `n` と同じ意味（ECMA-376 ST_CellType）
+                        || self.ctx.cell_type == "n"
+                        || self.ctx.cell_type.is_empty()
+                    {
+                        self.value_buf.clone()
+                    } else {
+                        // 真偽値（b）・エラー（e）・ISO 日付（d）はスキップ
+                        String::new()
+                    };
+                    if !text.is_empty() {
+                        let is_number = self.ctx.cell_type == "n" || self.ctx.cell_type.is_empty();
+                        // `s` 省略時の既定値は xf 0
+                        let style = match self.ctx.cell_style {
+                            u32::MAX => 0,
+                            s => s,
+                        };
+                        self.results.push(SheetCell {
+                            cell_ref: self.ctx.cell_ref.clone(),
+                            cell_type: self.ctx.cell_type.clone(),
+                            text,
+                            is_date: is_number && self.date_xf_indices.contains(&style),
+                        });
+                    }
+                }
+            }
+            // inlineStr は run を連結したうえでセル単位に確定する
+            "c" => {
+                self.in_c = false;
+                self.in_rph = false;
+                if self.ctx.cell_type == "inlineStr"
+                    && !self.ctx.should_skip_cell()
+                    && !self.is_buf.is_empty()
+                {
+                    self.results.push(SheetCell {
+                        cell_ref: self.ctx.cell_ref.clone(),
+                        cell_type: self.ctx.cell_type.clone(),
+                        text: self.is_buf.clone(),
+                        is_date: false,
+                    });
+                }
+            }
+            "rPh" => {
+                self.in_rph = false;
+            }
+            // `WmlRunState::on_end` は `"t"` で `in_t` に関係なく Some を返すため、
+            // セル外・ふりがな配下の `</t>` を拾わないよう `in_c` / `in_rph` で門を閉じる
+            // （`on_start` 側のゲートが将来緩んでも取りこぼさないよう、
+            //   `on_end` は呼んだうえで結果を捨てる）
+            _ => {
+                let text = self.run.on_end(e);
+                if self.in_c
+                    && !self.in_rph
+                    && let Some(t) = text
+                {
+                    self.is_buf.push_str(&t);
+                }
+            }
+        }
+    }
+}
+
+/// テスト用: [`parse_sheet_cells_with_dates`] の日付の判定をしない版。
+/// `(cell_ref, cell_type, text)` の組で返す。
+#[cfg(test)]
+fn parse_sheet_cells(
+    xml: &str,
+    shared_strings: &[String],
+    exclude_hidden: bool,
+    strike_xf_indices: &HashSet<u32>,
+    skip_strikethrough: bool,
+) -> Vec<(String, String, String)> {
+    // returns vec of (cell_ref, cell_type, text_value)。日付の判定は行わない
+    parse_sheet_cells_with_dates(
+        xml,
+        shared_strings,
+        exclude_hidden,
+        strike_xf_indices,
+        skip_strikethrough,
+        &HashSet::new(),
+    )
+    .into_iter()
+    .map(|c| (c.cell_ref, c.cell_type, c.text))
+    .collect()
+}
+
+/// シート XML から抽出した 1 セル。
+#[derive(Debug, Clone, PartialEq)]
+pub struct SheetCell {
+    pub cell_ref: String,
+    pub cell_type: String,
+    /// 格納値（数値セルはシリアル値などの格納値のまま）
+    pub text: String,
+    /// 日付・時刻の表示形式を持つ数値セルか（呼び出し側が `date_text::date_texts` で照合文字列にする）
+    pub is_date: bool,
+}
+
+/// シート XML からセル値を抽出する
+/// inline_string は type="inlineStr"、shared_string は type="s" でインデックス参照
+/// exclude_hidden=true のとき非表示行・列をスキップする
+/// strike_xf_indices: 取り消し線フォントを持つ xf インデックス集合（空=スキップなし）
+/// skip_strikethrough=true のとき inlineStr セル内の `<rPr><strike/>` を持つ run を除外する
+/// date_xf_indices（[`parse_date_xf_indices`]）の書式を持つ数値セルに `is_date` を立てる
+///
+/// `skip_strikethrough` を `exclude_hidden` と隣接させず後ろに置くのは意図的:
+/// 間に `&HashSet<u32>` が挟まるため、2つの bool を取り違えるとコンパイルエラーになる。
+/// bare bool を受けて内部で `RunFilter` を組むのは `parse_shared_strings` と同じ形。
+pub fn parse_sheet_cells_with_dates(
+    xml: &str,
+    shared_strings: &[String],
+    exclude_hidden: bool,
+    strike_xf_indices: &HashSet<u32>,
+    skip_strikethrough: bool,
+    date_xf_indices: &HashSet<u32>,
+) -> Vec<SheetCell> {
+    // hidden row/col filtering は row/col の hidden 属性で行う
+    // exclude_hidden は非表示行/列の話で run 単位の隠し文字ではないため RunFilter には渡さない
+    let filter = RunFilter {
+        skip_strikethrough,
+        exclude_hidden: false,
+    };
+    let mut handler = ParseSheetCellsHandler {
+        shared_strings,
+        ctx: CellContext::new(exclude_hidden, strike_xf_indices),
+        date_xf_indices,
+        results: Vec::new(),
+        in_v: false,
+        value_buf: String::new(),
+        in_c: false,
+        filter,
+        run: WmlRunState::new(filter),
+        is_buf: String::new(),
+        in_rph: false,
+    };
+    run_xml_loop(xml, &mut handler);
+    handler.results
+}
+
+fn attr_str(a: &quick_xml::events::attributes::Attribute<'_>) -> String {
+    crate::xml_util::attr_str(&a.value)
+}
+
+// 状態遷移:
+// <col>          → 非表示列の範囲を hidden_col_mins に記録
+// <row>          → current_row を更新、hidden=1 のとき hidden_rows に追加
+// <c>            → cell_ref/cell_style を記録、is_cell_in_hidden_col を更新
+//   <f>          → in_f=true, formula_buf.clear()
+//   text          → in_f のとき formula_buf に蓄積
+//   </f>         → in_f=false
+// </c>           → formula_buf が空でなければ非表示/取り消し線チェック後に results に push
+// ※ <f t="shared" si="N"/> の空要素は on_empty で in_f を立てない（テキストなし）
+/// `parse_cell_formulas` 用ハンドラー
+struct ParseCellFormulasHandler<'a> {
+    ctx: CellContext<'a>,
+    results: Vec<(String, String)>,
+    in_f: bool,
+    formula_buf: String,
+}
+
+impl ParseCellFormulasHandler<'_> {
+    /// `CellContext` が扱う要素（`<col>` / `<row>` / `<c>`）なら処理して `true` を返す。
+    /// `<c>` のときは自分の収集バッファもリセットする。
+    ///
+    /// 対象要素の集合を `CellContext::handle_start` の1箇所だけに持たせるための関数。
+    /// `on_start` と `on_empty` の両方がこれを経由するので、`CellContext` に要素が
+    /// 増えたとき `on_empty` にだけ届かない、という取りこぼしが構造上起きない。
+    fn handle_structural(&mut self, e: &BytesStart<'_>) -> bool {
+        if !self.ctx.handle_start(e) {
+            return false;
+        }
+        if e.local_name().as_ref() == "c" {
+            self.formula_buf.clear();
+        }
+        true
+    }
+}
+
+impl XmlParseHandler for ParseCellFormulasHandler<'_> {
+    fn on_start(&mut self, e: &BytesStart<'_>) {
+        // --- 非表示行/列の記録・セル境界（共通） ---
+        if self.handle_structural(e) {
+            return;
+        }
+        // --- 数式テキスト収集 ---
+        if e.local_name().as_ref() == "f" {
+            self.in_f = true;
+            self.formula_buf.clear();
+        }
+    }
+    fn on_empty(&mut self, e: &BytesStart<'_>) {
+        // 空要素では構造要素だけを処理し、`<f>` は意図的に無視する。
+        // <f t="shared" si="N"/> (shared formula reference) must NOT set in_f=true —
+        // it has no text content, and leaving in_f=true would leak subsequent text into formula_buf.
+        // 回帰テスト: parse_cell_formulas_shared_formula_ref_does_not_leak_value
+        self.handle_structural(e);
+    }
+    fn on_text(&mut self, text: &str) {
+        if self.in_f {
+            self.formula_buf.push_str(text);
+        }
+    }
+    fn on_end(&mut self, e: &BytesEnd<'_>) {
+        match e.local_name().as_ref() {
+            "f" => {
+                self.in_f = false;
+            }
+            "c" if !self.formula_buf.is_empty() && !self.ctx.should_skip_cell() => {
+                self.results
+                    .push((self.ctx.cell_ref.clone(), self.formula_buf.clone()));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// シート XML からセル数式テキストを抽出する
+/// 戻り値: Vec<(cell_ref, formula_text)>
+/// exclude_hidden=true のとき非表示行・列をスキップする
+/// strike_xf_indices に含まれるスタイルのセルをスキップする
+pub fn parse_cell_formulas(
+    xml: &str,
+    exclude_hidden: bool,
+    strike_xf_indices: &HashSet<u32>,
+) -> Vec<(String, String)> {
+    let mut handler = ParseCellFormulasHandler {
+        ctx: CellContext::new(exclude_hidden, strike_xf_indices),
+        results: Vec::new(),
+        in_f: false,
+        formula_buf: String::new(),
+    };
+    run_xml_loop(xml, &mut handler);
+    handler.results
+}
+
+// 状態遷移:
+// <conditionalFormatting> → in_cf=true, sqref 属性を current_sqref に記録
+//   <cfRule>              → in_cf_rule=true, formula_parts.clear()
+//     <formula>           → in_formula=true, formula_buf.clear()
+//     text                → in_formula のとき formula_buf に蓄積
+//     </formula>          → in_formula=false, formula_buf を formula_parts に push
+//   </cfRule>             → in_cf_rule=false, formula_parts を ", " で結合して results に push
+//                           （<formula> を持たない cfRule はスキップ）
+// </conditionalFormatting>→ in_cf=false
+/// `parse_conditional_formats` 用ハンドラー
+struct ParseConditionalFormatsHandler {
+    results: Vec<(String, String)>,
+    current_sqref: String,
+    in_cf: bool,
+    in_cf_rule: bool,
+    in_formula: bool,
+    formula_parts: Vec<String>,
+    formula_buf: TextBuffer,
+}
+
+impl XmlParseHandler for ParseConditionalFormatsHandler {
+    fn on_start(&mut self, e: &BytesStart<'_>) {
+        match e.local_name().as_ref() {
+            // --- 条件付き書式範囲: sqref を記録 ---
+            "conditionalFormatting" => {
+                self.in_cf = true;
+                self.current_sqref.clear();
+                for attr in e.attributes().flatten() {
+                    if attr.key.local_name().as_ref() == "sqref" {
+                        self.current_sqref = attr_str(&attr);
+                    }
+                }
+            }
+            // --- ルール境界 ---
+            "cfRule" if self.in_cf => {
+                self.in_cf_rule = true;
+                self.formula_parts.clear();
+            }
+            // --- 数式テキスト収集 ---
+            "formula" if self.in_cf_rule => {
+                self.in_formula = true;
+                self.formula_buf.clear();
+            }
+            _ => {}
+        }
+    }
+    fn on_empty(&mut self, _e: &BytesStart<'_>) {}
+    fn on_text(&mut self, text: &str) {
+        if self.in_formula {
+            self.formula_buf.push(text);
+        }
+    }
+    fn on_end(&mut self, e: &BytesEnd<'_>) {
+        match e.local_name().as_ref() {
+            "formula" if self.in_cf_rule => {
+                self.in_formula = false;
+                if let Some(trimmed) = self.formula_buf.take() {
+                    self.formula_parts.push(trimmed);
+                }
+            }
+            "cfRule" => {
+                self.in_cf_rule = false;
+                self.in_formula = false;
+                if !self.formula_parts.is_empty() {
+                    let combined = self.formula_parts.join(", ");
+                    self.results.push((self.current_sqref.clone(), combined));
+                }
+            }
+            "conditionalFormatting" => {
+                self.in_cf = false;
+                self.in_cf_rule = false;
+                self.in_formula = false;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// シート XML から条件付き書式ルールの数式テキストを抽出する
+/// 戻り値: Vec<(sqref, formula_text)>
+/// 1 cfRule = 1 件。<formula> 複数（between 等）は ", " で連結する。
+pub fn parse_conditional_formats(xml: &str) -> Vec<(String, String)> {
+    let mut handler = ParseConditionalFormatsHandler {
+        results: Vec::new(),
+        current_sqref: String::new(),
+        in_cf: false,
+        in_cf_rule: false,
+        in_formula: false,
+        formula_parts: Vec::new(),
+        formula_buf: TextBuffer::default(),
+    };
+    run_xml_loop(xml, &mut handler);
+    handler.results
+}
+
+// 状態遷移:
+// <comment>         → in_comment=true, ref 属性を記録, comment_texts.clear()
+//                     ※ <authors>/<author> は意図的に無視する（doc コメント参照）
+//   <t>             → in_t=true, text_buf.clear()
+//   text            → in_t のとき text_buf に蓄積
+//   </t>            → in_t=false, text_buf を comment_texts に push
+// </comment>        → in_comment=false, comment_texts を結合して results に push
+/// `parse_comments_xml` 用ハンドラー
+struct ParseCommentsXmlHandler {
+    results: Vec<(String, String)>,
+    in_comment: bool,
+    current_ref: String,
+    in_t: bool,
+    text_buf: String,
+    comment_texts: Vec<String>,
+}
+
+impl XmlParseHandler for ParseCommentsXmlHandler {
+    fn on_start(&mut self, e: &BytesStart<'_>) {
+        match e.local_name().as_ref() {
+            // --- コメント境界: セル参照を記録 ---
+            "comment" => {
+                self.in_comment = true;
+                self.comment_texts.clear();
+                for attr in e.attributes().flatten() {
+                    if attr.key.local_name().as_ref() == "ref" {
+                        self.current_ref = attr_str(&attr);
+                    }
+                }
+            }
+            // --- コメントテキスト収集 ---
+            "t" if self.in_comment => {
+                self.in_t = true;
+                self.text_buf.clear();
+            }
+            _ => {}
+        }
+    }
+    fn on_empty(&mut self, e: &BytesStart<'_>) {
+        self.on_start(e);
+    }
+    fn on_text(&mut self, text: &str) {
+        if self.in_t {
+            self.text_buf.push_str(text);
+        }
+    }
+    fn on_end(&mut self, e: &BytesEnd<'_>) {
+        match e.local_name().as_ref() {
+            "t" if self.in_comment => {
+                self.in_t = false;
+                if !self.text_buf.is_empty() {
+                    self.comment_texts.push(self.text_buf.clone());
+                }
+            }
+            "comment" => {
+                self.in_comment = false;
+                let combined = self.comment_texts.join("");
+                if !combined.is_empty() {
+                    self.results.push((self.current_ref.clone(), combined));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// comments XML からコメントテキストを抽出する
+/// 戻り値: Vec<(cell_ref, text)>
+///
+/// 作成者（`<authors>`/`<author>`）は意図的に取得しない。Office 側のユーザー名設定に
+/// 依存し信頼できない値のため、`location` 列に混ぜると意味が壊れる。将来スレッドコメント
+/// の返信テキストに対応する場合、互換プレースホルダーの作成者は `tc={uid}` 形式（MS-XLSX
+/// 仕様）になるため、そのときは判別キーとして再検討の余地がある。
+pub fn parse_comments_xml(xml: &str) -> Vec<(String, String)> {
+    let mut handler = ParseCommentsXmlHandler {
+        results: Vec::new(),
+        in_comment: false,
+        current_ref: String::new(),
+        in_t: false,
+        text_buf: String::new(),
+        comment_texts: Vec::new(),
+    };
+    run_xml_loop(xml, &mut handler);
+    handler.results
+}
+
+/// `extract_drawing_texts` 用ハンドラー（skip_strikethrough=true のとき使用）
+struct ExtractDrawingTextsHandler {
+    results: Vec<String>,
+    in_r: bool,
+    run_strike: bool,
+    in_t: bool,
+    t_buf: TextBuffer,
+}
+
+impl XmlParseHandler for ExtractDrawingTextsHandler {
+    fn on_start(&mut self, e: &BytesStart<'_>) {
+        match e.local_name().as_ref() {
+            "r" => {
+                self.in_r = true;
+                self.run_strike = false;
+            }
+            "rPr" if self.in_r => {
+                self.run_strike = dml_is_strike(e);
+            }
+            "t" => {
+                self.in_t = true;
+                self.t_buf.clear();
+            }
+            _ => {}
+        }
+    }
+    fn on_empty(&mut self, e: &BytesStart<'_>) {
+        self.on_start(e);
+    }
+    fn on_text(&mut self, text: &str) {
+        if self.in_t {
+            self.t_buf.push(text);
+        }
+    }
+    fn on_end(&mut self, e: &BytesEnd<'_>) {
+        match e.local_name().as_ref() {
+            "t" => {
+                self.in_t = false;
+                if !self.run_strike {
+                    if let Some(s) = self.t_buf.take() {
+                        self.results.push(s);
+                    }
+                } else {
+                    self.t_buf.clear();
+                }
+            }
+            "r" => {
+                self.in_r = false;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// drawing XML から図形テキストを抽出する (DrawingML <a:r>/<a:t>)
+/// skip_strikethrough=true のとき <a:rPr strike="sngStrike/dblStrike"> を持つ run を除外する
+pub fn extract_drawing_texts(xml: &str, skip_strikethrough: bool) -> Vec<String> {
+    if !skip_strikethrough {
+        return collect_tag_texts(xml, "t")
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+    let mut handler = ExtractDrawingTextsHandler {
+        results: Vec::new(),
+        in_r: false,
+        run_strike: false,
+        in_t: false,
+        t_buf: TextBuffer::default(),
+    };
+    run_xml_loop(xml, &mut handler);
+    handler.results
+}
+
+/// styles.xml を解析して取り消し線フォントを持つ cellXfs インデックス集合を返す
+/// セルの `s` 属性値をこの集合と照合することでセルスタイル strikethrough を判定できる
+pub fn parse_strike_xf_indices(xml: &str) -> HashSet<u32> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+
+    let mut strike_fonts: HashSet<u32> = HashSet::new();
+    let mut strike_xfs: HashSet<u32> = HashSet::new();
+
+    let mut in_fonts = false;
+    let mut in_cellxfs = false;
+    let mut in_font = false;
+    let mut font_idx: u32 = 0;
+    let mut xf_idx: u32 = 0;
+    let mut current_font_has_strike = false;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                match e.local_name().as_ref() {
+                    "fonts" => {
+                        in_fonts = true;
+                        font_idx = 0;
+                    }
+                    "cellXfs" => {
+                        in_cellxfs = true;
+                        xf_idx = 0;
+                    }
+                    "font" if in_fonts => {
+                        in_font = true;
+                        current_font_has_strike = false;
+                    }
+                    "strike" if in_font && wml_is_on(&e) => {
+                        current_font_has_strike = true;
+                    }
+                    "xf" if in_cellxfs => {
+                        let mut font_id: u32 = 0;
+                        let mut apply_font = true; // 省略時は適用とみなす
+                        for attr in e.attributes().flatten() {
+                            match attr.key.local_name().as_ref() {
+                                "fontId" => {
+                                    font_id = attr
+                                        .normalized_value(XmlVersion::Implicit1_0)
+                                        .unwrap_or_default()
+                                        .parse()
+                                        .unwrap_or(0)
+                                }
+                                "applyFont" => {
+                                    let v = attr
+                                        .normalized_value(XmlVersion::Implicit1_0)
+                                        .unwrap_or_default();
+                                    apply_font = v.as_ref() != "0" && v.as_ref() != "false";
+                                }
+                                _ => {}
+                            }
+                        }
+                        if apply_font && strike_fonts.contains(&font_id) {
+                            strike_xfs.insert(xf_idx);
+                        }
+                        xf_idx += 1;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::End(e)) => match e.local_name().as_ref() {
+                "fonts" => {
+                    in_fonts = false;
+                }
+                "cellXfs" => {
+                    in_cellxfs = false;
+                }
+                "font" if in_fonts => {
+                    if current_font_has_strike {
+                        strike_fonts.insert(font_idx);
+                    }
+                    font_idx += 1;
+                    in_font = false;
+                }
+                _ => {}
+            },
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    strike_xfs
+}
+
+/// `parse_defined_names` 用ハンドラー
+struct ParseDefinedNamesHandler {
+    results: Vec<(String, String, Option<u32>)>,
+    current_name: String,
+    current_local_sheet_id: Option<u32>,
+    in_defined_name: bool,
+    name_buf: TextBuffer,
+}
+
+impl XmlParseHandler for ParseDefinedNamesHandler {
+    fn on_start(&mut self, e: &BytesStart<'_>) {
+        if e.local_name().as_ref() == "definedName" {
+            self.in_defined_name = true;
+            self.current_name.clear();
+            self.current_local_sheet_id = None;
+            self.name_buf.clear();
+            for attr in e.attributes().flatten() {
+                match attr.key.local_name().as_ref() {
+                    "name" => self.current_name = attr_str(&attr),
+                    "localSheetId" => {
+                        self.current_local_sheet_id = attr_str(&attr).parse::<u32>().ok();
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    fn on_empty(&mut self, _e: &BytesStart<'_>) {}
+    fn on_text(&mut self, text: &str) {
+        if self.in_defined_name {
+            self.name_buf.push(text);
+        }
+    }
+    fn on_end(&mut self, e: &BytesEnd<'_>) {
+        if e.local_name().as_ref() == "definedName" {
+            self.in_defined_name = false;
+            if let Some(refers_to) = self.name_buf.take()
+                && !self.current_name.is_empty()
+            {
+                self.results.push((
+                    refers_to,
+                    self.current_name.clone(),
+                    self.current_local_sheet_id,
+                ));
+            }
+        }
+    }
+}
+
+/// `xl/workbook.xml` の `definedNames`（名前付き範囲）を解析する。
+/// 戻り値: Vec<(refers_to, name, local_sheet_id)>。
+/// name（ユーザーが付けた識別子）が検索対象コンテンツ、refers_to は location 表示用。
+/// localSheetId があればシート限定の名前（シート名への解決は呼び出し側の責務）。
+pub fn parse_defined_names(xml: &str) -> Vec<(String, String, Option<u32>)> {
+    let mut handler = ParseDefinedNamesHandler {
+        results: Vec::new(),
+        current_name: String::new(),
+        current_local_sheet_id: None,
+        in_defined_name: false,
+        name_buf: TextBuffer::default(),
+    };
+    run_xml_loop(xml, &mut handler);
+    handler.results
+}
+
+/// `parse_data_validations` 用ハンドラー
+struct ParseDataValidationsHandler {
+    results: Vec<(String, String)>,
+    current_sqref: String,
+    in_dv: bool,
+    in_formula: bool,
+    formula_parts: Vec<String>,
+    formula_buf: TextBuffer,
+}
+
+impl XmlParseHandler for ParseDataValidationsHandler {
+    fn on_start(&mut self, e: &BytesStart<'_>) {
+        match e.local_name().as_ref() {
+            "dataValidation" => {
+                self.in_dv = true;
+                self.current_sqref.clear();
+                self.formula_parts.clear();
+                for attr in e.attributes().flatten() {
+                    if attr.key.local_name().as_ref() == "sqref" {
+                        self.current_sqref = attr_str(&attr);
+                    }
+                }
+            }
+            "formula1" | "formula2" if self.in_dv => {
+                self.in_formula = true;
+                self.formula_buf.clear();
+            }
+            _ => {}
+        }
+    }
+    fn on_empty(&mut self, _e: &BytesStart<'_>) {}
+    fn on_text(&mut self, text: &str) {
+        if self.in_formula {
+            self.formula_buf.push(text);
+        }
+    }
+    fn on_end(&mut self, e: &BytesEnd<'_>) {
+        match e.local_name().as_ref() {
+            "formula1" | "formula2" if self.in_dv => {
+                self.in_formula = false;
+                if let Some(trimmed) = self.formula_buf.take() {
+                    self.formula_parts.push(trimmed);
+                }
+            }
+            "dataValidation" => {
+                self.in_dv = false;
+                self.in_formula = false;
+                if !self.formula_parts.is_empty() {
+                    let combined = self.formula_parts.join(", ");
+                    self.results.push((self.current_sqref.clone(), combined));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// シート XML から入力規則（dataValidation）の formula1/formula2 テキストを抽出する。
+/// 戻り値: Vec<(sqref, formula_text)>。1 dataValidation = 1 件。
+/// formula1・formula2 の両方がある場合（between 等）は ", " で連結する
+/// （`parse_conditional_formats` と同じ規約）。
+pub fn parse_data_validations(xml: &str) -> Vec<(String, String)> {
+    let mut handler = ParseDataValidationsHandler {
+        results: Vec::new(),
+        current_sqref: String::new(),
+        in_dv: false,
+        in_formula: false,
+        formula_parts: Vec::new(),
+        formula_buf: TextBuffer::default(),
+    };
+    run_xml_loop(xml, &mut handler);
+    handler.results
+}
+
+/// `xl/tables/tableN.xml` のルート要素からテーブル名（`name` 属性）を取得する
+pub fn parse_table_name(xml: &str) -> Option<String> {
+    crate::xml_util::collect_attr_values(xml, &["table"], "name")
+        .into_iter()
+        .next()
+}
+
+/// `xl/slicers/slicerN.xml` の `slicer` 要素から名前（`name` 属性）を収集する。
+/// 1ファイルに複数 slicer が含まれる場合に備え全件を返す。
+pub fn parse_slicer_names(xml: &str) -> Vec<String> {
+    crate::xml_util::collect_attr_values(xml, &["slicer"], "name")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ─── col_str_to_num ─────────────────────────────────────
+
+    #[test]
+    fn col_str_to_num_single_letter() {
+        assert_eq!(col_str_to_num("A1"), 1);
+        assert_eq!(col_str_to_num("B5"), 2);
+        assert_eq!(col_str_to_num("Z99"), 26);
+    }
+
+    #[test]
+    fn col_str_to_num_double_letter() {
+        assert_eq!(col_str_to_num("AA1"), 27);
+        assert_eq!(col_str_to_num("AZ1"), 52);
+        assert_eq!(col_str_to_num("BA1"), 53);
+    }
+
+    #[test]
+    fn col_str_to_num_empty() {
+        // 数字のみの場合は 0 を返す（列文字なし）
+        assert_eq!(col_str_to_num("123"), 0);
+    }
+
+    // ─── parse_shared_strings ───────────────────────────────
+
+    #[test]
+    fn parse_shared_strings_basic() {
+        let xml = r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <si><t>Hello</t></si>
+          <si><t>World</t></si>
+        </sst>"#;
+        let ss = parse_shared_strings(xml, false);
+        assert_eq!(ss.len(), 2);
+        assert_eq!(ss[0], "Hello");
+        assert_eq!(ss[1], "World");
+    }
+
+    #[test]
+    fn parse_shared_strings_multi_run() {
+        // 複数 <r> を持つ <si> は連結される
+        let xml = r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <si>
+            <r><t>Aaa</t></r>
+            <r><t>Bbb</t></r>
+          </si>
+        </sst>"#;
+        let ss = parse_shared_strings(xml, false);
+        assert_eq!(ss.len(), 1);
+        assert_eq!(ss[0], "AaaBbb");
+    }
+
+    #[test]
+    fn parse_shared_strings_skip_strike() {
+        // skip_strikethrough=true で <strike/> run を除外
+        let xml = r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <si>
+            <r><rPr><strike/></rPr><t>struck</t></r>
+            <r><t>visible</t></r>
+          </si>
+        </sst>"#;
+        let ss = parse_shared_strings(xml, true);
+        assert_eq!(ss.len(), 1);
+        assert_eq!(ss[0], "visible");
+    }
+
+    #[test]
+    fn parse_shared_strings_strike_val_false_keeps() {
+        // <strike val="false"/> は明示的OFF → テキスト保持
+        let xml = r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <si>
+            <r><rPr><strike val="false"/></rPr><t>kept</t></r>
+          </si>
+        </sst>"#;
+        let ss = parse_shared_strings(xml, true);
+        assert_eq!(ss.len(), 1);
+        assert_eq!(ss[0], "kept");
+    }
+
+    // ─── ふりがな（<rPh>）の除外 ────────────────────────────
+    //
+    // `<rPh>` は基底文字列と同じ `<t>` でふりがなを持つため、素朴に `<t>` を拾うと
+    // 本文と連結されてしまう（「経費」＋「ケイヒ」→ "経費ケイヒ"）。
+    // 除外する理由・判断根拠は `parse_shared_strings` / `ParseSheetCellsHandler`
+    // のドキュメントコメントを参照。
+
+    #[test]
+    fn parse_shared_strings_skips_phonetic() {
+        // 実 Excel の出力形式: 本文 <t> の後に <rPh sb eb><t>読み</t></rPh>、末尾に <phoneticPr/>
+        let xml = r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <si>
+            <t>経費</t>
+            <rPh sb="0" eb="2"><t>ケイヒ</t></rPh>
+            <phoneticPr fontId="1"/>
+          </si>
+        </sst>"#;
+        let ss = parse_shared_strings(xml, false);
+        assert_eq!(
+            ss,
+            vec!["経費".to_string()],
+            "ふりがなが本文に連結されている"
+        );
+    }
+
+    #[test]
+    fn parse_shared_strings_skips_multiple_phonetic_runs() {
+        // 書式付き（複数 run）＋ 語ごとに分かれた複数の <rPh>
+        let xml = r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <si>
+            <r><t>経費</t></r>
+            <r><rPr><b/></rPr><t>精算</t></r>
+            <rPh sb="0" eb="2"><t>ケイヒ</t></rPh>
+            <rPh sb="2" eb="4"><t>セイサン</t></rPh>
+            <phoneticPr fontId="1"/>
+          </si>
+        </sst>"#;
+        let ss = parse_shared_strings(xml, false);
+        assert_eq!(
+            ss,
+            vec!["経費精算".to_string()],
+            "run は連結し、ふりがなだけを落とすこと"
+        );
+    }
+
+    /// 空要素 `<rPh/>` で「ふりがな内」フラグが立ちっぱなしにならないこと。
+    ///
+    /// `ParseSharedStringsHandler::on_empty` は全要素を `on_start` 相当に転送するため、
+    /// 空要素でフラグを立てると `</rPh>` が来ず本文が丸ごと落ちる。
+    /// `<f t="shared" si="N"/>`（`parse_cell_formulas_shared_formula_ref_does_not_leak_value`）
+    /// と同じ罠なので、同じ方針（Start でしか立てない）で塞ぐ。
+    /// 実 Excel は `<rPh>` に必ず `<t>` を書くため、これは防御的なケース。
+    #[test]
+    fn parse_shared_strings_empty_phonetic_element_keeps_base_text() {
+        let xml = r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <si>
+            <t>経費</t>
+            <rPh sb="0" eb="2"/>
+            <phoneticPr fontId="1"/>
+          </si>
+          <si><t>合計</t></si>
+        </sst>"#;
+        let ss = parse_shared_strings(xml, false);
+        assert_eq!(
+            ss,
+            vec!["経費".to_string(), "合計".to_string()],
+            "空の <rPh/> の後でテキストが落ちている"
+        );
+    }
+
+    // ─── parse_strike_xf_indices ────────────────────────────
+
+    #[test]
+    fn parse_strike_xf_indices_basic() {
+        let xml = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <fonts>
+            <font></font>
+            <font><strike/></font>
+          </fonts>
+          <cellXfs>
+            <xf fontId="0"/>
+            <xf fontId="1"/>
+          </cellXfs>
+        </styleSheet>"#;
+        let indices = parse_strike_xf_indices(xml);
+        assert!(
+            !indices.contains(&0),
+            "非 strike フォントの xf は含まれない"
+        );
+        assert!(indices.contains(&1), "strike フォントの xf が含まれる");
+    }
+
+    #[test]
+    fn parse_strike_xf_indices_apply_font_false() {
+        // applyFont="0" のとき fontId の strike は無視される
+        let xml = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <fonts>
+            <font><strike/></font>
+          </fonts>
+          <cellXfs>
+            <xf fontId="0" applyFont="0"/>
+          </cellXfs>
+        </styleSheet>"#;
+        let indices = parse_strike_xf_indices(xml);
+        assert!(indices.is_empty(), "applyFont=0 のとき strike は無効");
+    }
+
+    // ─── parse_defined_names ─────────────────────────────────
+
+    #[test]
+    fn parse_defined_names_with_local_sheet_id() {
+        let xml = r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <definedNames>
+            <definedName name="TaxRate" localSheetId="0">Sheet1!$B$2</definedName>
+          </definedNames>
+        </workbook>"#;
+        let result = parse_defined_names(xml);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].0, "Sheet1!$B$2");
+        assert_eq!(result[0].1, "TaxRate");
+        assert_eq!(result[0].2, Some(0));
+    }
+
+    #[test]
+    fn parse_defined_names_without_local_sheet_id_is_workbook_scoped() {
+        let xml = r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <definedNames>
+            <definedName name="GlobalConst">100</definedName>
+          </definedNames>
+        </workbook>"#;
+        let result = parse_defined_names(xml);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].1, "GlobalConst");
+        assert_eq!(result[0].2, None);
+    }
+
+    #[test]
+    fn parse_defined_names_no_defined_names_returns_empty() {
+        let xml = r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>
+        </workbook>"#;
+        let result = parse_defined_names(xml);
+        assert!(result.is_empty());
+    }
+
+    // ─── parse_data_validations ──────────────────────────────
+
+    #[test]
+    fn parse_data_validations_single_formula() {
+        let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <dataValidations count="1">
+            <dataValidation type="list" sqref="A1:A10">
+              <formula1>"Yes,No,Maybe"</formula1>
+            </dataValidation>
+          </dataValidations>
+        </worksheet>"#;
+        let result = parse_data_validations(xml);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].0, "A1:A10");
+        assert_eq!(result[0].1, r#""Yes,No,Maybe""#);
+    }
+
+    #[test]
+    fn parse_data_validations_between_joins_formulas() {
+        let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <dataValidations count="1">
+            <dataValidation type="whole" operator="between" sqref="B1:B5">
+              <formula1>10</formula1>
+              <formula2>20</formula2>
+            </dataValidation>
+          </dataValidations>
+        </worksheet>"#;
+        let result = parse_data_validations(xml);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].1, "10, 20");
+    }
+
+    #[test]
+    fn parse_data_validations_no_formula_skipped() {
+        let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <dataValidations count="1">
+            <dataValidation type="textLength" operator="lessThan" sqref="C1:C5"></dataValidation>
+          </dataValidations>
+        </worksheet>"#;
+        let result = parse_data_validations(xml);
+        assert!(result.is_empty());
+    }
+
+    // ─── parse_table_name ────────────────────────────────────
+
+    #[test]
+    fn parse_table_name_basic() {
+        let xml = r#"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+                              id="1" name="売上テーブル" displayName="SalesTable" ref="A1:C10">
+          <autoFilter ref="A1:C10"/>
+          <tableColumns count="1"><tableColumn id="1" name="日付"/></tableColumns>
+        </table>"#;
+        assert_eq!(parse_table_name(xml), Some("売上テーブル".to_string()));
+    }
+
+    #[test]
+    fn parse_table_name_missing_returns_none() {
+        let xml = r#"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" ref="A1:C10"/>"#;
+        assert_eq!(parse_table_name(xml), None);
+    }
+
+    // ─── parse_slicer_names ──────────────────────────────────
+
+    #[test]
+    fn parse_slicer_names_multiple() {
+        let xml = r#"<slicers xmlns="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main">
+          <slicer name="地域スライサー"/>
+          <slicer name="年度スライサー"/>
+        </slicers>"#;
+        let names = parse_slicer_names(xml);
+        assert_eq!(
+            names,
+            vec!["地域スライサー".to_string(), "年度スライサー".to_string()]
+        );
+    }
+
+    #[test]
+    fn parse_slicer_names_none_returns_empty() {
+        let xml =
+            r#"<slicers xmlns="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"/>"#;
+        assert!(parse_slicer_names(xml).is_empty());
+    }
+
+    // ─── parse_cell_formulas ────────────────────────────────
+
+    #[test]
+    fn parse_cell_formulas_basic() {
+        // <f> タグを持つセルは抽出される
+        let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+      <sheetData>
+        <row r="1">
+          <c r="A1" t="str"><f>VLOOKUP("キーワード",Sheet2!A:B,2,0)</f><v>結果</v></c>
+          <c r="B1"><v>42</v></c>
+        </row>
+      </sheetData>
+    </worksheet>"#;
+        let result = parse_cell_formulas(xml, false, &std::collections::HashSet::new());
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].0, "A1");
+        assert_eq!(result[0].1, r#"VLOOKUP("キーワード",Sheet2!A:B,2,0)"#);
+    }
+
+    #[test]
+    fn parse_cell_formulas_skips_hidden_row() {
+        let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+      <sheetData>
+        <row r="1" hidden="1">
+          <c r="A1"><f>SUM(B1:B10)</f><v>0</v></c>
+        </row>
+        <row r="2">
+          <c r="A2"><f>COUNT(B1:B10)</f><v>0</v></c>
+        </row>
+      </sheetData>
+    </worksheet>"#;
+        let result = parse_cell_formulas(xml, true, &std::collections::HashSet::new());
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].0, "A2");
+    }
+
+    /// `<f t="shared" si="N"/>`（共有数式参照）の空要素がテキストを飲み込まないこと。
+    ///
+    /// この空要素で `in_f=true` を立ててしまうと `</f>` が来ないまま後続の
+    /// `<v>` テキストが formula_buf に流入し、以降のセルにも漏れ続ける。
+    /// `ParseCellFormulasHandler::on_empty` が `<f>` を処理しない
+    /// （構造要素だけを `handle_structural` に通す）理由がこれ。
+    #[test]
+    fn parse_cell_formulas_shared_formula_ref_does_not_leak_value() {
+        let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+      <sheetData>
+        <row r="1">
+          <c r="A1"><f>SUM(B1:B2)</f><v>1</v></c>
+          <c r="B1"><f t="shared" si="0"/><v>2</v></c>
+        </row>
+      </sheetData>
+    </worksheet>"#;
+        let result = parse_cell_formulas(xml, false, &std::collections::HashSet::new());
+        assert_eq!(result.len(), 1, "共有数式参照が値を拾っている: {result:?}");
+        assert_eq!(result[0], ("A1".to_string(), "SUM(B1:B2)".to_string()));
+    }
+
+    /// 非表示「列」のスキップ。行・取り消し線と違いテストがなかった経路。
+    ///
+    /// `<col/>` は自己終了タグなので `on_empty` 経由でハンドラーに届く。
+    /// `on_start` 経由の `<row>` とは配送経路が異なるため、別途固定しておく必要がある。
+    #[test]
+    fn parse_cell_formulas_skips_hidden_col() {
+        let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+      <cols>
+        <col min="1" max="1" hidden="1"/>
+      </cols>
+      <sheetData>
+        <row r="1">
+          <c r="A1"><f>HIDDEN_COL()</f><v>0</v></c>
+          <c r="B1"><f>VISIBLE()</f><v>0</v></c>
+        </row>
+      </sheetData>
+    </worksheet>"#;
+        let result = parse_cell_formulas(xml, true, &std::collections::HashSet::new());
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].0, "B1");
+    }
+
+    #[test]
+    fn parse_cell_formulas_skips_strike_style() {
+        let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+      <sheetData>
+        <row r="1">
+          <c r="A1" s="1"><f>OBSOLETE()</f><v>0</v></c>
+          <c r="B1" s="0"><f>VALID()</f><v>0</v></c>
+        </row>
+      </sheetData>
+    </worksheet>"#;
+        let mut strike_set = std::collections::HashSet::new();
+        strike_set.insert(1u32);
+        let result = parse_cell_formulas(xml, false, &strike_set);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].0, "B1");
+    }
+
+    // ─── parse_conditional_formats ──────────────────────────
+
+    #[test]
+    fn parse_conditional_formats_single_rule() {
+        let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+      <conditionalFormatting sqref="A1:A10">
+        <cfRule type="expression" priority="1">
+          <formula>A1&gt;100</formula>
+        </cfRule>
+      </conditionalFormatting>
+    </worksheet>"#;
+        let result = parse_conditional_formats(xml);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].0, "A1:A10");
+        assert_eq!(result[0].1, "A1>100");
+    }
+
+    #[test]
+    fn parse_conditional_formats_multiple_rules() {
+        let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+      <conditionalFormatting sqref="B1:B5">
+        <cfRule type="expression"><formula>B1&lt;0</formula></cfRule>
+        <cfRule type="expression"><formula>B1&gt;1000</formula></cfRule>
+      </conditionalFormatting>
+    </worksheet>"#;
+        let result = parse_conditional_formats(xml);
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].0, "B1:B5");
+        assert_eq!(result[0].1, "B1<0");
+        assert_eq!(result[1].1, "B1>1000");
+    }
+
+    #[test]
+    fn parse_conditional_formats_between_joins_formulas() {
+        // between ルールは <formula> が2つある → ", " で連結
+        let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+      <conditionalFormatting sqref="C1:C10">
+        <cfRule type="cellIs" operator="between">
+          <formula>10</formula>
+          <formula>20</formula>
+        </cfRule>
+      </conditionalFormatting>
+    </worksheet>"#;
+        let result = parse_conditional_formats(xml);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].1, "10, 20");
+    }
+
+    #[test]
+    fn parse_conditional_formats_no_formula_cf_rule_skipped() {
+        // <formula> を持たない cfRule（colorScale 等）は結果に含まれない
+        let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+      <conditionalFormatting sqref="D1:D5">
+        <cfRule type="colorScale"></cfRule>
+      </conditionalFormatting>
+    </worksheet>"#;
+        let result = parse_conditional_formats(xml);
+        assert!(result.is_empty());
+    }
+
+    // ─── parse_sheet_cells ──────────────────────────────────────
+
+    /// 非表示行のスキップを `</v>` 経路（`t="s"` の共有文字列セル）で固定する。
+    ///
+    /// 既存のスキップテストはすべて `t="inlineStr"` セルで、`</t>` 側の分岐しか
+    /// 踏んでいなかった。`should_skip_cell()` の呼び出し3箇所のうち
+    /// `on_end "v"` を通る経路がこれで塞がる。
+    #[test]
+    fn shared_string_cell_in_hidden_row_skipped() {
+        let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+      <sheetData>
+        <row r="1" hidden="1">
+          <c r="A1" t="s"><v>0</v></c>
+        </row>
+        <row r="2">
+          <c r="A2" t="s"><v>1</v></c>
+        </row>
+      </sheetData>
+    </worksheet>"#;
+        let shared = vec![
+            "hidden_sst_text".to_string(),
+            "visible_sst_text".to_string(),
+        ];
+        let result =
+            parse_sheet_cells(xml, &shared, true, &std::collections::HashSet::new(), false);
+        assert_eq!(result.len(), 1, "非表示行のセルが残っている: {result:?}");
+        assert_eq!(result[0].0, "A2");
+        assert_eq!(result[0].2, "visible_sst_text");
+    }
+
+    /// `<v/>` の空要素で立ちっぱなしになった `in_v` が、後続セルの数式テキストを
+    /// 値として混入させないこと。
+    ///
+    /// `ParseSheetCellsHandler::on_empty` は全要素を `on_start` に転送するため、
+    /// `<v/>` でも `in_v=true` になる。空要素では End が来ない
+    /// （`run_xml_loop` は `Event::Empty` を `on_empty` にしか流さない）ので
+    /// フラグは残り、次の `<c>` の `<f>` テキストが `value_buf` に流入する。
+    /// それでも結果が汚れないのは、push が起きる `</v>` の直前に必ず来る
+    /// `<v>` Start が `value_buf` を**無条件に**クリアするため。
+    /// この不変条件（`v` / `t` / `c` の各 Start での無条件クリア）が壊れると
+    /// このテストが落ちる。
+    #[test]
+    fn empty_v_element_does_not_leak_following_formula_text() {
+        let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <sheetData>
+            <row r="1">
+              <c r="A1"><v/></c>
+            </row>
+            <row r="2">
+              <c r="A2"><f>SUM(A1:A1)</f><v>3</v></c>
+            </row>
+          </sheetData>
+        </worksheet>"#;
+        let results = parse_sheet_cells(xml, &[], false, &std::collections::HashSet::new(), false);
+        assert_eq!(
+            results,
+            vec![("A2".to_string(), String::new(), "3".to_string())],
+            "空の <v/> の後で数式テキストが値に混入している"
+        );
+    }
+
+    /// `t="n"` を明示した数値セルは `t` 省略時と同じく格納値で照合する。
+    ///
+    /// ECMA-376 の `ST_CellType` は既定値が `n` で、両者は同じ意味。Excel は `t` を省略して
+    /// 書き出すが、`t="n"` を明示する生成ツールもあるため、生成元で検索結果が変わってはならない。
+    #[test]
+    fn explicit_numeric_type_is_searched_like_omitted_type() {
+        let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <sheetData>
+            <row r="1">
+              <c r="A1"><v>1001</v></c>
+              <c r="B1" t="n"><v>1001</v></c>
+            </row>
+          </sheetData>
+        </worksheet>"#;
+        let results = parse_sheet_cells(xml, &[], false, &std::collections::HashSet::new(), false);
+        let refs: Vec<(&str, &str)> = results
+            .iter()
+            .map(|r| (r.0.as_str(), r.2.as_str()))
+            .collect();
+        assert_eq!(refs, vec![("A1", "1001"), ("B1", "1001")]);
+    }
+
+    /// 同一セル内の空 `<t/>` が、後続 run のテキストに前の run を継ぎ足さないこと。
+    ///
+    /// [`empty_v_element_does_not_leak_following_formula_text`] と同じ不変条件を
+    /// `<t>` 分岐で固定する。ただし `<t/>` を**別セル**に置くと間の `<c>` が
+    /// `value_buf` をクリアしてしまい `<t>` 側の clear を壊しても検知できないため、
+    /// 書式付き inlineStr（`<is>` 直下に複数の `<r>`）で同一セル内に閉じ込める。
+    ///
+    /// run 連結の導入で期待値は `["前半後半"]` になった（旧: `["前半", "後半"]`）。
+    /// 連結後も漏洩時は `"前半前半後半"` になるため、変異検知力は保たれる。
+    /// クリア地点は `WmlRunState::on_start` の `"t"` 腕に移っている。
+    #[test]
+    fn empty_t_element_does_not_leak_into_next_run() {
+        let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <sheetData>
+            <row r="1">
+              <c r="A1" t="inlineStr"><is><r><t>前半</t></r><r><rPr><b/></rPr><t/></r><r><t>後半</t></r></is></c>
+            </row>
+          </sheetData>
+        </worksheet>"#;
+        let results = parse_sheet_cells(xml, &[], false, &std::collections::HashSet::new(), false);
+        let texts: Vec<&str> = results.iter().map(|r| r.2.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["前半後半"],
+            "空の <t/> をまたいで前の run のテキストが残っている"
+        );
+    }
+
+    /// テスト1: 共有文字列テーブル（SST）経由の参照が正しく解決される
+    #[test]
+    fn shared_string_resolved() {
+        // sharedStrings 相当のデータを直接スライスとして渡す
+        let shared = vec![
+            "SSTエントリ0".to_string(),
+            "検索対象テキスト".to_string(),
+            "SSTエントリ2".to_string(),
+        ];
+        // t="s" でインデックス 1 を参照するセル
+        let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <sheetData>
+            <row r="1">
+              <c r="A1" t="s"><v>1</v></c>
+            </row>
+          </sheetData>
+        </worksheet>"#;
+        let results = parse_sheet_cells(
+            xml,
+            &shared,
+            false,
+            &std::collections::HashSet::new(),
+            false,
+        );
+        assert_eq!(results.len(), 1, "共有文字列参照セルが1件抽出される");
+        assert_eq!(results[0].0, "A1");
+        assert_eq!(results[0].1, "s");
+        assert_eq!(
+            results[0].2, "検索対象テキスト",
+            "インデックス1の SST エントリが解決される"
+        );
+    }
+
+    /// テスト1補足: 範囲外の SST インデックスは空文字扱いで結果に含まれない
+    #[test]
+    fn shared_string_out_of_range_skipped() {
+        let shared = vec!["only_one".to_string()];
+        let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <sheetData>
+            <row r="1">
+              <c r="A1" t="s"><v>99</v></c>
+            </row>
+          </sheetData>
+        </worksheet>"#;
+        let results = parse_sheet_cells(
+            xml,
+            &shared,
+            false,
+            &std::collections::HashSet::new(),
+            false,
+        );
+        assert!(
+            results.is_empty(),
+            "範囲外 SST インデックスはスキップされる"
+        );
+    }
+
+    /// テスト2: 数式セル（t="str"）の計算済み結果値が検索対象になる
+    #[test]
+    fn formula_cell_value_extracted() {
+        // t="str" は数式の評価済み文字列値を <v> に持つ
+        let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <sheetData>
+            <row r="1">
+              <c r="B2" t="str"><f>CONCATENATE("Hello","World")</f><v>HelloWorld</v></c>
+            </row>
+          </sheetData>
+        </worksheet>"#;
+        let results = parse_sheet_cells(xml, &[], false, &std::collections::HashSet::new(), false);
+        assert_eq!(results.len(), 1, "数式セルの評価済み値が1件抽出される");
+        assert_eq!(results[0].0, "B2");
+        assert_eq!(results[0].1, "str");
+        assert_eq!(results[0].2, "HelloWorld", "計算済み結果値が取得される");
+    }
+
+    /// テスト3: インライン文字列セル（t="inlineStr"）が正しく処理される
+    #[test]
+    fn inline_string_cell_matched() {
+        // inlineStr は <is><t>テキスト</t></is> 構造を持つ
+        let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <sheetData>
+            <row r="1">
+              <c r="C3" t="inlineStr"><is><t>インラインテキスト</t></is></c>
+            </row>
+          </sheetData>
+        </worksheet>"#;
+        let results = parse_sheet_cells(xml, &[], false, &std::collections::HashSet::new(), false);
+        assert_eq!(results.len(), 1, "インライン文字列セルが1件抽出される");
+        assert_eq!(results[0].0, "C3");
+        assert_eq!(results[0].1, "inlineStr");
+        assert_eq!(
+            results[0].2, "インラインテキスト",
+            "インライン文字列テキストが取得される"
+        );
+    }
+
+    /// 書式付き inlineStr の複数 run は1セル1エントリに連結される。
+    ///
+    /// sharedStrings 側は `</si>` で run を連結する（`parse_shared_strings_multi_run`）のに対し、
+    /// inlineStr 側が run ごとに分割されていると、同じ見た目のセルでも格納方式次第で
+    /// run をまたぐ語が検索にヒットしなくなる。この非対称を解消する。
+    #[test]
+    fn inline_string_multi_run_joined() {
+        let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <sheetData>
+            <row r="1">
+              <c r="A1" t="inlineStr"><is><r><t>経</t></r><r><rPr><b/></rPr><t>費</t></r></is></c>
+            </row>
+          </sheetData>
+        </worksheet>"#;
+        let results = parse_sheet_cells(xml, &[], false, &std::collections::HashSet::new(), false);
+        assert_eq!(
+            results,
+            vec![(
+                "A1".to_string(),
+                "inlineStr".to_string(),
+                "経費".to_string()
+            )],
+            "複数 run が連結されていない"
+        );
+    }
+
+    /// inlineStr セル内の `<rPr><strike/>` を持つ run が skip_strikethrough で除外される。
+    ///
+    /// 従来 inlineStr に効くのはセル単位のスタイル（`strike_xf_indices`）だけで、
+    /// run 単位の取り消し線は sharedStrings 側にしかなかった（`parse_shared_strings_skip_strike`）。
+    /// 連結を `WmlRunState` に委ねたことでこの非対称も解消する。
+    #[test]
+    fn inline_string_run_level_strike_excluded() {
+        let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <sheetData>
+            <row r="1">
+              <c r="A1" t="inlineStr"><is><r><rPr><strike/></rPr><t>取消</t></r><r><t>残存</t></r></is></c>
+            </row>
+          </sheetData>
+        </worksheet>"#;
+        let results = parse_sheet_cells(xml, &[], false, &std::collections::HashSet::new(), true);
+        assert_eq!(
+            results,
+            vec![(
+                "A1".to_string(),
+                "inlineStr".to_string(),
+                "残存".to_string()
+            )],
+            "取り消し線 run が除外されていない"
+        );
+    }
+
+    /// `skip_strikethrough=false` のときは取り消し線 run も残る（除外の取りすぎ防止）。
+    #[test]
+    fn inline_string_run_level_strike_kept_when_disabled() {
+        let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <sheetData>
+            <row r="1">
+              <c r="A1" t="inlineStr"><is><r><rPr><strike/></rPr><t>取消</t></r><r><t>残存</t></r></is></c>
+            </row>
+          </sheetData>
+        </worksheet>"#;
+        let results = parse_sheet_cells(xml, &[], false, &std::collections::HashSet::new(), false);
+        assert_eq!(
+            results,
+            vec![(
+                "A1".to_string(),
+                "inlineStr".to_string(),
+                "取消残存".to_string()
+            )],
+            "skip_strikethrough=false なのに run が除外されている"
+        );
+    }
+
+    // ─── inlineStr のふりがな（<rPh>）除外 ──────────────────
+    //
+    // `<is>` は `<si>` と同じ CT_Rst 型なので `<rPh>` / `<phoneticPr>` を同じ形で持つ。
+    // sharedStrings 側（`parse_shared_strings_skips_phonetic` 他）と同じ挙動に揃える。
+
+    #[test]
+    fn inline_string_phonetic_skipped() {
+        let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <sheetData>
+            <row r="1">
+              <c r="A1" t="inlineStr"><is><t>経費</t><rPh sb="0" eb="2"><t>ケイヒ</t></rPh><phoneticPr fontId="1"/></is></c>
+            </row>
+          </sheetData>
+        </worksheet>"#;
+        let results = parse_sheet_cells(xml, &[], false, &std::collections::HashSet::new(), false);
+        assert_eq!(
+            results,
+            vec![(
+                "A1".to_string(),
+                "inlineStr".to_string(),
+                "経費".to_string()
+            )],
+            "ふりがなが本文に連結されている"
+        );
+    }
+
+    #[test]
+    fn inline_string_multiple_phonetic_runs_skipped() {
+        let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <sheetData>
+            <row r="1">
+              <c r="A1" t="inlineStr"><is><r><t>経費</t></r><r><rPr><b/></rPr><t>精算</t></r><rPh sb="0" eb="2"><t>ケイヒ</t></rPh><rPh sb="2" eb="4"><t>セイサン</t></rPh><phoneticPr fontId="1"/></is></c>
+            </row>
+          </sheetData>
+        </worksheet>"#;
+        let results = parse_sheet_cells(xml, &[], false, &std::collections::HashSet::new(), false);
+        assert_eq!(
+            results,
+            vec![(
+                "A1".to_string(),
+                "inlineStr".to_string(),
+                "経費精算".to_string()
+            )],
+            "run は連結し、ふりがなだけを落とすこと"
+        );
+    }
+
+    /// 空要素 `<rPh/>` で「ふりがな内」フラグが立ちっぱなしにならないこと
+    /// （`parse_shared_strings_empty_phonetic_element_keeps_base_text` の inlineStr 版）。
+    #[test]
+    fn inline_string_empty_phonetic_element_keeps_base_text() {
+        let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <sheetData>
+            <row r="1">
+              <c r="A1" t="inlineStr"><is><t>経費</t><rPh sb="0" eb="2"/><phoneticPr fontId="1"/></is></c>
+              <c r="B1" t="inlineStr"><is><t>合計</t></is></c>
+            </row>
+          </sheetData>
+        </worksheet>"#;
+        let results = parse_sheet_cells(xml, &[], false, &std::collections::HashSet::new(), false);
+        let texts: Vec<&str> = results.iter().map(|r| r.2.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["経費", "合計"],
+            "空の <rPh/> の後でテキストが落ちている"
+        );
+    }
+
+    /// `<is>` を省いた `<c t="inlineStr"><t>…</t></c>` でも取りこぼさない。
+    ///
+    /// run コンテナの判定に `<is>` ではなく `in_c` を使う設計の根拠。
+    /// 既存フィクスチャはすべて `<is>` 付きなのでこの形状は他のテストで覆われない。
+    #[test]
+    fn inline_string_without_is_wrapper_extracted() {
+        let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <sheetData>
+            <row r="1">
+              <c r="A1" t="inlineStr"><t>ラッパーなし</t></c>
+            </row>
+          </sheetData>
+        </worksheet>"#;
+        let results = parse_sheet_cells(xml, &[], false, &std::collections::HashSet::new(), false);
+        assert_eq!(
+            results,
+            vec![(
+                "A1".to_string(),
+                "inlineStr".to_string(),
+                "ラッパーなし".to_string()
+            )],
+            "<is> なしの inlineStr が取りこぼされている"
+        );
+    }
+
+    /// セル単位バッファ `is_buf` が前のセルのテキストを持ち越さないこと。
+    /// 空要素 `<c/>`（`on_empty` 経由で `in_c=true` を立てるが `</c>` が来ない）を
+    /// 間に挟んで、新設フラグ `in_c` の stale 経路も同時に踏ませる。
+    ///
+    /// `<c>` での `is_buf.clear()` が抜けると A2 が `"一件目二件目"` になる。
+    /// [`empty_v_element_does_not_leak_following_formula_text`] の inlineStr 版。
+    #[test]
+    fn inline_string_buffer_does_not_carry_over_between_cells() {
+        let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <sheetData>
+            <row r="1">
+              <c r="A1" t="inlineStr"><is><t>一件目</t></is></c>
+              <c r="B1" s="1"/>
+            </row>
+            <row r="2"><c r="A2" t="inlineStr"><is><t>二件目</t></is></c></row>
+          </sheetData>
+        </worksheet>"#;
+        let results = parse_sheet_cells(xml, &[], false, &std::collections::HashSet::new(), false);
+        let texts: Vec<&str> = results.iter().map(|r| r.2.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["一件目", "二件目"],
+            "セルをまたいで inlineStr バッファが持ち越されている"
+        );
+    }
+
+    /// テスト3補足: 非表示行の inlineStr セルは exclude_hidden=true でスキップされる
+    #[test]
+    fn inline_string_hidden_row_skipped() {
+        let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <sheetData>
+            <row r="1" hidden="1">
+              <c r="A1" t="inlineStr"><is><t>非表示テキスト</t></is></c>
+            </row>
+            <row r="2">
+              <c r="A2" t="inlineStr"><is><t>表示テキスト</t></is></c>
+            </row>
+          </sheetData>
+        </worksheet>"#;
+        let results = parse_sheet_cells(xml, &[], true, &std::collections::HashSet::new(), false);
+        assert_eq!(results.len(), 1, "非表示行の inlineStr はスキップされる");
+        assert_eq!(results[0].2, "表示テキスト");
+    }
+
+    // ─── parse_workbook_sheets（テスト4: 非表示シート state 確認）──────
+
+    /// テスト4: parse_workbook_sheets が非表示シートの state="hidden" を返す
+    /// 呼び出し元はこの state を見てスキップするため、パーサーが正しく state を抽出することを確認する
+    #[test]
+    fn hidden_sheet_state_returned() {
+        let xml = r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+                              xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+          <sheets>
+            <sheet name="Sheet1" sheetId="1" r:id="rId1"/>
+            <sheet name="HiddenSheet" sheetId="2" r:id="rId2" state="hidden"/>
+            <sheet name="VeryHidden" sheetId="3" r:id="rId3" state="veryHidden"/>
+          </sheets>
+        </workbook>"#;
+        let sheets = parse_workbook_sheets(xml);
+        assert_eq!(sheets.len(), 3);
+
+        // 通常シート
+        assert_eq!(sheets[0].0, "Sheet1");
+        assert_eq!(sheets[0].2, "", "通常シートの state は空文字");
+
+        // 非表示シート（state="hidden"）
+        assert_eq!(sheets[1].0, "HiddenSheet");
+        assert_eq!(
+            sheets[1].2, "hidden",
+            "非表示シートの state が hidden として返される"
+        );
+
+        // 完全非表示シート（state="veryHidden"）
+        assert_eq!(sheets[2].0, "VeryHidden");
+        assert_eq!(
+            sheets[2].2, "veryHidden",
+            "veryHidden シートの state が正しく返される"
+        );
+    }
+
+    // ─── parse_comments_xml ──────────────────────────────────
+
+    #[test]
+    fn parse_comments_xml_ignores_authors() {
+        // <authors> は意図的に無視される。本文と cell_ref のみが取得できること
+        let xml = r#"<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <authors><author>Test Author</author></authors>
+          <commentList>
+            <comment ref="B2" authorId="0">
+              <text><r><t>note text</t></r></text>
+            </comment>
+          </commentList>
+        </comments>"#;
+        let results = parse_comments_xml(xml);
+        assert_eq!(results, vec![("B2".to_string(), "note text".to_string())]);
+    }
+
+    /// 実体参照はセル値でも欠落しないこと。
+    /// `XmlParseHandler::on_general_ref` の既定（`on_text` 委譲）が効いていることを固定する。
+    /// 既定を no-op に戻すと "R&D" が "RD" になって落ちる。
+    #[test]
+    fn sheet_cell_inline_string_keeps_entity_ref() {
+        let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+          <sheetData>
+            <row r="1">
+              <c r="A1" t="inlineStr"><is><t>R&amp;D Division</t></is></c>
+            </row>
+          </sheetData>
+        </worksheet>"#;
+        let results = parse_sheet_cells(xml, &[], false, &std::collections::HashSet::new(), false);
+        assert_eq!(
+            results,
+            vec![(
+                "A1".to_string(),
+                "inlineStr".to_string(),
+                "R&D Division".to_string()
+            )]
+        );
+    }
+
+    // ─── is_date_format_code ────────────────────────────────
+
+    #[test]
+    fn date_and_time_format_codes_are_dates() {
+        for code in [
+            "yyyy/m/d",
+            "yyyy\\-mm\\-dd",
+            "[$-411]ge.m.d",
+            "[$-411]ggge\"年\"m\"月\"d\"日\"",
+            "[$-F800]dddd\\,\\ mmmm\\ dd\\,\\ yyyy",
+            "h:mm",
+            "h:mm AM/PM",
+            "m\"月\"d\"日\"",
+        ] {
+            assert!(is_date_format_code(code), "{code}");
+        }
+    }
+
+    #[test]
+    fn number_text_and_elapsed_time_format_codes_are_not_dates() {
+        for code in [
+            "General",
+            "0.0%",
+            "#,##0",
+            "0.00E+00",
+            "@",
+            // 引用符・エスケープ・`_`/`*` の次の文字・`[…]` の中は書式記号ではない
+            "_-* #,##0.00\\ \"Ft\"_-;\\-* #,##0.00\\ \"Ft\"_-;_-* \"-\"??\\ \"Ft\"_-;_-@_-",
+            "0\" days\"",
+            "\\d0",
+            "0*s",
+            "0_h",
+            "[Red]0;[Blue]-0",
+            "[$¥-411]#,##0",
+            // 経過時間は日付ではない
+            "[h]:mm:ss",
+            "[mm]:ss",
+            // 最初の区画だけを見る
+            "0;yyyy",
+        ] {
+            assert!(!is_date_format_code(code), "{code}");
+        }
+    }
+
+    #[test]
+    fn number_cell_without_a_style_uses_xf_0_for_the_date_check() {
+        // `s` 省略時の既定値は 0。xf 0 が日付書式なら日付として扱う。文字列セルは対象外
+        let xml = r#"<worksheet><sheetData><row r="1">
+            <c r="A1"><v>46113</v></c>
+            <c r="B1" s="1"><v>46113</v></c>
+            <c r="C1" t="str"><v>46113</v></c>
+        </row></sheetData></worksheet>"#;
+        let dates: Vec<(String, bool)> = parse_sheet_cells_with_dates(
+            xml,
+            &[],
+            false,
+            &HashSet::new(),
+            false,
+            &HashSet::from([0]),
+        )
+        .into_iter()
+        .map(|c| (c.cell_ref, c.is_date))
+        .collect();
+        assert_eq!(
+            dates,
+            vec![
+                ("A1".to_string(), true),
+                ("B1".to_string(), false),
+                ("C1".to_string(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn date_xf_indices_ignore_number_formats_of_conditional_formatting() {
+        // dxfs（条件付き書式の差分書式）の numFmt は cellXfs の番号の意味を変えない。
+        // 空要素の <cellXfs/> の後ろの xf も数えない
+        let xml = r#"<styleSheet>
+  <numFmts count="1"><numFmt numFmtId="176" formatCode="0.0"/></numFmts>
+  <cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="176"/></cellXfs>
+  <dxfs count="1"><dxf><numFmt numFmtId="176" formatCode="yyyy/m/d"/></dxf></dxfs>
+</styleSheet>"#;
+        assert_eq!(parse_date_xf_indices(xml), HashSet::new());
+
+        let empty =
+            r#"<styleSheet><cellXfs/><cellStyles><xf numFmtId="14"/></cellStyles></styleSheet>"#;
+        assert_eq!(parse_date_xf_indices(empty), HashSet::new());
+    }
+
+    // ─── parse_date1904 ─────────────────────────────────────
+
+    #[test]
+    fn date1904_is_read_from_workbook_pr() {
+        let wb = |pr: &str| {
+            format!(
+                r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">{pr}<sheets/></workbook>"#
+            )
+        };
+        assert!(parse_date1904(&wb(r#"<workbookPr date1904="1"/>"#)));
+        assert!(parse_date1904(&wb(r#"<workbookPr date1904="true"/>"#)));
+        assert!(!parse_date1904(&wb(r#"<workbookPr date1904="0"/>"#)));
+        assert!(!parse_date1904(&wb(
+            r#"<workbookPr defaultThemeVersion="164011"/>"#
+        )));
+        assert!(!parse_date1904(&wb("")));
+    }
+
+    // ─── parse_date_xf_indices ──────────────────────────────
+
+    #[test]
+    fn date_xf_indices_follow_implied_and_explicit_number_formats() {
+        let xml = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <numFmts count="3">
+    <numFmt numFmtId="176" formatCode="yyyy/m/d"/>
+    <numFmt numFmtId="177" formatCode="0.0"/>
+    <numFmt numFmtId="34" formatCode="_-* #,##0.00\ &quot;Ft&quot;_-"/>
+  </numFmts>
+  <cellStyleXfs count="1"><xf numFmtId="14"/></cellStyleXfs>
+  <cellXfs count="8">
+    <xf numFmtId="0"/>
+    <xf numFmtId="14"/>
+    <xf numFmtId="31"/>
+    <xf numFmtId="34"/>
+    <xf numFmtId="176"><alignment/></xf>
+    <xf numFmtId="177"/>
+    <xf numFmtId="46"/>
+    <xf numFmtId="56"/>
+  </cellXfs>
+</styleSheet>"#;
+        // 0: General / 3: 34 は明示の通貨書式が暗黙の日付より優先 / 5: 数値 / 6: 経過時間
+        // cellStyleXfs の xf は cellXfs の番号に数えない
+        assert_eq!(parse_date_xf_indices(xml), HashSet::from([1, 2, 4, 7]),);
+    }
+
+    // ─── split_hf_sections ──────────────────────────────────
+
+    #[test]
+    fn split_hf_sections_splits_left_center_right() {
+        assert_eq!(
+            split_hf_sections("&L左の文&C中央の文&R右の文"),
+            vec![
+                (HfSection::Left, "左の文".to_string()),
+                (HfSection::Center, "中央の文".to_string()),
+                (HfSection::Right, "右の文".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn split_hf_sections_strips_formatting_codes_inside_a_word() {
+        // 語の途中に書式コードが挟まっても、表示どおりの文字列になる
+        assert_eq!(
+            split_hf_sections(
+                "&C機&B密&B文&\"ＭＳ ゴシック,太字\"書&12の&Kff0000取&K01+000扱&I&U&E&S&X&Y&O&H注意"
+            ),
+            vec![(HfSection::Center, "機密文書の取扱注意".to_string())]
+        );
+    }
+
+    #[test]
+    fn split_hf_sections_shows_fields_in_excel_notation() {
+        assert_eq!(
+            split_hf_sections("&L&F（&A）&C&P&+1 / &N&R&D &T &Z&G"),
+            vec![
+                (HfSection::Left, "&[ファイル名]（&[シート名]）".to_string()),
+                (
+                    HfSection::Center,
+                    "&[ページ番号]+1 / &[総ページ数]".to_string()
+                ),
+                (HfSection::Right, "&[日付] &[時刻] &[パス]&[図]".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn split_hf_sections_unescapes_double_ampersand() {
+        // `&&R` は区画マーカーではなく文字の `&` と `R`
+        assert_eq!(
+            split_hf_sections("&LR&&D部門"),
+            vec![(HfSection::Left, "R&D部門".to_string())]
+        );
+    }
+
+    #[test]
+    fn split_hf_sections_treats_text_without_a_marker_as_center() {
+        assert_eq!(
+            split_hf_sections("本文&Bだけ"),
+            vec![(HfSection::Center, "本文だけ".to_string())]
+        );
+    }
+
+    #[test]
+    fn split_hf_sections_keeps_unknown_codes_and_a_trailing_ampersand() {
+        // 一覧に無いコードと末尾の単独の `&` は文字として残す
+        assert_eq!(
+            split_hf_sections("&CA&QB&"),
+            vec![(HfSection::Center, "A&QB&".to_string())]
+        );
+    }
+
+    #[test]
+    fn split_hf_sections_stops_reading_a_color_at_its_length() {
+        // RGB は 6 桁、テーマ色は符号の後 3 桁まで。続く本文は残る
+        assert_eq!(
+            split_hf_sections("&L&KFF0000ABC&R&K01+0002x"),
+            vec![
+                (HfSection::Left, "ABC".to_string()),
+                (HfSection::Right, "2x".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn split_hf_sections_drops_the_rest_after_an_unclosed_font_name() {
+        // 閉じない `&"` は残りをフォント名として読み飛ばす（壊れたファイル。DP-XLSX-5）
+        assert_eq!(
+            split_hf_sections("&L前&\"ＭＳ ゴシック後"),
+            vec![(HfSection::Left, "前".to_string())]
+        );
+    }
+
+    #[test]
+    fn split_hf_sections_concatenates_repeated_markers_in_order() {
+        assert_eq!(
+            split_hf_sections("&L前半&C中央&L後半"),
+            vec![
+                (HfSection::Left, "前半後半".to_string()),
+                (HfSection::Center, "中央".to_string()),
+            ]
+        );
+    }
+}

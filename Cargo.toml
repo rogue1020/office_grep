@@ -1,0 +1,147 @@
+[workspace]
+members  = ["crates/gui"]
+resolver = "3"
+
+# ルート Cargo.toml が [workspace] と [package] を両方持つ場合、
+# default-members の既定は「ルートパッケージのみ」になる。明示しないと
+# ルートで叩いた cargo test / cargo build / cargo clippy が gui を対象外にする。
+default-members = [".", "crates/gui"]
+
+# .worktrees/ 配下に git worktree を作ると、その中のパッケージが親を遡って
+# このワークスペースを見つけ、`current package believes it's in a workspace
+# when it's not` で cargo が落ちる。worktree はそれぞれ独立したワークスペース
+# として扱う。
+exclude = [".worktrees"]
+
+[workspace.package]
+version      = "0.1.0"
+edition      = "2024"
+rust-version = "1.99"
+license      = "MIT OR Apache-2.0"
+repository   = "https://github.com/rogue1020/office_grep"
+
+# 全メンバーのバージョンをここに集約する。
+# GUI 側でしか使わないクレートもここに置き、実際にどちらが引くかは
+# 各メンバーの [dependencies] で決める。
+[workspace.dependencies]
+# --- パーサー層（office_grep）---
+zip         = "8"
+quick-xml   = "0.42"
+calamine    = { version = "0.36", features = ["chrono"] }
+rayon       = "1"
+regex       = "1"
+walkdir     = "2"
+encoding_rs = "0.8"
+chardetng   = "1"
+csv         = "1"
+pdf_oxide   = "0.3"
+serde       = { version = "1", features = ["derive"] }
+serde_json  = "1"
+glob        = "0.3"
+chrono      = { version = "0.4", features = ["std"] }
+unicode-normalization = "0.1"
+winreg      = "0.56"
+# open は office_opener.rs（core）と app.rs（gui）の両方が使う
+open        = "5"
+
+# --- GUI 層（office_grep_gui）---
+egui        = "0.36"
+eframe      = { version = "0.36", default-features = false, features = ["default_fonts", "glow", "persistence"] }
+egui_extras = "0.36"
+egui-notify = "0.23"
+egui_inbox  = "0.13"
+egui_table  = "0.10"
+rfd         = "0.17"
+
+# --- dev ---
+tempfile      = "3"
+filetime      = "0.2"
+flate2        = "1"
+# 既定 feature の fork / timeout（rusty-fork）は使わないので外す
+proptest      = { version = "1", default-features = false, features = ["std"] }
+egui_kittest  = "0.36"
+
+# ---------------------------------------------------------------------------
+# パーサー層（ワークスペースルートのパッケージ）
+#
+# egui / eframe には一切依存しない。この境界は `cargo tree -p office_grep -e all`
+# で検証する（dev-dependencies 込みで egui 系がゼロ件であること）。
+# ---------------------------------------------------------------------------
+[package]
+name         = "office_grep"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+repository.workspace   = true
+description  = "Excel・Word・PowerPoint・PDF をフォルダ横断で全文検索するパーサー層"
+keywords     = ["search", "excel", "word", "office", "grep"]
+categories   = ["text-processing"]
+publish      = false
+
+[dependencies]
+zip         = { workspace = true }
+quick-xml   = { workspace = true }
+calamine    = { workspace = true }
+rayon       = { workspace = true }
+regex       = { workspace = true }
+walkdir     = { workspace = true }
+encoding_rs = { workspace = true }
+chardetng   = { workspace = true }
+csv         = { workspace = true }
+pdf_oxide   = { workspace = true }
+serde       = { workspace = true }
+serde_json  = { workspace = true }
+glob        = { workspace = true }
+chrono      = { workspace = true }
+unicode-normalization = { workspace = true }
+open        = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+winreg = { workspace = true }
+
+# windows クレートは .doc COM 自動化実装時に有効化する（現在 doc.rs はスタブ）
+# Win32_System_Com / Win32_System_Ole はウイルス対策ソフトの誤検知リスクが高いため、
+# 実装が完了するまでコメントアウトしておく
+# [target.'cfg(windows)'.dependencies]
+# windows = { version = "0.58", features = [
+#     "Win32_System_Com",
+#     "Win32_System_Ole",
+#     "Win32_Foundation",
+# ] }
+
+# egui_kittest はここに書かない。書くと core のテストビルドだけが egui を引き、
+# テストは全部通るのに分割の効果が消える（silent failure）。UI テストは
+# crates/gui 側の dev-dependencies にある。
+[dev-dependencies]
+tempfile = { workspace = true }
+filetime = { workspace = true }
+flate2 = { workspace = true }
+proptest = { workspace = true }
+
+# profile はワークスペースルートにのみ置く。メンバー側の [profile.*] は
+# 警告付きで無視されるため複製しない。
+
+# dev のデバッグ情報を削る。既定（debug = true）だと 375 ユニット全部が
+# フルのデバッグ情報を吐き、target/ が 4.6 GB まで膨らむ。実測（2026-08-29、
+# 隔離 target dir での cargo test --no-run）:
+#
+#   既定             118.8 秒 / 4.6 GB
+#   下記の設定        —      / 2.1 GB   （コールド −25%、ウォーム 6.5→4.4 秒）
+#
+# 自分のコードは line-tables-only を残す（パニック時のバックトレースで行番号が要る）。
+# 依存クレートは踏み込んでデバッグしないので落とす。`debug = 0` 一律のほうが
+# わずかに速い可能性はあるが、自分のコードの行番号を失う代償に見合わない。
+#
+# 2026-08-28 の CHANGELOG が記録したリンク時のコミット逼迫にも効く方向の変更。
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+opt-level      = 3
+lto            = true
+codegen-units  = 1
+strip          = true
