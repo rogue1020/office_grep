@@ -14,6 +14,8 @@
 
 **CI:** cargo-deny の工程は Docker コンテナ型のアクションで Linux でしか動かないため、`ubuntu-latest` の別ジョブに分けた。
 
+**リリース:** タグ `v0.1.0-rc1` の Release ワークフローが「Generate license.html」で失敗し、exe が添付されなかった。最近の cargo-about は CLI を `cli` feature の後ろに置いており、`cargo install cargo-about --locked` だけではバイナリが入らない（ログでは警告が出たあと、次の行の `cargo about` が「no such command」で失敗した）。`.github/workflows/release.yml` のインストール行に `--features cli` を足した。修正後のワークフローは、タグを打ち直した実行でまだ確認していない。
+
 ## 2026-10-20 分解形（NFD）の本文や結合文字を含む本文が、全角半角を無視する検索で見つからなかったのを直した
 
 **修正:** 全角半角を無視するとき、検索語は文字列全体を NFKC で正規化するのに、本文は 1 文字ずつ正規化していた（半角濁点・半濁点だけは前の文字とまとめていた）。そのため、結合文字が検索語の側でだけ合成され、本文と食い違っていた。たとえば Mac で作ったファイルに多い分解形の `か` + U+3099 は、入力した `が` では見つからなかった。`cafe` + U+0301 のような結合アクセントや、ハングル字母も同じ。本文側の `matcher::normalize_text_with_map` を、一緒に正規化しないと結果が変わる文字をまとめてから NFKC するように変え、結果が文字列全体の NFKC と一致するようにした。仕組みは `ARCHITECTURE.md` DP-SEARCH-1「正規化の単位」。

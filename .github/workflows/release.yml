@@ -30,7 +30,7 @@ jobs:
       # 表面化しない。
       - name: Generate license.html
         run: |
-          cargo install cargo-about --locked
+          cargo install cargo-about --locked --features cli
           cargo about generate about.hbs --workspace > license.html
 
       - name: Upload to GitHub Releases
