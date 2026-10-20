@@ -421,7 +421,9 @@ fn s13_text_unknown_extension_is_searched() {
 // `Decompressor::new()` は deflate 分岐で `flate2::bufread::DeflateDecoder` を
 // 上限なしで生成し、`uncompressed_size` 引数には `allow(unused)` が付いている。
 // `Crc32Reader` もバイト数を数えず、CRC 検証は全量を展開し終えた EOF 後）。
-// したがって宣言値の検査だけでは防御にならず、実読み取りバイト数の制限が要る。
+// そのため当時は宣言値の検査だけでは防御にならず、実読み取りバイト数の制限が要った。
+// zip 9 は宣言値より大きく展開されるとライブラリが Err を返すので、実読み取り量の
+// 制限（2 段目）は今の経路では到達しない多重防御になった（発火させるテストはない）。
 //
 // テストは2層。`s2_forged_header_size_does_not_bypass_entry_limit` が
 // 「xlsx の共有文字列テーブル経路が実際に防御を通っているか」（＝壊れていた配線）を
@@ -618,9 +620,10 @@ fn s2_forged_header_size_does_not_bypass_entry_limit() {
         // 「サイズ制限」だけを見ると 1 段目（宣言値の検査）のメッセージにも含まれる
         // ため弁別にならない。宣言は 1KB なので 1 段目は発火し得ないが、xlsx.rs が
         // 宣言値だけを見る自前チェックに戻る（＝今回直した壊れ方の再発）と 1 段目
-        // 相当のメッセージで素通りしてしまう。2 段目の発火を pin する。
+        // 相当のメッセージで素通りしてしまう。そこで「1 段目のメッセージではない Err」
+        // を合格とする（zip 9 ではライブラリが先に弾く。2 段目は到達しない）。
         Err(msg) => assert!(
-            msg.contains("ヘッダー宣言値"),
+            !msg.contains("ZIP bomb 対策）"),
             "実読み取り量の制限（2段目）以外の理由で失敗している: {msg}"
         ),
         // Ok で返ってくる壊れ方は2種類あり、どちらが起きたかで直す場所が違う。
@@ -723,13 +726,14 @@ fn s2_honest_declared_size_over_limit_is_err() {
     );
 }
 
-/// S-2-5: ヘッダー宣言値を偽装しても、実読み取り量の制限（2段目）で弾かれること。
+/// S-2-5: ヘッダー宣言値を偽装しても弾かれること。
 ///
-/// これが今回塞いだ穴。宣言値は 1 バイトなので 1 段目の
-/// `entry.size() > limit` は素通りする。エラーメッセージで 2 段目が発火した
-/// ことを弁別している（1段目のメッセージには「ヘッダー宣言値」が含まれない）。
+/// かつて塞いだ穴。宣言値は 1 バイトなので 1 段目の `entry.size() > limit` は
+/// 素通りする。zip 8.6 では 2 段目（実読み取り量の制限）が弾いていたが、zip 9 では
+/// ライブラリが先に Err を返す。1 段目のメッセージ（「ZIP bomb 対策）」で終わる文）
+/// でない Err であることを見ている。
 #[test]
-fn s2_forged_declared_size_is_caught_by_read_limit() {
+fn s2_forged_declared_size_is_rejected() {
     let data = vec![b'x'; 65];
     let entries = [ForgedEntry {
         name: "a.xml",
@@ -738,8 +742,8 @@ fn s2_forged_declared_size_is_caught_by_read_limit() {
     }];
     let err = read_forged_with_limit(&entries, "a.xml", 64).unwrap_err();
     assert!(
-        err.contains("ヘッダー宣言値"),
-        "実読み取り量の制限（2段目）で弾かれること: {err}"
+        !err.contains("ZIP bomb 対策）"),
+        "1 段目以外（ライブラリまたは 2 段目）で弾かれること: {err}"
     );
 }
 

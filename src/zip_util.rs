@@ -65,9 +65,13 @@ pub fn read_zip_entry_result_with_limit(
         ));
     }
     // S-2: 二重防御 — 宣言値は攻撃者が自由に書ける数値で、実際の deflate
-    // ストリーム長とは独立している。zip クレートの deflate 経路は展開後
-    // サイズを一切バウンドしない（`Decompressor::new()` は deflate 分岐で
-    // `uncompressed_size` を使わない）ため、実読み取りバイト数も制限する。
+    // ストリーム長とは独立している。zip 8.6 までは deflate 経路が展開後
+    // サイズを一切バウンドしなかった（`Decompressor::new()` は deflate 分岐で
+    // `uncompressed_size` を使わない）ため、実読み取りバイト数も制限していた。
+    // zip 9 は `ZipArchive` 経由の読み取りを宣言値で打ち切る（宣言値より大きく
+    // 展開されるとライブラリが Err を返す）ので、この 2 段目は今の経路では
+    // 到達しない多重防御で、これを発火させるテストはない。ライブラリ側の
+    // 挙動が変わっても防御が落ちないように残している。
     //
     // limit + 1 バイト読んで超過を検出する。黙って切り詰めて成功扱いにすると
     // 「一部だけ読めたパート」が正常な結果として流れ、検索ヒットが静かに
@@ -91,7 +95,15 @@ pub fn read_zip_entry_result_with_limit(
 /// ZIP 内の全エントリ名を収集する
 pub fn zip_names(zf: &mut zip::ZipArchive<std::fs::File>) -> Vec<String> {
     (0..zf.len())
-        .filter_map(|i| zf.by_index(i).ok().map(|e| e.name().to_string()))
+        .filter_map(|i| {
+            zf.by_index(i).ok().map(|e| {
+                // zip 9 の `name()` は復号できない名前でエラーを返す。その場合も
+                // 生のバイト列を lossy に変換して残し、列挙から落とさない。
+                e.name()
+                    .map(|n| n.into_owned())
+                    .unwrap_or_else(|_| String::from_utf8_lossy(e.name_raw()).into_owned())
+            })
+        })
         .collect()
 }
 

@@ -25,9 +25,9 @@ repository   = "https://github.com/rogue1020/office_grep"
 # 各メンバーの [dependencies] で決める。
 [workspace.dependencies]
 # --- パーサー層（office_grep）---
-zip         = "8"
+zip         = "9"
 quick-xml   = "0.42"
-calamine    = { version = "0.36", features = ["chrono"] }
+calamine    = { version = "0.37", features = ["chrono"] }
 rayon       = "1"
 regex       = "1"
 walkdir     = "2"

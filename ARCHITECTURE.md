@@ -170,7 +170,7 @@ main.rs
 | zip | ZIP展開（Office形式はすべてZIPベース） |
 | open | ファイル/URLを外部アプリで開く |
 | quick-xml | XLSX/DOCX/PPTX の XMLストリーム解析（属性値は `normalized_value`）。直接依存は `encoding` feature なし。0.42 で全 API が `&[u8]` から `&str` ベースへ移行したため、タグ名比較は `local_name().as_ref() == "tag"`（文字列リテラル）で書く。0.41 以前の `b"tag"` 形式は使わない。`fastxml`（DOM/XPath/XSD検証ライブラリ）・`anyxml`（SAX/StAX/DOM/XPathを備えるフル仕様準拠パーサー）への置き換えを検討したが、fastxml は内部で `quick-xml ^0.37` をラップしているだけで quick-xml 依存自体は解消されず（直接依存の0.42・間接依存の0.41に続く3世代目の quick-xml が増えるだけ）、anyxml は初版公開が2025年と日が浅い新興クレート（最新の0.15.0も2026-08-31公開。累計DL数が quick-xml の桁違いに少なく実績なし）かつ `anyxml-datetime`/`anyxml-base64` 等 office_grep の用途に不要な子クレート群を引き込むため、いずれも不採用。`libxml`（libxml2 への FFI バインディング）も検討したが、C言語実装のため `.cargo/config.toml` の `crt-static` によるセットアップ不要のシングルバイナリ配布方針と衝突し、ビルドに `vcpkg`/`bindgen`(Clang/LLVM) が新たに必要になる上、safe Rust で得ていたメモリ安全性の保証も弱まるため不採用（2026-09-14 検討） |
-| calamine | .xls (BIFF) 読み取り。0.36 で zip 8系に統一され、calamine 起因の zip 重複共存は解消。現在 quick-xml は直接依存の 0.42 と間接依存の 0.41 が併存する（0.41 の依存元は calamine / pdf_oxide / その配下の office_oxide、および wayland-scanner（Linux/Wayland 限定チェーンのため Windows ビルドでは未使用）。各クレートの 0.42 追従待ち。2026-08-27 時点）。かつて wayland-scanner 経由で残存していた quick-xml 0.39.4（RUSTSEC-2026-0194/0195 の対象）はツリーから消えており、`deny.toml` の ignore も不要になっている |
+| calamine | .xls (BIFF) 読み取り。0.37 で zip 9系に統一され、zip の重複共存はない（zip 8系は RUSTSEC-2026-0367〜0369 の対象のため、直接依存も 9 に上げた）。quick-xml は直接依存・calamine とも 0.42 で、0.41 が残るのは wayland-scanner（Linux/Wayland 限定チェーンのため Windows ビルドでは未使用）だけ（`cargo tree -i quick-xml@0.41.0 --target all`、2026-10-21 確認）。かつて wayland-scanner 経由で残存していた quick-xml 0.39.4（RUSTSEC-2026-0194/0195 の対象）はツリーから消えており、`deny.toml` の ignore も不要になっている |
 | pdf_oxide | PDF テキスト抽出（テキストベースのみ）。純Rust実装で、CID埋め込み日本語フォント（ToUnicode CMap欠落）も抽出可能。純Rustの代替クレート `oxidize-pdf` はより軽量だが同条件下で抽出時に文字欠落・誤変換が確認されたため不採用（2026-07-23）。同クレートの `search` モジュール（`TextSearcher`）による検索置き換えも検討したが、`extract_spans()` を空白連結したテキストへの `find_iter` にすぎず語の分断は解消しない。加えて `SearchResult` の `start_index`/`end_index` が指す連結後テキストは `pub(crate)`（`SearchPageIndex`）で公開されておらず、文脈付きハイライトと `full_value` を組み立てられないため不採用（2026-08-18）。将来 PDF プレビュー上の矩形ハイライトを実装する場合のみ `bbox`/`span_boxes` 目的で再評価する |
 | regex | 正規表現エンジン（DFA、ReDoSに強い）。後読み対応の `fancy-regex` はバックトラック型で ReDoS 耐性が低く不採用（2026-07-23 再確認） |
 | encoding_rs / chardetng | Shift-JIS/EUC-JP/UTF-16 デコード・エンコーディング自動推定 |
@@ -541,7 +541,7 @@ ZIP まわりの防御は **2つの独立した関数**が担う。片方は ZIP
 read_zip_entry_result(archive, name) -> Result<Option<String>, String>  ← ZIP エントリを読む
   → エントリが存在しない                       → Ok(None)
   → ヘッダー宣言の展開後サイズ > 50MB          → Err (S-2 の1段目)
-  → take(50MB + 1) で読み、長さが 50MB 超      → Err (S-2 の2段目＝二重防御)
+  → take(50MB + 1) で読み、長さが 50MB 超      → Err (S-2 の2段目＝二重防御。zip 9 では到達しない)
   → 読めた場合のみ Ok(Some(String))（メモリ上）を返す
 
 read_zip_entry(archive, name) -> Option<String>   ← 上の薄いラッパー
@@ -1080,7 +1080,7 @@ UI 再設計（2026-10）で、詳細設定をインラインで開閉する仕�
 #### DP-PARSER-11: **ZIP エントリの読み出しは `zip_util` に集約し、「不在」と「読み取り失敗」は `read_zip_entry_result()` で区別する**
 
 **結論**: パーサーが `by_name` / `by_index` で ZIP エントリを直接開くことはしない（`src/` でこれらを呼ぶのは `zip_util.rs` 自身だけ）。以下は `zip` クレート経由で読む OOXML / ODF についての話で、`.xls` は calamine の BIFF リーダーが扱う別コンテナ（ZIP ではない）ため対象外。失敗理由を区別しない側は `read_zip_entry()`、「不在なら空で続行・失敗なら中断」を分けたい側は `read_zip_entry_result()`（`Ok(None)` / `Ok(Some)` / `Err`）を使う。S-2 の上限判定は両者の下にある1つの実装だけが持つ。
-**壊れ方**: `xlsx.rs` は `xl/sharedStrings.xml` だけ `by_name` で直読みしていた。`read_zip_entry()` が `Option<String>` しか返さず「不在」と「読み取り失敗」を区別できなかったためで、使い分けの必要そのものは正当だった。しかし直読みに伴って S-2 の防御も自前で持つことになり、`e.size()`（ヘッダー宣言値）の検査だけで実読み取り量の制限が落ちていた。宣言値は攻撃者が自由に書ける数値で、実際の deflate ストリーム長とは独立している。`zip` クレートの deflate 経路は展開後サイズを一切バウンドしない。`compression.rs` の `Decompressor::new()` は deflate 分岐で `flate2::bufread::DeflateDecoder` を上限なしで生成し、`uncompressed_size` 引数には `allow(unused)` が付いている。`Crc32Reader` もバイト数を数えず、CRC 検証は全量を展開し終えた EOF 後にしか走らない。そのため、サイズを偽った 1 エントリで 50MB 上限を無制限に踏み越えられた。S-6（ファイルサイズ上限）は OS メタデータで判定するので、deflate の圧縮率上限 1032:1 を使えば 4MB のファイルが 4GB に展開され、この防御も素通りする。
+**壊れ方**: `xlsx.rs` は `xl/sharedStrings.xml` だけ `by_name` で直読みしていた。`read_zip_entry()` が `Option<String>` しか返さず「不在」と「読み取り失敗」を区別できなかったためで、使い分けの必要そのものは正当だった。しかし直読みに伴って S-2 の防御も自前で持つことになり、`e.size()`（ヘッダー宣言値）の検査だけで実読み取り量の制限が落ちていた。宣言値は攻撃者が自由に書ける数値で、実際の deflate ストリーム長とは独立している。当時（zip 8.6）の `zip` クレートの deflate 経路は展開後サイズを一切バウンドしなかった。`compression.rs` の `Decompressor::new()` は deflate 分岐で `flate2::bufread::DeflateDecoder` を上限なしで生成し、`uncompressed_size` 引数には `allow(unused)` が付いている。`Crc32Reader` もバイト数を数えず、CRC 検証は全量を展開し終えた EOF 後にしか走らなかった。そのため、サイズを偽った 1 エントリで 50MB 上限を無制限に踏み越えられた。**zip 9 では `ZipArchive` 経由の読み取りが宣言値で打ち切られ（宣言値より大きく展開されるとライブラリが Err を返す）、2 段目は今の経路では到達しない多重防御になった**（2026-10-21、zip 9.0.4 のソースで確認。2 段目を発火させるテストはなく、`s2_forged_*` の 2 件はライブラリ側の Err でも合格する）。S-6（ファイルサイズ上限）は OS メタデータで判定するので、deflate の圧縮率上限 1032:1 を使えば 4MB のファイルが 4GB に展開され、この防御も素通りする。
 **トレードオフ**: 上限超過を「黙って切り詰めて成功扱い」にせず `Err` にした。切り詰めた結果を正常な結果として流すと検索ヒットが静かに漏れる ── これは `xlsx.rs` が直読みしてまで避けようとしていたものそのもの。副作用として `read_zip_entry()` も、宣言値を偽ったエントリに対して「切り詰めた `Some`」ではなく `None` を返すようになる。正常な ZIP では到達しない経路なので well-formed なファイルの挙動は変わらない。実読み取りは `take(50MB + 1)`。ちょうど `50MB` にすると「上限ちょうどの正当なエントリ」と「切り詰められた巨大エントリ」が区別できない。
 **回帰テスト**: `tests/integration/security.rs` の `s2_*`。上限判定そのものは `read_zip_entry_result_with_limit()` に 64 バイトを渡す高速テスト（常時実行）で、xlsx 経路が実際にその防御を通っているかは実寸 50MB のフィクスチャを `search_xlsx_file` に通すテストで見る（常時実行する。`#[ignore]` にしない理由は `docs/TESTING.md` の S-2）。
 
