@@ -1,0 +1,30 @@
+version: 2
+
+updates:
+  # Rust の依存クレート。ルートは [workspace] と [package] の両方を持つため、
+  # "/" の Cargo.lock が GUI 側（crates/gui）の依存も含めて更新対象になる。
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      # egui エコシステムはバージョン結合が強い（egui-notify などが特定の
+      # マイナー版に固定される）ので、1 つの PR にまとめて一緒に上げる。
+      egui:
+        patterns:
+          - "egui"
+          - "egui-*"
+          - "egui_*"
+          - "eframe"
+          - "epaint"
+          - "epaint_*"
+          - "emath"
+          - "ecolor"
+
+  # GitHub Actions。タグ（@v4 など）の指す先が更新されたときの追従用。
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
