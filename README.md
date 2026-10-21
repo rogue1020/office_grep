@@ -40,8 +40,8 @@ Excel・Word・PowerPoint・PDF・テキストファイルをフォルダ横断�
 
 ## 使い方
 
-1. [Releases](../../releases) から `office_grep.exe` をダウンロード
-2. ダブルクリックで起動（インストール不要）
+1. [Releases](../../releases) から `office_grep-<バージョン>-windows-x64.zip` をダウンロードして展開
+2. 中の `office_grep.exe` をダブルクリックで起動（インストール不要）
 3. 検索フォルダとキーワードを入力して「▶ 検索」
 
 詳細な操作方法は [ユーザーガイド](docs/userguide.md) を参照してください。
@@ -107,8 +107,14 @@ OfficeGrep 自身のソースコードは **MIT OR Apache-2.0** のデュアル�
 
 ただし、コンパイル済みバイナリには Apache-2.0 のみのサードパーティクレート（winit・glutin 等）が含まれるため、バイナリの配布には **Apache-2.0 の遵守が必要**です。
 
-サードパーティクレートのライセンスは、[Releases](../../releases) に添付している `license.html`（リリースビルド時に生成）に記載しています。
-埋め込みフォントのライセンスは [assets/NotoSansJP-OFL.txt](assets/NotoSansJP-OFL.txt)（SIL OFL 1.1）を参照してください。
+[Releases](../../releases) の ZIP には、`office_grep.exe` と一緒に次のライセンス文書を入れています。**バイナリを再配布するときは、ZIP の中身をそのまま（フォルダごと）渡してください。**
+
+- `LICENSE-MIT` / `LICENSE-APACHE`: OfficeGrep 自身のライセンス
+- `license.html`: サードパーティクレートのライセンス（リリースビルド時に生成）
+- `THIRD_PARTY_NOTICES.txt`: 依存クレートが取り込んでいる他プロジェクトのコードの表示（MIT。`subsetter` の NOTICE から転記）
+- `NotoSansJP-OFL.txt`: 埋め込みフォントのライセンス（SIL OFL 1.1。[assets/NotoSansJP-OFL.txt](assets/NotoSansJP-OFL.txt) と同じもの）
+
+ZIP のハッシュ（SHA256）は、同じ Release の `SHA256SUMS.txt` で確認できます。
 
 複数ライセンスを持つクレートについては、許容的ライセンスを選択しています。
 

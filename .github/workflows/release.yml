@@ -9,6 +9,12 @@ jobs:
   build:
     runs-on: windows-latest
 
+    # Windows ランナーの既定シェルは PowerShell で、途中の行が失敗しても次の行が走り、
+    # 原因が後ろの行のエラーに見えて診断が遠回りになる。bash（-e 付き）なら失敗した行で止まる。
+    defaults:
+      run:
+        shell: bash
+
     permissions:
       contents: write
 
@@ -30,13 +36,26 @@ jobs:
       # 表面化しない。
       - name: Generate license.html
         run: |
-          cargo install cargo-about --locked --features cli
+          cargo install cargo-about --version 0.9.2 --locked --features cli
           cargo about generate about.hbs --workspace --output-file license.html
+
+      # exe だけが単体で渡ると、Apache-2.0（サードパーティクレート）と OFL 1.1
+      # （同梱フォント）が求めるライセンス文書が欠ける。ライセンス文書を exe と同じ
+      # フォルダに入れた ZIP を配布物にする。SHA256 は ZIP 自体のハッシュ。
+      - name: Package
+        run: |
+          dir="office_grep-${GITHUB_REF_NAME}-windows-x64"
+          mkdir "$dir"
+          cp target/release/office_grep.exe LICENSE-MIT LICENSE-APACHE license.html THIRD_PARTY_NOTICES.txt assets/NotoSansJP-OFL.txt "$dir/"
+          7z a -tzip "$dir.zip" "$dir"
+          sha256sum "$dir.zip" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Upload to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            target/release/office_grep.exe
-            license.html
+            office_grep-*-windows-x64.zip
+            SHA256SUMS.txt
+          fail_on_unmatched_files: true
           generate_release_notes: true

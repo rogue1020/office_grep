@@ -2,6 +2,12 @@
 
 ---
 
+## 2026-10-21 リリースの配布物を、ライセンス文書を同梱した ZIP にした
+
+**リリース:** `office_grep.exe` と `license.html` を別々に添付していたのをやめ、`office_grep-<タグ>-windows-x64.zip` にまとめた。中身は `office_grep.exe`・`LICENSE-MIT`・`LICENSE-APACHE`・`license.html`・`THIRD_PARTY_NOTICES.txt`・`NotoSansJP-OFL.txt`。`THIRD_PARTY_NOTICES.txt`（新規）は、依存の `subsetter` が取り込んでいる fonttools などのコードの MIT 表示で、cargo-about は NOTICE ファイルを拾わないため `license.html` に載らない。exe だけが単体で渡ると、Apache-2.0（サードパーティクレート）と OFL 1.1（同梱フォント）が求めるライセンス文書が欠けるため。別に ZIP の SHA256 を `SHA256SUMS.txt` として添付する。README の「使い方」とライセンス節を ZIP 前提に直した。
+
+**リリースワークフロー:** 全工程の既定シェルを PowerShell から bash に変え、途中の行が失敗したらそこで止まるようにした。`cargo install cargo-about` は、ローカルと以前のリリース実行で動いた 0.9.2 に固定した。ZIP の作成には `7z` を使い、Upload 工程には `fail_on_unmatched_files: true` を付けた。**このワークフロー全体（bash の既定化、Package 工程、glob でのアップロード、7z が使えること）は、まだタグを打った実行で確認していない。**
+
 ## 2026-10-21 公開前のセキュリティ点検で見つかった 3 件を直した
 
 **修正:**
