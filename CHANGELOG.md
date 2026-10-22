@@ -2,6 +2,12 @@
 
 ---
 
+## 2026-10-22 公開前に、文書とコメントの古い記述を直した
+
+**文書:** 公開履歴に存在しないコミットハッシュ（CHANGELOG・ARCHITECTURE・ソースコードのコメントの計 23 か所）と、公開しない内部メモ（`docs/superpowers/`）へのパス参照を外した。ソースコードはコメントだけを直し、挙動は変えていない。`docs/TESTING.md` の開発環境固有の言い回しを一般的な表現に直した。
+
+**設定のコメント:** `deny.toml` の RUSTSEC-2026-0192 の理由を、実際の依存経路（`pdf_oxide` 経由。`cargo tree -i ttf-parser` で確認）に合わせた。`dependabot.yml` の github-actions のコメントを、新しいバージョンのタグへの追従という実態に合わせた。
+
 ## 2026-10-21 Dependabot の更新 PR を設定した
 
 **依存:** `.github/dependabot.yml` を追加した。`cargo`（ルートの `Cargo.lock` が GUI 側も含む）と `github-actions` を毎週確認し、更新があれば PR を出す。egui 系（`egui*`・`eframe`・`epaint*`・`emath`・`ecolor`）はバージョン結合が強いので、1 つの PR にまとめる。これまで有効にしていたのは脆弱性アラートだけで、更新 PR は出なかった。設定ファイルの検証は構文（YAML）までで、Dependabot の実際の動作は push 後にリポジトリの Insights → Dependency graph → Dependabot で確認する。
@@ -43,7 +49,7 @@
 ## 2026-10-17 `run_with_bounded_timeout` のテストを `assert_matches!` に置き換えた
 
 **変更（テストのみ。動作は変えていない）:** Rust 1.96 で安定化した `assert_matches!` を使い、`searcher.rs` のテスト 6 箇所の `assert!(matches!(…))` を置き換えた。これまでは失敗しても「一致しなかった」としか出なかったが、今は実際に返った値（`left: Completed(42)` など）が表示される。値を表示するために、`BoundedRun<T>` に `#[derive(Debug)]` を足した。`assert_matches!` は prelude に無いため、テストモジュールで `use std::assert_matches;` している。
-- 必要な Rust のバージョン（`Cargo.toml` の `rust-version`）は、88acb2e で 1.95 から 1.99 に上がっている。この変更で、テストは 1.95 ではコンパイルできなくなる。`README.md` と `CONTRIBUTING.md` の「Rust 1.95 以上」を「1.99 以上」に直した。
+- 必要な Rust のバージョン（`Cargo.toml` の `rust-version`）は、1.95 から 1.99 に上がっている。この変更で、テストは 1.95 ではコンパイルできなくなる。`README.md` と `CONTRIBUTING.md` の「Rust 1.95 以上」を「1.99 以上」に直した。
 - 期待値をわざと `Completed(43)` に変えるとテストが落ち、実際の値が表示されることを確認済み。
 - Rust 1.99 で使えるようになった機能をほかにも調べたが、置き換える箇所はなかった。`String::from_utf16le_lossy` で `text.rs` の UTF-16 デコードを置き換える案は採らなかった。encoding_rs と違って先頭の BOM を取り除かないため。
 - allow-by-default の lint `dead_code_pub_in_binary`（1.97）も入れなかった。gui クレートはモジュールがすべて非公開なので、未使用の `pub` は既存の `dead_code` がすでに拾っている。workspace 全体で有効にすると、lib のテストハーネスで、gui から使っている `pub` 項目が誤検知される。
@@ -52,7 +58,7 @@
 
 ## 2026-10-13 日本語入力の確定と前後してクリックで欄を離れたとき、欄へ引き戻さないようにした
 
-**修正:** 日本語入力の確定と同じころに欄の外（空白やボタン）をクリックすると、フォーカスが欄へ引き戻されることがあった。確定直後に欄がフォーカスを失ったときの引き戻しには、「マウスで離れたなら戻さない」という例外がある（a201aab）。ところがこの例外は押下で判定しており、egui 0.36 が空白やボタンのクリックで欄のフォーカスを外すのは解放のフレームなので、押下・解放・確定が同じフレームに揃ったときしか効いていなかった。今は、フォーカスを失ったフレームに押下かクリックがあった欄を記録し、次のフレームまで見る（別のテキスト欄へは押下のフレームで移るので、押下も見る）。確定のフレームの Enter は、クリックで離れた欄でも検索に使わない（離れた欄は次のフレームも「フォーカスを失った」扱いのため、移った先の欄の Enter で検索を起動していた）。仕組みと、守っていない並び（移った先が後に描かれ、確定が押下の次のフレームに届く場合。以前と同じ）は `ARCHITECTURE.md`「IME 制御」。
+**修正:** 日本語入力の確定と同じころに欄の外（空白やボタン）をクリックすると、フォーカスが欄へ引き戻されることがあった。確定直後に欄がフォーカスを失ったときの引き戻しには、「マウスで離れたなら戻さない」という例外がある。ところがこの例外は押下で判定しており、egui 0.36 が空白やボタンのクリックで欄のフォーカスを外すのは解放のフレームなので、押下・解放・確定が同じフレームに揃ったときしか効いていなかった。今は、フォーカスを失ったフレームに押下かクリックがあった欄を記録し、次のフレームまで見る（別のテキスト欄へは押下のフレームで移るので、押下も見る）。確定のフレームの Enter は、クリックで離れた欄でも検索に使わない（離れた欄は次のフレームも「フォーカスを失った」扱いのため、移った先の欄の Enter で検索を起動していた）。仕組みと、守っていない並び（移った先が後に描かれ、確定が押下の次のフレームに届く場合。以前と同じ）は `ARCHITECTURE.md`「IME 制御」。
 - テストを `input_panel.rs` に 8 本足した。押下・解放・確定の届くフレームを 4 通りに変えたもの（以前の例外でも効く同フレームの並びを含む）、欄の中をクリックした次のフレームと、別の欄から検索語欄へクリックで移った次のフレームに、確定と Enter が同時に届いても検索を起動しないもの（2 本）、フォルダ欄や日付「以後」の欄を押下したフレームに確定が届いても引き戻さないもの（2 本）。欄の中・別の欄の 2 本は、途中の実装（直近 2 フレームのクリックの有無だけで判定する、記録が欄ごとでない）が実際に壊していた。記録する・押下も記録する・次のフレームも見る・失ったフレームだけを記録する・欄ごとに見る・確定のフレームは Enter で検索しない、の各部品と、フォルダ欄の `gained_focus()` で確定フラグを戻す処理は、壊すと対応するテストが落ちることを確認済み。
 - 未確認: winit が IME の確定をどのフレームで届けるか。そのため、ずれた並びが実機でどのくらい起きるかは確かめていない。
 
@@ -508,11 +514,11 @@ fuzzy 有効時に引数 `pattern` を捨てて `criteria.search_pattern` から
 
 ## 2026-09-19 図形名を検索対象に追加・PDF の失敗ページ読み飛ばし（並列開発 3 件の統合）
 
-機能候補の検討（`docs/superpowers/specs/2026-08-20-three-proposals-triage.md` の続き）で
+機能候補の検討（先行する内部の調査メモの続き）で
 選んだ項目を、worktree 上の別ブランチで並列実装して main に統合した。コードは各ブランチの
 コミット、ドキュメント追従（本エントリ・`docs/KNOWN_LIMITATIONS.md`）は統合後にまとめて行った。
 
-### 機能追加: 図形名（`cNvPr` / `docPr` の `name` 属性）を xlsx / docx / pptx の検索対象に（`7615b34`）
+### 機能追加: 図形名（`cNvPr` / `docPr` の `name` 属性）を xlsx / docx / pptx の検索対象に
 
 - `ItemType::ShapeName`（"図形名"）を追加し、既存の代替テキスト（`descr`）収集と同じ要素・
   同じ走査範囲から `name` 属性を取り、`location="図形"` の独立行として返す。Excel/PowerPoint の
@@ -527,7 +533,7 @@ fuzzy 有効時に引数 `pattern` を捨てて `criteria.search_pattern` から
   `tests/fixtures/GIF/411_GIF説明資料.pptx` に `flowChartProcess`×12 / `flowChartDecision`×4 /
   `custGeom` / `grpSp` / `txBox` が実在することを確認して前提が外れた。今回はその (a) フラット版
 
-### 改善: PDF の一部ページが抽出に失敗してもファイル全体をスキップしない（`e9cfe0d`）
+### 改善: PDF の一部ページが抽出に失敗してもファイル全体をスキップしない
 
 - ページループを純粋関数 `assemble_pages_text` に切り出し、失敗ページは空文字列のスロットとして
   `\x0C` 区切りを維持したまま残りを検索する（後続ページの「ページN」番号は不変）。全ページ失敗時のみ
@@ -539,7 +545,7 @@ fuzzy 有効時に引数 `pattern` を捨てて `criteria.search_pattern` から
 - 読み飛ばしたページの通知は未実装（パーサー共通の戻り値型の変更が必要）。
   `docs/KNOWN_LIMITATIONS.md` の項目を「通知されない」に書き換え、ロードマップに追加
 
-### 性能: `file_not_contains` の N パターンを 1 本の正規表現に結合し再パースを 1 回に（`559c3e7`）
+### 性能: `file_not_contains` の N パターンを 1 本の正規表現に結合し再パースを 1 回に
 
 - `matcher::build_combined_pattern` を追加。各パターンを従来どおり `build_pattern` で個別に検証
   （エラー文言の帰属を維持）した後、正規化・エスケープ済み文字列を `(?:p1)|(?:p2)|…` で結合し
@@ -1179,7 +1185,7 @@ timeout になる（パースループが終端しなくなるため）。missed
 ベースラインビルド 284 秒）、かつ並列ビルドが失敗するため `--jobserver-tasks 1` が
 必須だった。そのため用途を「候補の列挙のみ」に限定し、実際に潰すのは手動としていた。
 
-その後のワークスペース分割（`25db6b1`）と統合テストの 1 バイナリ化（`419a08f`）により
+その後のワークスペース分割と統合テストの 1 バイナリ化により
 前提が変わったため、実測し直して記述を全面的に改めた。
 
 ### 何が変わったか（2026-08-28 実測）
@@ -1791,7 +1797,7 @@ egui 既定（gray 248）の前提で選ばれていた `warn_fg_color` / `hyper
 失われていることが判明した。**未実装ではなく退行**である。
 
 - 2026-03-24「改善: UI応答速度改善」で `ScrollArea+for` → `TableBuilder::rows()` に置き換え、行仮想化を導入
-- 2026-04-09 `e395abb`「TableBuilder周辺のCell・行ハイライトを整理」が、**「ソート・行選択・ヘッダー不要なパネルに TableBuilder は過剰」**という理由で `body.rows()` ごと素のループへ置き換え
+- 2026-04-09 のコミット「TableBuilder周辺のCell・行ハイライトを整理」が、**「ソート・行選択・ヘッダー不要なパネルに TableBuilder は過剰」**という理由で `body.rows()` ごと素のループへ置き換え
 
 TableBuilder が過剰という判断自体は妥当だったが、**`.rows()` が同時に仮想化 API でもある点が
 機能の棚卸しから漏れた**。列挙した機能（ソート・行選択・ヘッダー）の外側にあった性質が落ちた形。
@@ -1895,7 +1901,7 @@ egui は毎フレーム再描画するので、コストは「開いた瞬間」
 
 ### 背景
 
-`grep -rn "rPh|phoneticPr" tests/ src/` が 0 件で、ふりがなに対するフィクスチャが1件も存在しなかった。`8b9157a` で inlineStr の run 収集を `WmlRunState` に委譲した結果、`<is>` 直下の `<rPh>` も本文と連結されるようになったが、これは新規の欠陥ではなく `ParseSharedStringsHandler` が以前から持っていた挙動を継承したもの。どちらの経路もテストで固定されていなかった。
+`grep -rn "rPh|phoneticPr" tests/ src/` が 0 件で、ふりがなに対するフィクスチャが1件も存在しなかった。のちに inlineStr の run 収集を `WmlRunState` に委譲した結果、`<is>` 直下の `<rPh>` も本文と連結されるようになったが、これは新規の欠陥ではなく `ParseSharedStringsHandler` が以前から持っていた挙動を継承したもの。どちらの経路もテストで固定されていなかった。
 
 実測した変更前の挙動（両経路とも同じ）:
 
@@ -1939,7 +1945,7 @@ egui は毎フレーム再描画するので、コストは「開いた瞬間」
 
 4ヶ月前の未マージブランチで「Critical #2」として挙がっていた指摘のうち、現在も有効だった分割部分を実装した。同ブランチの他の指摘の扱いは 2026-08-16 のエントリを参照。
 
-前段として `3ea2f56` で安全網テストを追加済み。分割で関数境界を跨ぐ `done_count` / `total` / `cancel` は、取り違えても結果件数が変わらないため既存テストでは検知できない。
+前段として安全網テストを追加済み。分割で関数境界を跨ぐ `done_count` / `total` / `cancel` は、取り違えても結果件数が変わらないため既存テストでは検知できない。
 
 ### リファクタリング
 
@@ -2018,7 +2024,7 @@ inlineStr セルの検索結果が変わる。run をまたぐ語がヒットす
 
 4ヶ月前の未マージブランチ（2026-04-25）で指摘されていた「Critical #1」を、現在のコードに対して実装し直した。ブランチ自体は取り込まず破棄する。理由は、拡張子マッピングの集約先を `file_format.rs` にする設計で、その後 main が採った `FileSearcher::extensions()`（各パーサーが自分の拡張子を持つ）と正反対であり、さらに 2026-07-02 に廃止した `docs/CODEMAPS/` の更新を含むため。
 
-同ブランチの他の指摘の現状: 「Critical #3（拡張子マッピングの単一の真実源化）」と「A/B（`.expect()` の除去）」は main が別設計で解決済み。「D（テスト5件追加、210→215）」は現在 290件超で追い越し済み。「Critical #2（seq_files のキャンセルチェックを par_iter 側と対称に追加）」は事実誤認で、分岐点（`9d53124`）の時点で既に `for file_path in &seq_files` の先頭に `if cancel.load(...) { break; }` が存在していた。残る「Critical #2a（`start_search()` の分割）」は現在も有効な指摘だが、`searcher.rs` のテストが薄く安全網の調査が先に必要なため本コミットには含めない。
+同ブランチの他の指摘の現状: 「Critical #3（拡張子マッピングの単一の真実源化）」と「A/B（`.expect()` の除去）」は main が別設計で解決済み。「D（テスト5件追加、210→215）」は現在 290件超で追い越し済み。「Critical #2（seq_files のキャンセルチェックを par_iter 側と対称に追加）」は事実誤認で、分岐点の時点で既に `for file_path in &seq_files` の先頭に `if cancel.load(...) { break; }` が存在していた。残る「Critical #2a（`start_search()` の分割）」は現在も有効な指摘だが、`searcher.rs` のテストが薄く安全網の調査が先に必要なため本コミットには含めない。
 
 ### リファクタリング
 
@@ -2109,7 +2115,7 @@ inlineStr セルの検索結果が変わる。run をまたぐ語がヒットす
 
 ### 背景
 
-OOXML/ODF の低推奨項目調査（`docs/superpowers/2026-08-01-handoff-ooxml.md` §4、pptx 埋め込みオブジェクトを除く）を実装した。あわせて調査中に発見した、docx 本文/ヘッダー・フッターの表セルが検索結果に二重ヒットする既存バグ（本番影響あり）を修正した。
+OOXML/ODF の低推奨項目調査（内部の調査メモ §4、pptx 埋め込みオブジェクトを除く）を実装した。あわせて調査中に発見した、docx 本文/ヘッダー・フッターの表セルが検索結果に二重ヒットする既存バグ（本番影響あり）を修正した。
 
 ### バグ修正
 
@@ -2159,14 +2165,14 @@ OOXML の未対応パート調査で見つかった残り項目のうち、xlsx 
 ## 2026-08-02 docProps/custom.xml・app.xml、docx グラフ・SmartArt を検索対象に追加
 
 ### 背景
-`docs/superpowers/2026-08-01-handoff-ooxml.md`（OOXML 対応範囲調査）で見つかった未対応パートのうち、xlsx/docx/pptx 共通の `docProps/custom.xml`（カスタムプロパティ）・`docProps/app.xml`（会社名・管理者）、および docx のグラフ・docx/pptx の SmartArt（`diagrams/data*.xml`）を実装した。
+内部の調査メモ（OOXML 対応範囲調査）で見つかった未対応パートのうち、xlsx/docx/pptx 共通の `docProps/custom.xml`（カスタムプロパティ）・`docProps/app.xml`（会社名・管理者）、および docx のグラフ・docx/pptx の SmartArt（`diagrams/data*.xml`）を実装した。
 
 ### 機能追加
 - xlsx/docx/pptx の3形式で `docProps/custom.xml`（ユーザー定義プロパティ）・`docProps/app.xml`（会社名・管理者）を検索対象に追加
 - docx で `word/document.xml.rels` 経由の埋め込みグラフを検索対象に追加（`ItemType::Chart`）
 - docx/pptx で SmartArt（`diagrams/data*.xml`）を検索対象に追加。新規 `ItemType::Diagram`（"図表"）で表示
   - pptx は既存のチャート配線コードを拡張（チャート機能自体は本変更以前から対応済み）
-  - SmartArt は実ファイル回帰テストで確認済み（Federal Data Strategy / 調達内容、詳細: `docs/superpowers/2026-08-01-handoff-ooxml.md`）。docx グラフの rels 構造は合成フィクスチャのみで検証（詳細: `ARCHITECTURE.md`「DOCX（docx.rs）」）
+  - SmartArt は実ファイル回帰テストで確認済み（Federal Data Strategy / 調達内容、詳細は内部の調査メモ）。docx グラフの rels 構造は合成フィクスチャのみで検証（詳細: `ARCHITECTURE.md`「DOCX（docx.rs）」）
 
 ### ドキュメント更新
 - `docs/PARSERS.md`: xlsx/docx/pptx 行にカスタムプロパティ・会社名/管理者、docx 行にグラフ・SmartArt、pptx 行に SmartArt を追記
@@ -2369,10 +2375,10 @@ ODF 文脈幅以外は振る舞い不変。`cargo test` 全緑・`cargo lint` �
 
 ## 2026-05-31 依存クレート更新（calamine 0.35 / quick-xml 0.40）
 
-### calamine 0.34 → 0.35（f23bd8a）
+### calamine 0.34 → 0.35
 - API 据え置き（破壊的変更なし）。perf 改善・XLS/XLSX フォーミュラ展開／BIFF5 パニックのバグ修正を取り込み
 
-### quick-xml 0.39 → 0.40（9075b24）
+### quick-xml 0.39 → 0.40
 - `Attribute::decode_and_unescape_value()` が 0.40 で非推奨化されたため、`cargo lint`（`clippy -- -D warnings`）が落ちる
 - 全 6 箇所を `decoded_and_normalized_value(XmlVersion::Implicit1_0, reader.decoder())` へ移行
   - `excel/xlsx_xml.rs`（`parse_workbook_sheets` 1 / `parse_strike_xf_indices` 2）

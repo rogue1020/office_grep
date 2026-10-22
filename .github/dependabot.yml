@@ -22,7 +22,7 @@ updates:
           - "emath"
           - "ecolor"
 
-  # GitHub Actions。タグ（@v4 など）の指す先が更新されたときの追従用。
+  # GitHub Actions。使っているアクションの新しいバージョン（@v4 → @v5 など）への追従用。
   - package-ecosystem: github-actions
     directory: "/"
     schedule:

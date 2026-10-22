@@ -1285,7 +1285,7 @@ mod tests {
 
     /// 変換中（Preedit が非空）の Tab ではフォーカスが検索語欄から移らない。
     /// `ime_text_field_inner` の `.lock_focus(*ime_composing)` を守る。
-    /// e3c38d7 の変換中 Tab 保護の後継（当時の `ctx.input_mut` 方式は 2026-04-08 に lock_focus 方式へ置換）。
+    /// 変換中 Tab 保護の後継（当時の `ctx.input_mut` 方式は 2026-04-08 に lock_focus 方式へ置換）。
     #[test]
     fn tab_while_ime_composing_keeps_focus_in_the_pattern_field() {
         let mut h = app_harness(default_window(), AppState::default());
@@ -1308,9 +1308,9 @@ mod tests {
     }
 
     /// 確定（Commit）と同じフレームの Enter では検索を起動せず、フォーカスも欄に残す。
-    /// `handle_input_field_enter` の `ime_committed_this_frame` 分岐を守る（d15fc25 から存在）。
+    /// `handle_input_field_enter` の `ime_committed_this_frame` 分岐を守る（当初から存在）。
     /// 対照（IME なしの Enter で起動する）は app.rs の `enter_in_pattern_field_starts_search_when_idle`。
-    /// 同じ分岐の `left_by_click`（7196d9d → a201aab の後継）は、下の「クリックと確定が近いフレームで重なる」8 件が守る。
+    /// 同じ分岐の `left_by_click`（旧実装の後継）は、下の「クリックと確定が近いフレームで重なる」8 件が守る。
     #[test]
     fn enter_in_the_same_frame_as_ime_commit_does_not_start_a_search() {
         let mut h = app_harness(default_window(), AppState::default());
@@ -1548,7 +1548,7 @@ mod tests {
     }
 
     /// Commit も Disabled も来ない IME でも、別の欄へフォーカスが移れば `ime_composing` の残留は解け、
-    /// その欄で Tab が効く（次の部品へ進める）。`gained_focus()` での解除を守る（fee577a）。
+    /// その欄で Tab が効く（次の部品へ進める）。`gained_focus()` での解除を守る。
     #[test]
     fn stale_ime_composing_is_cleared_when_another_field_gains_focus() {
         let mut h = app_harness(default_window(), AppState::default());
@@ -1573,7 +1573,7 @@ mod tests {
     }
 
     /// 詳細ポップオーバーの欄（ファイル名フィルタ）でも、確定と同フレームの Enter で検索は起動しない。
-    /// `advanced_text_row` の `handle_input_field_enter` を守る（cb649da: 詳細設定の欄への接続）。対照は `enter_in_an_advanced_field_starts_a_search_without_ime`。
+    /// `advanced_text_row` の `handle_input_field_enter` を守る（詳細設定の欄への接続）。対照は `enter_in_an_advanced_field_starts_a_search_without_ime`。
     #[test]
     fn enter_in_the_same_frame_as_ime_commit_in_an_advanced_field_does_not_start_a_search() {
         let role = egui::accesskit::Role::TextInput;
@@ -1592,7 +1592,7 @@ mod tests {
     }
 
     /// 確定したフレームの次のフレーム以降の Enter では、検索が起動する。
-    /// フレーム先頭の `ime_committed_this_frame = false` のリセットを守る（d15fc25 から存在）。
+    /// フレーム先頭の `ime_committed_this_frame = false` のリセットを守る（当初から存在）。
     /// 消すと、一度確定した後は Enter のたびにフォーカスを戻す分岐に入り、検索が二度と起動しない。
     #[test]
     fn enter_in_a_later_frame_than_ime_commit_starts_a_search() {
