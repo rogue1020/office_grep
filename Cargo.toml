@@ -45,9 +45,9 @@ winreg      = "0.56"
 open        = "5"
 
 # --- GUI 層（office_grep_gui）---
-egui        = "0.36"
-eframe      = { version = "0.36", default-features = false, features = ["default_fonts", "glow", "persistence"] }
-egui_extras = "0.36"
+egui        = "0.37"
+eframe      = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "persistence"] }
+egui_extras = "0.37"
 egui-notify = "0.23"
 egui_inbox  = "0.13"
 egui_table  = "0.10"
@@ -59,7 +59,7 @@ filetime      = "0.2"
 flate2        = "1"
 # 既定 feature の fork / timeout（rusty-fork）は使わないので外す
 proptest      = { version = "1", default-features = false, features = ["std"] }
-egui_kittest  = "0.36"
+egui_kittest  = "0.37"
 
 # ---------------------------------------------------------------------------
 # パーサー層（ワークスペースルートのパッケージ）
