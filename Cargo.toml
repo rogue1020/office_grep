@@ -137,11 +137,18 @@ proptest = { workspace = true }
 [profile.dev]
 debug = "line-tables-only"
 
+# 依存クレートだけを最適化する。egui_kittest の UI テストは、egui の描画・レイアウトを
+# 依存クレート側で回すため、最適化なしだと CI で遅い。自分のコード（ワークスペースの
+# メンバー）には影響しない。実測値と計測条件は docs/PERFORMANCE.md「テスト実行時間」。
 [profile.dev.package."*"]
 debug = false
+opt-level = 2
 
+# ビルド時間を優先して thin LTO + codegen-units 16 にしている（以前は fat LTO +
+# codegen-units 1）。ビルド時間・実行速度・exe サイズの実測値と計測条件は
+# docs/PERFORMANCE.md「リリースビルドのプロファイル」。
 [profile.release]
 opt-level      = 3
-lto            = true
-codegen-units  = 1
+lto            = "thin"
+codegen-units  = 16
 strip          = true

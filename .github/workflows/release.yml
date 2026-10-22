@@ -21,14 +21,29 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: dtolnay/rust-toolchain@stable
+      # このジョブは contents: write で配布物を公開するので、サードパーティのアクションは
+      # コミット SHA に固定する（タグは付け替えられるため）。更新は Dependabot の
+      # github-actions が PR で出す。actions/checkout は GitHub 公式なのでタグのまま。
+      #
+      # dtolnay/rust-toolchain は @stable がブランチで、その先頭は master の履歴の外にある
+      # （README が「履歴外の SHA はいずれ GC されて失敗する」と明記）。そのため master の
+      # SHA に固定し、ツールチェーンは入力で渡す（@stable と同じく最新の stable が入る）。
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Build release binary
         run: cargo build --release --locked
         env:
           RUSTFLAGS: "-C target-feature=+crt-static"
+
+      # cargo install は毎回ソースからビルドして約 7.5 分かかっていた。公式リリースの
+      # ビルド済みバイナリを SHA256 検証つきで入れる。バージョンは従来どおり 0.9.2 に固定。
+      - uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
+        with:
+          tool: cargo-about@0.9.2
 
       # --workspace を外すと「アクティブパッケージ = office_grep（パーサー層）」のみが
       # 走査され、配布する exe がリンクしている GUI 側の依存（egui / eframe / winit /
@@ -36,7 +51,6 @@ jobs:
       # 表面化しない。
       - name: Generate license.html
         run: |
-          cargo install cargo-about --version 0.9.2 --locked --features cli
           cargo about generate about.hbs --workspace --output-file license.html
 
       # exe だけが単体で渡ると、Apache-2.0（サードパーティクレート）と OFL 1.1
@@ -52,7 +66,7 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Upload to GitHub Releases
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         with:
           files: |
             office_grep-*-windows-x64.zip

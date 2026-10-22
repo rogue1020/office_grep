@@ -2,6 +2,38 @@
 
 ---
 
+## 2026-10-22 リリースワークフローのサードパーティのアクションを、コミット SHA に固定した
+
+**リリースワークフロー:** `release.yml` は `contents: write` で配布物を公開するので、`taiki-e/install-action`（v2.87.30）・`Swatinem/rust-cache`（v2.9.3）・`softprops/action-gh-release`（v3.0.3）・`dtolnay/rust-toolchain` を 40 桁のコミット SHA に固定した（行末のコメントにバージョン）。固定した SHA は、それまで動くタグ（`@v2`・`@v3`）が指していたコミットと同じなので、挙動は変わらない。`actions/checkout` は GitHub 公式なのでタグのまま。`ci.yml` は書き込み権限がないため今回は触っていない。更新は Dependabot の github-actions（週次）が PR で出す。
+
+**`dtolnay/rust-toolchain` だけ書き方が違う:** `@stable` はタグでなくブランチで、その先頭は `master` の履歴の外にある。README が「履歴外の SHA はいずれ GC されてワークフローが失敗する」と書いているので、`master` の SHA に固定し、`with: toolchain: stable` で渡す。入るのは `@stable` と同じく最新の stable。Dependabot は SHA がタグに紐づかない場合、最新のコミットに更新する（公式ドキュメント `https://docs.github.com/en/code-security/dependabot/ecosystems-supported-by-dependabot/supported-ecosystems-and-repositories` の GitHub Actions の節）。
+
+**未確認:** Windows ランナーで実際にタグを打って動かしていない。Dependabot が SHA とコメントのバージョンをどう更新するかも、実際の PR が出るまで確認できない。更新 PR をマージしても、リリースが走るまで壊れに気づけない。
+
+## 2026-10-22 テストが遅い原因を直した（依存クレートの最適化）
+
+**設定:** `[profile.dev.package."*"]` に `opt-level = 2` を足した。依存クレートだけが対象で、自分のコード（ワークスペースのメンバー）は最適化しない。CI の `cargo test` で GUI のテストバイナリ（`egui_kittest` の UI テスト 230 件）だけが 195 秒かかっていた。遅いテストが数本あるのではなく、230 件が 1 件 0.9 秒前後で均一に重く、egui の描画とレイアウトを最適化なしの依存で回しているのが原因だった。
+
+**効果（ローカル実測）:** GUI のテストバイナリが 4 スレッドで 63 秒から 11.4 秒、16 スレッドで 25.5 秒から 8.2〜9.0 秒になった。全テスト（`cargo test --locked`）と `cargo lint` は通過した。実測値と計測条件は `docs/PERFORMANCE.md`「テスト実行時間」。
+
+**コスト・未確認:** 依存クレート全体が作り直しになる（GUI のテストビルドの別 target dir でのコールドビルドは 4 分 19 秒。変更前は未計測で増分は不明）。キャッシュのサイズ増加も未計測。CI での所要時間は未実測で、ローカル比からの推定は 195 秒が 35 秒前後。次の CI 実行で確認する。
+
+## 2026-10-22 リリースワークフローの cargo-about を、ビルド済みバイナリで入れるようにした
+
+**リリースワークフロー:** `cargo install cargo-about --version 0.9.2 --locked --features cli` をやめ、`taiki-e/install-action`（`tool: cargo-about@0.9.2`。アクション自体の SHA 固定は上の項目）に変えた。毎回ソースからビルドして約 7.5 分かかっていたため。バージョンは従来どおり 0.9.2 に固定している。
+
+**一次情報で確認したこと:** install-action の `manifests/cargo-about.json` に 0.9.2 と Windows 向け（`x86_64-pc-windows-msvc`）の項目がある。manifest の SHA256 は、cargo-about 公式リリース 0.9.2 の `.sha256` ファイルの値と一致した。install-action は README によると、既定でダウンロードしたファイルの SHA256 を検証する。
+
+**未確認:** Windows ランナー上で実際に入り、既定シェルの `bash` から `cargo about` が見つかるか。短縮される時間は約 7.5 分というログからの見積もりで、実測ではない。次にタグを打つ実行で確認する。確認できなければ、`cargo install` に戻すか、`curl` とハッシュ検証で入れる方法に変える。
+
+## 2026-10-22 リリースビルドの設定を、ビルド時間の短縮を優先に変えた
+
+**設定:** `[profile.release]` を `lto = true`・`codegen-units = 1` から `lto = "thin"`・`codegen-units = 16` に変えた。GitHub Actions の Release ワークフローで、`cargo build --release` だけで約 22 分かかっていたため。ローカル（16 コア）のコールドビルドは 609 秒から 247 秒になった（約 2.5 倍速）。exe は 26.3 MB から 28.5 MB（+8.3%）に増える。
+
+**実行速度:** 実ファイル 60 件のパーサーで +0.4%（形式別の最小値の合計）〜+1.3%（周ごとの中央値の合計）、GUI の 10 万件表示ベンチは誤差の範囲だった。ヒット件数は全形式で一致した。実測値と計測条件は `docs/PERFORMANCE.md`「リリースビルドのプロファイル」。
+
+**未確認:** CI でのビルド時間は未実測（ローカル比からの推定は約 9 分）。数千件規模の検索と並列検索の速度も測っていない。次にタグを打つ実行で、ビルド時間と配布物の動作を確認する。
+
 ## 2026-10-22 公開前に、文書とコメントの古い記述を直した
 
 **文書:** 公開履歴に存在しないコミットハッシュ（CHANGELOG・ARCHITECTURE・ソースコードのコメントの計 23 か所）と、公開しない内部メモ（`docs/superpowers/`）へのパス参照を外した。ソースコードはコメントだけを直し、挙動は変えていない。`docs/TESTING.md` の開発環境固有の言い回しを一般的な表現に直した。
