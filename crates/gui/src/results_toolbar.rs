@@ -32,6 +32,8 @@ const FILTER_HINT: &str = "絞り込み";
 /// 表示形式のトグルの 2 つのラベル。
 pub(crate) const VIEW_GROUPED_LABEL: &str = "ファイル別";
 pub(crate) const VIEW_LIST_LABEL: &str = "一覧";
+/// 表示形式のトグルで、選ばれている側の枠の太さ（色だけで示さないため。選ばれていない側は輪郭の 1px）。
+pub(crate) const VIEW_SELECTED_STROKE_WIDTH: f32 = 2.0;
 
 /// 再検索ボタンのアクセシブルな名前（幅が足りずアイコンだけになっても同じ名前を保つ）。
 pub(crate) fn rerun_label(n: usize) -> String {
@@ -265,7 +267,8 @@ fn done_row(ui: &mut Ui, state: &mut AppState) {
             .map_or(0.0, |n| text_width(ui, &n.text, &small) + sp),
         filter_full: FILTER_WIDTH_FULL + sp + clear_w,
         filter_narrow: FILTER_WIDTH_NARROW + sp + clear_w,
-        toggle: button_width(ui, VIEW_GROUPED_LABEL) + sp + button_width(ui, VIEW_LIST_LABEL) + sp,
+        // 2 つは隙間なく並ぶ（`done_row` の右寄せ部分）。
+        toggle: button_width(ui, VIEW_GROUPED_LABEL) + button_width(ui, VIEW_LIST_LABEL) + sp,
         rerun_full: button_width(ui, &rerun_name),
         rerun_icon: button_width(ui, "⟳"),
     };
@@ -376,18 +379,61 @@ fn done_row(ui: &mut Ui, state: &mut AppState) {
             }
 
             // トグルは状態だけを変える（検索中の描画は T8 が一覧に固定する）。
-            if ui
-                .selectable_label(state.view_mode == ViewMode::List, VIEW_LIST_LABEL)
-                .clicked()
-            {
-                state.view_mode = ViewMode::List;
-            }
-            if ui
-                .selectable_label(state.view_mode == ViewMode::Grouped, VIEW_GROUPED_LABEL)
-                .clicked()
-            {
-                state.view_mode = ViewMode::Grouped;
-            }
+            // 選ばれていない側にも枠を描き、隙間なく並べて 1 組の切替に見せる（`selectable_label` は
+            // 選ばれていない側を枠のない文字で描くので、押せる部品に見えない）。
+            // 選ばれている側は色だけでなく、枠の太さでも示す（WCAG 1.4.1。枠の有無という形の手がかりが
+            // 無くなるため。印の文字を足す案は、最小ウィンドウのドリルダウン中に幅が足りなかった）。
+            // 外側は右寄せだが、この 1 組だけは左から右に置き、Tab の順を見た目（ファイル別 → 一覧）に合わせる。
+            let size = egui::vec2(
+                button_width(ui, VIEW_GROUPED_LABEL) + button_width(ui, VIEW_LIST_LABEL),
+                ui.spacing().interact_size.y,
+            );
+            let selected_stroke = egui::Stroke::new(
+                VIEW_SELECTED_STROKE_WIDTH,
+                ui.visuals().selection.stroke.color,
+            );
+            ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                let r = ui.visuals().widgets.inactive.corner_radius;
+                let enabled = ui.is_enabled();
+                let segment =
+                    |ui: &mut Ui, selected: bool, text: &str, round: egui::CornerRadius| {
+                        let resp = ui.add(
+                            egui::Button::selectable(selected, text)
+                                .frame_when_inactive(true)
+                                .corner_radius(round),
+                        );
+                        // `Button::stroke` で太くすると、枠の分だけボタンが大きくなり、切り替えで幅と高さが揺れる。
+                        // 置いた後に同じ矩形の内側へ描き足す。
+                        if selected {
+                            ui.painter().rect_stroke(
+                                resp.rect,
+                                round,
+                                selected_stroke,
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        // 押しても解除されない 2 択なので、ラジオボタンとして出す。
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::WidgetType::RadioButton,
+                                enabled,
+                                selected,
+                                text,
+                            )
+                        });
+                        resp.clicked()
+                    };
+                let left = egui::CornerRadius { ne: 0, se: 0, ..r };
+                let right = egui::CornerRadius { nw: 0, sw: 0, ..r };
+                let list = state.view_mode == ViewMode::List;
+                if segment(ui, !list, VIEW_GROUPED_LABEL, left) {
+                    state.view_mode = ViewMode::Grouped;
+                }
+                if segment(ui, list, VIEW_LIST_LABEL, right) {
+                    state.view_mode = ViewMode::List;
+                }
+            });
 
             // 「×」は絞り込み中だけ出るので、再検索・トグルより後（この子 Ui の末尾側）に置く。
             // 前へ移すと、絞り込みの開始・解除で再検索・トグルの自動 id がずれてフォーカスが外れる
@@ -1045,6 +1091,121 @@ mod tests {
         h.get_by_label(VIEW_GROUPED_LABEL).click();
         h.run();
         assert_eq!(h.state().view_mode, ViewMode::Grouped);
+    }
+
+    /// 直近フレームで、`rect` とほぼ同じ矩形に塗りか枠が描かれているか（ボタンの枠の有無）。
+    fn has_frame_at(h: &egui_kittest::Harness<'static, AppState>, rect: egui::Rect) -> bool {
+        fn walk(shape: &egui::epaint::Shape, rect: egui::Rect) -> bool {
+            match shape {
+                egui::epaint::Shape::Rect(r) => {
+                    let near = (r.rect.min - rect.min).length() <= 1.5
+                        && (r.rect.max - rect.max).length() <= 1.5;
+                    near && (r.fill.a() > 0 || r.stroke.width > 0.0)
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().any(|s| walk(s, rect)),
+                _ => false,
+            }
+        }
+        h.output().shapes.iter().any(|c| walk(&c.shape, rect))
+    }
+
+    /// 「ファイル別｜一覧」は 1 組の切替: 選ばれていない側にも枠があり、2 つは隙間なく並び、高さが同じ。
+    #[test]
+    fn view_toggle_is_a_segmented_pair() {
+        for mode in [ViewMode::Grouped, ViewMode::List] {
+            let mut state = crate::test_support::state_with_hits(&[("a.docx", 2), ("b.xlsx", 1)]);
+            state.view_mode = mode;
+            let mut h = app_harness(default_window(), state);
+            h.run();
+            let grouped = h.get_by_label(VIEW_GROUPED_LABEL).rect();
+            let list = h.get_by_label(VIEW_LIST_LABEL).rect();
+            for (name, r) in [("ファイル別", grouped), ("一覧", list)] {
+                assert!(has_frame_at(&h, r), "{mode:?}: 「{name}」に枠が無い");
+            }
+            let gap = list.left() - grouped.right();
+            assert!(
+                (-1.5..=0.5).contains(&gap),
+                "{mode:?}: 2 つの間が {gap}（1 組に見えない）"
+            );
+            assert_eq!(grouped.height(), list.height(), "{mode:?}: 高さが違う");
+        }
+    }
+
+    /// 直近フレームで、`rect` とほぼ同じ矩形に描かれた枠の太さの最大値（無ければ 0）。
+    fn frame_stroke_width_at(
+        h: &egui_kittest::Harness<'static, AppState>,
+        rect: egui::Rect,
+    ) -> f32 {
+        fn walk(shape: &egui::epaint::Shape, rect: egui::Rect, out: &mut f32) {
+            match shape {
+                egui::epaint::Shape::Rect(r)
+                    if (r.rect.min - rect.min).length() <= 1.5
+                        && (r.rect.max - rect.max).length() <= 1.5 =>
+                {
+                    *out = out.max(r.stroke.width);
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| walk(s, rect, out)),
+                _ => {}
+            }
+        }
+        let mut w = 0.0;
+        for c in &h.output().shapes {
+            walk(&c.shape, rect, &mut w);
+        }
+        w
+    }
+
+    /// 選ばれている側は色だけでなく枠の太さ（`VIEW_SELECTED_STROKE_WIDTH`）でも示す（WCAG 1.4.1）。
+    /// 名前は「ファイル別」「一覧」のままで、ロールはラジオボタン。切り替えてもボタンの幅は変わらない。
+    #[test]
+    fn view_toggle_marks_the_selected_side_without_relying_on_color() {
+        let mut widths = Vec::new();
+        for (mode, on, off) in [
+            (ViewMode::Grouped, VIEW_GROUPED_LABEL, VIEW_LIST_LABEL),
+            (ViewMode::List, VIEW_LIST_LABEL, VIEW_GROUPED_LABEL),
+        ] {
+            let mut state = crate::test_support::state_with_hits(&[("a.docx", 2)]);
+            state.view_mode = mode;
+            let mut h = app_harness(default_window(), state);
+            h.run();
+            let on_w = frame_stroke_width_at(&h, h.get_by_label(on).rect());
+            let off_w = frame_stroke_width_at(&h, h.get_by_label(off).rect());
+            assert!(
+                on_w >= VIEW_SELECTED_STROKE_WIDTH && off_w < VIEW_SELECTED_STROKE_WIDTH,
+                "{mode:?}: 枠の太さが選択状態で変わらない（選択 {on_w} / 非選択 {off_w}）"
+            );
+            for label in [on, off] {
+                let node = h.get_by_label(label);
+                assert_eq!(
+                    egui_kittest::kittest::NodeT::accesskit_node(&node).role(),
+                    egui::accesskit::Role::RadioButton,
+                    "{mode:?}: 「{label}」のロール"
+                );
+            }
+            widths.push((
+                h.get_by_label(VIEW_GROUPED_LABEL).rect().width(),
+                h.get_by_label(VIEW_LIST_LABEL).rect().width(),
+            ));
+        }
+        assert_eq!(widths[0], widths[1], "切り替えでボタンの幅が変わる");
+    }
+
+    /// 「ファイル別｜一覧」の Tab の順は見た目どおり左から右（ファイル別 → 一覧）。
+    #[test]
+    fn view_toggle_tab_order_follows_the_visual_order() {
+        let mut h = app_harness(
+            default_window(),
+            crate::test_support::state_with_hits(&[("a.docx", 2)]),
+        );
+        h.run();
+        h.get_by_label(VIEW_GROUPED_LABEL).focus();
+        h.run();
+        h.key_press(egui::Key::Tab);
+        h.run();
+        assert!(
+            h.get_by_label(VIEW_LIST_LABEL).is_focused(),
+            "ファイル別の次の Tab で一覧へ進まない"
+        );
     }
 
     /// 絞り込み欄に入力すると件数が「表示 / 全体」になり、クリアボタンで戻る。

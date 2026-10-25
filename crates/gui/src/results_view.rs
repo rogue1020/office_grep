@@ -258,7 +258,16 @@ pub(crate) fn show(ui: &mut Ui, state: &mut AppState) {
             // キーで選択を動かしたフレームだけ。マウスの選択ではスクロールしない（DP-UI-6）。
             table = table.scroll_to_row(row as u64, None);
         }
+        // 列の区切り線は輪郭（3:1）より弱める。見出し行の帯を縦に貫くため（`theme::table_column_line_color`）。
+        // セルの中身も同じ Ui に描かれるが、`noninteractive.bg_stroke` を使う部品（区切り線など）は置いていない。
+        // `ui.scope` で包むと表の id（`TableState::id` は親 Ui の `make_persistent_id`）が変わり、永続化された
+        // 列幅が読まれなくなる（ARCHITECTURE.md「永続化される UI 状態に注意」）ので、同じ Ui の色を描く間だけ
+        // 差し替えて戻す。
+        let soft = crate::theme::table_column_line_color(ui.visuals().dark_mode);
+        let line = &mut ui.visuals_mut().widgets.noninteractive.bg_stroke.color;
+        let saved = std::mem::replace(line, soft);
         table.show(ui, &mut delegate);
+        ui.visuals_mut().widgets.noninteractive.bg_stroke.color = saved;
         // 列の右端（リサイズ用の線の位置）。次のフレームの `row_ui` が当たり判定の除外に使う。
         let rights = std::mem::take(&mut delegate.col_rights);
         ui.data_mut(|d| d.insert_temp(col_edges_id(), rights));
@@ -500,7 +509,7 @@ impl ResultsDelegate<'_> {
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                // ▼/▶（1 クリックで開閉するので下線＋PointingHand。計画 D9）
+                // ▼/▶（1 クリックで開閉するのでホバー時の下線＋PointingHand。計画 D9）
                 let (glyph, name, hover) = if collapsed {
                     (
                         GLYPH_COLLAPSED,
@@ -516,16 +525,13 @@ impl ResultsDelegate<'_> {
                 };
                 let toggle = ui
                     .add(
-                        egui::Label::new(
-                            RichText::new(glyph)
-                                .size(crate::theme::TABLE_FONT_SIZE)
-                                .underline(),
-                        )
-                        .selectable(false)
-                        .sense(Sense::click()),
+                        egui::Label::new(RichText::new(glyph).size(crate::theme::TABLE_FONT_SIZE))
+                            .selectable(false)
+                            .sense(Sense::click()),
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text(hover);
+                underline_when_active(ui, &toggle, ui.visuals().text_color());
                 toggle.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name)
                 });
@@ -816,13 +822,19 @@ pub(crate) fn format_badge_ui(ui: &mut Ui, label: &str) {
         });
 }
 
-/// 表のセルの部品がキーボードでフォーカスを受けたら、上下 1 行ぶん広げた矩形が見えるまでスクロールする。
+/// 表のセルの部品がキーボードでフォーカスを受けたら、上下 2 行ぶん広げた矩形が見えるまでスクロールする。
 ///
 /// なぜ必要か: egui_table は見えている行しか描かない（仮想化）。描かれない行の部品はそのフレームに
 /// 存在せず Tab の候補にならないので、表示範囲の端で Tab を押すと次の行へ進めず、フォーカスが
 /// 表の外へ抜ける。egui はキーボードでフォーカスした部品を自動ではスクロールしない。
-/// 隣の行が少しでも見えていれば egui_table が描くので、1 行ぶん余白を付けて見せれば
+/// 隣の行が少しでも見えていれば egui_table が描くので、余白を付けて見せれば
 /// 通常の Tab / Shift+Tab がそのまま進める。
+///
+/// 余白を 2 行にするのは、Tab を押しっぱなしにしたとき、スクロールのアニメーションが終わる前に
+/// 次のリピートが来るため。余白が 1 行だと、表示領域の端が行のどこで切れるか（ウィンドウの高さ）
+/// によっては隣の行がまだ描かれておらず、フォーカスが表の外へ抜けた（ファイル別で、高さ 690〜740 の
+/// 2px 刻みのうち 14 通り。`held_tab_keeps_up_at_every_window_height_*`）。代わりに、Tab での
+/// スクロールが 1 行早く始まる。
 ///
 /// 上側だけ見出し行の高さも足す: 表のスクロール領域は、上端に固定された見出し行の裏まで含む。
 /// 見出しの裏に隠れた行も領域の中と見なされてスクロールしないため、Shift+Tab が見出しの裏の行へ
@@ -836,7 +848,7 @@ fn scroll_into_view_on_key_focus(ui: &Ui, resp: &egui::Response) {
     if !resp.gained_focus() || ui.input(|i| i.pointer.any_pressed() || i.pointer.any_down()) {
         return;
     }
-    let mut rect = resp.rect.expand2(egui::vec2(0.0, ROW_HEIGHT));
+    let mut rect = resp.rect.expand2(egui::vec2(0.0, 2.0 * ROW_HEIGHT));
     rect.min.y -= HEADER_HEIGHT;
     ui.scroll_to_rect(rect, None);
 }
@@ -848,7 +860,7 @@ fn activated(ui: &Ui, resp: &egui::Response) -> bool {
     resp.double_clicked() || (resp.clicked() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
 }
 
-/// ファイル名（ダブルクリックで開くので下線のみ・カーソルは既定。計画 D9）。
+/// ファイル名（ダブルクリックで開くのでホバー時の下線のみ・カーソルは既定。計画 D9）。
 ///
 /// `in_header`: 見出し行では残り幅に合わせて省略する。表のセルでは省略しない
 /// （egui_table は初回に各列を中身の幅へ合わせるため、省略すると列が下限幅に潰れる）。
@@ -868,22 +880,30 @@ fn file_name_link(
     };
     // selectable(true) は select_sense から FOCUSABLE を外すため Tab で到達できない。
     // click sense にしてキーボード経路を得る（代償としてファイル名のテキスト選択は失われる）。
-    let mut label = egui::Label::new(
-        RichText::new(fname)
-            .size(crate::theme::TABLE_FONT_SIZE)
-            .underline(),
-    )
-    .selectable(false)
-    .sense(Sense::click());
+    let mut label = egui::Label::new(RichText::new(fname).size(crate::theme::TABLE_FONT_SIZE))
+        .selectable(false)
+        .sense(Sense::click());
     if in_header {
         label = label.truncate();
     }
     let resp = ui.add(label).on_hover_text(hover);
+    underline_when_active(ui, &resp, ui.visuals().text_color());
     scroll_into_view_on_key_focus(ui, &resp);
     if activated(ui, &resp) {
         open_file(state, file_path, true, opened);
     } else if resp.double_clicked_by(egui::PointerButton::Secondary) && is_office {
         open_file(state, file_path, false, opened);
+    }
+}
+
+/// 押せる文字（▼/▶・フォルダ・ファイル名・場所）の下線。ポインタを載せたときとキーボードで
+/// フォーカスしたときだけ、文字の下端に引く（計画 D9 の「押せる」手がかり）。常時引くと、表の
+/// ほぼすべてのセルに下線が並んで本文が読みにくくなるため。色は文字と同じ。
+fn underline_when_active(ui: &Ui, resp: &egui::Response, color: egui::Color32) {
+    if resp.hovered() || resp.has_focus() {
+        let y = resp.rect.bottom() - 1.0;
+        ui.painter()
+            .hline(resp.rect.x_range(), y, egui::Stroke::new(1.0, color));
     }
 }
 
@@ -897,14 +917,16 @@ fn with_stable_id<R>(ui: &mut Ui, id: egui::Id, add: impl FnOnce(&mut Ui) -> R) 
     ui.scope_builder(UiBuilder::new().id(id), add).inner
 }
 
-/// フォルダ（ダブルクリックでエクスプローラー。下線のみ・カーソルは既定。計画 D9）。
+/// フォルダ（ダブルクリックでエクスプローラー。ホバー時の下線のみ・カーソルは既定。計画 D9）。
 fn folder_link(ui: &mut Ui, state: &AppState, file_path: &str, folder: &str, in_header: bool) {
-    let mut text = RichText::new(folder)
+    let color = if in_header {
+        crate::theme::subdued_text_color(ui.visuals().dark_mode)
+    } else {
+        ui.visuals().text_color()
+    };
+    let text = RichText::new(folder)
         .size(crate::theme::TABLE_FONT_SIZE)
-        .underline();
-    if in_header {
-        text = text.color(crate::theme::subdued_text_color(ui.visuals().dark_mode));
-    }
+        .color(color);
     let mut label = egui::Label::new(text)
         .selectable(false)
         .sense(Sense::click());
@@ -914,6 +936,7 @@ fn folder_link(ui: &mut Ui, state: &AppState, file_path: &str, folder: &str, in_
     let resp = ui.add(label).on_hover_text(format!(
         "ダブルクリックでこのファイルのあるフォルダを開く\n{file_path}"
     ));
+    underline_when_active(ui, &resp, color);
     scroll_into_view_on_key_focus(ui, &resp);
     if activated(ui, &resp)
         && let Some(dir) = Path::new(file_path).parent()
@@ -922,7 +945,7 @@ fn folder_link(ui: &mut Ui, state: &AppState, file_path: &str, folder: &str, in_
     }
 }
 
-/// 場所（1 クリックでコピーするので下線＋PointingHand）。コピー文字列は `location_copy_text`。
+/// 場所（1 クリックでコピーするのでホバー時の下線＋PointingHand）。コピー文字列は `location_copy_text`。
 ///
 /// sense を付けないと Label の既定は `Sense::hover()` のままで `clicked()` が永久に false に
 /// なる。表示ラベルが空の行は押せる文字が無いので、`コピー` を italics で出す
@@ -934,11 +957,8 @@ fn location_cell(ui: &mut Ui, r: &MatchResult) {
         RichText::new("コピー")
             .size(crate::theme::TABLE_FONT_SIZE)
             .italics()
-            .underline()
     } else {
-        RichText::new(&label)
-            .size(crate::theme::TABLE_FONT_SIZE)
-            .underline()
+        RichText::new(&label).size(crate::theme::TABLE_FONT_SIZE)
     };
     let resp = ui
         .add(
@@ -948,6 +968,7 @@ fn location_cell(ui: &mut Ui, r: &MatchResult) {
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(format!("クリックでコピー: {copy}"));
+    underline_when_active(ui, &resp, ui.visuals().text_color());
     scroll_into_view_on_key_focus(ui, &resp);
     if resp.clicked() {
         ui.ctx().copy_text(copy);
@@ -988,6 +1009,144 @@ mod tests {
         app_harness, copied_text, default_window, double_click_at, min_window, state_with_hits,
     };
     use egui_kittest::kittest::Queryable;
+
+    /// 直近フレームで、`text` と全文が一致する文字に下線が引かれているか。
+    /// 下線は、文字の書式（`TextFormat::underline`）か、文字の下端に沿った横線のどちらでもよい。
+    fn drawn_underlined(h: &egui_kittest::Harness<'static, AppState>, text: &str) -> bool {
+        fn texts(shape: &egui::epaint::Shape, text: &str, out: &mut Vec<(egui::Rect, bool)>) {
+            match shape {
+                egui::epaint::Shape::Text(t) if t.galley.text() == text => {
+                    let styled = t
+                        .galley
+                        .job
+                        .sections
+                        .iter()
+                        .any(|s| s.format.underline.width > 0.0);
+                    out.push((t.visual_bounding_rect(), styled));
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| texts(s, text, out)),
+                _ => {}
+            }
+        }
+        fn hlines(shape: &egui::epaint::Shape, out: &mut Vec<[egui::Pos2; 2]>) {
+            match shape {
+                egui::epaint::Shape::LineSegment { points, stroke }
+                    if points[0].y == points[1].y && stroke.width > 0.0 =>
+                {
+                    out.push(*points);
+                }
+                egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| hlines(s, out)),
+                _ => {}
+            }
+        }
+        let (mut found, mut lines) = (Vec::new(), Vec::new());
+        for c in &h.output().shapes {
+            texts(&c.shape, text, &mut found);
+            hlines(&c.shape, &mut lines);
+        }
+        assert!(!found.is_empty(), "「{text}」が描かれていない");
+        found.iter().any(|(r, styled)| {
+            *styled
+                || lines.iter().any(|[a, b]| {
+                    (a.y - r.bottom()).abs() <= 3.0
+                        && a.x.min(b.x) <= r.left() + 1.0
+                        && a.x.max(b.x) >= r.right() - 1.0
+                })
+        })
+    }
+
+    /// 押せる文字（▼/▶・フォルダ・ファイル名・場所）の下線は、ポインタを載せたときとキーボードで
+    /// フォーカスしたときだけ引く。常時引くと、表が下線だらけで読みにくい。
+    #[test]
+    fn clickable_cells_are_underlined_only_on_hover_or_focus() {
+        for mode in [ViewMode::Grouped, ViewMode::List] {
+            let mut state = state_with_hits(&[("sub\\a.docx", 2)]);
+            state.view_mode = mode;
+            let mut h = app_harness(default_window(), state);
+            h.run();
+            // フォルダの区切り `\` はファイル別の見出し行だけに付く（DP-UI-5 の見出し行の説明）。
+            let mut texts = vec!["a.docx", "段落 1"];
+            if mode == ViewMode::Grouped {
+                texts.extend(["sub\\", GLYPH_EXPANDED]);
+            } else {
+                texts.push("sub");
+            }
+            for text in &texts {
+                assert!(
+                    !drawn_underlined(&h, text),
+                    "{mode:?}: 「{text}」に何もしないうちから下線がある"
+                );
+            }
+            // （アクセシブルな名前, 描かれる文字）。▼ の名前は「グループを折りたたむ」。
+            let mut hovered = vec![("a.docx", "a.docx"), ("段落 1", "段落 1")];
+            if mode == ViewMode::Grouped {
+                hovered.extend([("sub\\", "sub\\"), (COLLAPSE_LABEL, GLYPH_EXPANDED)]);
+            } else {
+                hovered.push(("sub", "sub"));
+            }
+            for (name, text) in hovered {
+                h.get_all_by_label(name).next().unwrap().hover();
+                h.run();
+                assert!(
+                    drawn_underlined(&h, text),
+                    "{mode:?}: 「{text}」にポインタを載せても下線が無い"
+                );
+            }
+            // ポインタを表の外へ逃がしてから（ホバーの下線と区別する）フォーカスする。
+            h.input_mut()
+                .events
+                .push(egui::Event::PointerMoved(egui::pos2(5.0, 5.0)));
+            h.run();
+            h.get_all_by_label("a.docx").next().unwrap().focus();
+            h.run();
+            assert!(
+                drawn_underlined(&h, "a.docx"),
+                "{mode:?}: キーボードでフォーカスした「a.docx」に下線が無い"
+            );
+        }
+    }
+
+    /// 列の区切り線（egui_table のリサイズつまみ）は `theme::table_column_line_color` で描かれる。
+    /// 見るのは実際に描かれた縦線で、位置は表が記録した列の右端（`col_edges_id`）から取る。
+    #[test]
+    fn column_lines_use_the_table_line_color() {
+        for (theme, dark) in [(egui::Theme::Light, false), (egui::Theme::Dark, true)] {
+            for mode in [ViewMode::Grouped, ViewMode::List] {
+                let mut state = state_with_hits(&[("a.docx", 2), ("b.xlsx", 1)]);
+                state.view_mode = mode;
+                let mut h = crate::test_support::app_harness_themed(default_window(), state, theme);
+                h.run();
+                let rights: Vec<f32> = h
+                    .ctx
+                    .data(|d| d.get_temp(col_edges_id()))
+                    .expect("列の右端が記録されていない");
+                fn walk(shape: &egui::epaint::Shape, out: &mut Vec<(f32, egui::Color32)>) {
+                    match shape {
+                        egui::epaint::Shape::LineSegment { points, stroke }
+                            if points[0].x == points[1].x =>
+                        {
+                            out.push((points[0].x, stroke.color));
+                        }
+                        egui::epaint::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                        _ => {}
+                    }
+                }
+                let mut vlines = Vec::new();
+                for c in &h.output().shapes {
+                    walk(&c.shape, &mut vlines);
+                }
+                let want = crate::theme::table_column_line_color(dark);
+                let mut seen = 0;
+                for x in &rights {
+                    for (_, color) in vlines.iter().filter(|(lx, _)| (lx - x).abs() < 1.0) {
+                        assert_eq!(*color, want, "{theme:?} {mode:?}: x={x} の縦線の色");
+                        seen += 1;
+                    }
+                }
+                assert!(seen > 0, "{theme:?} {mode:?}: 列の右端に縦線が見つからない");
+            }
+        }
+    }
 
     #[test]
     fn done_search_shows_grouped_view_and_running_search_shows_list() {
@@ -2022,9 +2181,9 @@ mod tests {
     }
 
     /// Tab を押しっぱなしにしても、スクロールのアニメーションが追いつき表の外へ抜けない。
-    /// 先回りして隣の行まで見せているので、アニメーション中でも次の行が描かれている。
-    /// 制限: 描画が 1 フレームにリピート 1 回まで落ちる（30fps 前後）と追いつかない（一時的な試験で観測。
-    /// テストには固定していない）。
+    /// 先回りして上下 2 行まで見せているので、アニメーション中でも次の行が描かれている。
+    /// 描画が 1 フレームにリピート 1 回まで落ちる（30fps 前後）と、余白 1 行のときは追いつかなかった
+    /// （一時的な試験で観測）。2 行にしてからは確かめていない。テストには固定していない。
     fn assert_held_tab_keeps_up_with_the_scroll(view: ViewMode) {
         let mut h =
             crate::test_support::app_harness_animated(default_window(), many_files_state(60, view));
@@ -2039,6 +2198,54 @@ mod tests {
             .unwrap_or_else(|e| panic!("前進（{view:?}）: {e}"));
         h.run_steps(30);
         hold_tab_until(&mut h, "f0.docx", true).unwrap_or_else(|e| panic!("後退（{view:?}）: {e}"));
+    }
+
+    /// 既定の高さだけでなく、ウィンドウの高さを 2px 刻みで変えても Tab の押しっぱなしで表の外へ抜けない。
+    /// 抜けるかどうかは表示領域の下端が行のどこで切れるか（行の位相）で変わり、既定の 720 だけでは
+    /// 690〜696・714・724〜740 で抜けるのを見逃していた（2026-10-25、余白 1 行・行間を変える前のコードで確認。
+    /// 抜けたのはファイル別だけで、一覧はこの範囲では余白 1 行でも抜けなかった）。
+    /// 範囲は行ピッチ 24 の 1 周期ずつに分け、テストを並列に走らせる。
+    fn assert_held_tab_keeps_up_at_every_height(
+        view: ViewMode,
+        heights: std::ops::RangeInclusive<u32>,
+    ) {
+        let mut fails = Vec::new();
+        for height in heights.step_by(2) {
+            let size = egui::vec2(default_window().x, height as f32);
+            let mut h = crate::test_support::app_harness_animated(size, many_files_state(60, view));
+            h.run_steps(5);
+            h.get_by_label("f0.docx").focus();
+            h.run_steps(5);
+            if let Err(e) = hold_tab_until(&mut h, "f30.docx", false) {
+                fails.push(format!("高さ {height} 前進: {e}"));
+                continue;
+            }
+            h.run_steps(30);
+            if let Err(e) = hold_tab_until(&mut h, "f0.docx", true) {
+                fails.push(format!("高さ {height} 後退: {e}"));
+            }
+        }
+        assert!(fails.is_empty(), "{view:?}: {fails:#?}");
+    }
+
+    #[test]
+    fn held_tab_keeps_up_at_every_window_height_in_the_list_view_690_to_714() {
+        assert_held_tab_keeps_up_at_every_height(ViewMode::List, 690..=714);
+    }
+
+    #[test]
+    fn held_tab_keeps_up_at_every_window_height_in_the_list_view_716_to_740() {
+        assert_held_tab_keeps_up_at_every_height(ViewMode::List, 716..=740);
+    }
+
+    #[test]
+    fn held_tab_keeps_up_at_every_window_height_in_the_grouped_view_690_to_714() {
+        assert_held_tab_keeps_up_at_every_height(ViewMode::Grouped, 690..=714);
+    }
+
+    #[test]
+    fn held_tab_keeps_up_at_every_window_height_in_the_grouped_view_716_to_740() {
+        assert_held_tab_keeps_up_at_every_height(ViewMode::Grouped, 716..=740);
     }
 
     #[test]
@@ -2063,16 +2270,28 @@ mod tests {
 
     /// 一覧で、中心が表示領域の下端にちょうど来る（下半分が見えない）行まで表をスクロールし、
     /// その行のファイル名を返す。
+    ///
+    /// 表示領域の下端が行のどこで切れるか（ウィンドウ・入力部の高さで変わる）に依存しないよう、
+    /// 下端にかかる行が描かれていなければ、最後に描かれた行の 1 つ下の行（行ピッチ `ROW_HEIGHT`）の
+    /// 中心が下端に来るまでスクロールし、そこに来た行を選ぶ。
     fn scroll_a_row_to_half_visible(h: &mut egui_kittest::Harness<'static, AppState>) -> String {
         let (vp, _) = viewport_and_strip(h);
-        let name = (0..60)
+        let centers: Vec<(String, f32)> = (0..60)
             .map(|i| format!("f{i}.docx"))
-            .find(|n| {
-                h.query_by_label(n)
-                    .is_some_and(|l| l.rect().center().y >= vp.max.y - 1.0)
+            .filter_map(|n| {
+                let y = h.query_by_label(&n)?.rect().center().y;
+                Some((n, y))
             })
-            .expect("前提: 下端にかかる行が描かれている");
-        let shift = h.get_by_label(&name).rect().center().y - vp.max.y;
+            .collect();
+        let straddling = centers.iter().find(|(_, y)| *y >= vp.max.y - 1.0);
+        let shift = match straddling {
+            Some((_, y)) => y - vp.max.y,
+            None => {
+                let last = centers.iter().map(|(_, y)| *y).fold(f32::MIN, f32::max);
+                assert!(last > f32::MIN, "前提: 行が描かれている");
+                last + ROW_HEIGHT - vp.max.y
+            }
+        };
         h.input_mut()
             .events
             .push(egui::Event::PointerMoved(vp.center()));
@@ -2084,6 +2303,16 @@ mod tests {
         });
         h.step();
         h.run_steps(30);
+        let name = (0..60)
+            .map(|i| format!("f{i}.docx"))
+            .min_by(|a, b| {
+                let d = |n: &String| {
+                    h.query_by_label(n)
+                        .map_or(f32::MAX, |l| (l.rect().center().y - vp.max.y).abs())
+                };
+                d(a).total_cmp(&d(b))
+            })
+            .expect("前提: 行が描かれている");
         let y = h.get_by_label(&name).rect().center().y;
         assert!(
             (y - vp.max.y).abs() < 2.0,
@@ -2677,10 +2906,11 @@ mod tests {
         h.key_press(egui::Key::PageDown);
         h.run_steps(5);
         // 1 ページの行数は `max(1, floor((表の領域の高さ - HEADER_HEIGHT) / ROW_HEIGHT))`。
-        // 既定ウィンドウでは表の領域が約 554.75px（実測）なので floor((554.75-24)/24) = 22。
+        // 既定ウィンドウでは表の領域が 548.75px（実測。入力部の行間を 6 にした 2026-10-25 に測り直した。
+        // 以前は 554.75）なので floor((548.75-24)/24) = 21。
         // 計算式を外から求め直せないため、実測した値を固定する（レイアウトが変わったら、
-        // この値を実測し直す。`- HEADER_HEIGHT` の欠落や floor→ceil だと 23 になり検出できる）。
-        const PAGE: usize = 22;
+        // この値を実測し直す。`- HEADER_HEIGHT` の欠落や floor→ceil だと 22 になり検出できる）。
+        const PAGE: usize = 21;
         assert_eq!(
             h.state().selected,
             Some(PAGE),

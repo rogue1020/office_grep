@@ -27,6 +27,8 @@ pub(crate) const INPUT_PANEL_BUDGET: f32 = 100.0;
 const DEFAULT_SEARCH_TIMEOUT: &str = "60";
 /// チップ行・ポップオーバーの各欄の左端をアイコン（📁 / 🔍）の幅にそろえる字下げ。
 const CHIP_ROW_INDENT: f32 = 26.0;
+/// フォルダ行・パターン行・チップ行の縦の間隔。egui 既定（3）では欄どうしが接して見える。
+const INPUT_ROW_GAP: f32 = 6.0;
 /// フォルダ行で、フォルダ欄の右に並ぶ「参照…」と ☰ に取り分ける幅。
 const FOLDER_ROW_RESERVE: f32 = 110.0;
 /// パターン行で、パターン欄の右に並ぶ `.*` と「▶ 検索」に取り分ける幅。
@@ -38,6 +40,7 @@ const REGEX_NOTE: &str =
     "ℹ 正規表現モード: 全角半角は常に区別されます。大文字/小文字はオプションで変更できます。";
 
 pub(crate) fn show(ui: &mut Ui, state: &mut AppState) {
+    ui.spacing_mut().item_spacing.y = INPUT_ROW_GAP;
     folder_row(ui, state);
     pattern_row(ui, state);
     chip_row(ui, state);
@@ -766,6 +769,26 @@ mod tests {
             bottom <= INPUT_PANEL_BUDGET,
             "チップ行の下端 {bottom} > {INPUT_PANEL_BUDGET}"
         );
+    }
+
+    /// フォルダ欄・パターン欄・チップ行の間に `INPUT_ROW_GAP` の隙間がある（欄どうしが接して見えない）。
+    #[test]
+    fn input_rows_are_separated_by_the_row_gap() {
+        let mut h = app_harness(min_window(), AppState::default());
+        h.run();
+        let folder = h.get_by_label(FOLDER_FIELD_LABEL).rect();
+        let pattern = h.get_by_label(PATTERN_FIELD_LABEL).rect();
+        let chip = h.get_by_label(CHIP_TYPES).rect();
+        for (name, upper, lower) in [
+            ("フォルダ欄とパターン欄", folder, pattern),
+            ("パターン欄とチップ行", pattern, chip),
+        ] {
+            let gap = lower.top() - upper.bottom();
+            assert!(
+                gap >= INPUT_ROW_GAP - 0.5,
+                "{name}の隙間 {gap} < {INPUT_ROW_GAP}"
+            );
+        }
     }
 
     #[test]

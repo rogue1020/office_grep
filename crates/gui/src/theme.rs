@@ -40,18 +40,20 @@ pub fn configure_fonts_and_text_styles(ctx: &egui::Context) {
         .push("NotoSansJP".to_owned());
     ctx.set_fonts(fonts);
 
-    let mut style = (*ctx.global_style()).clone();
     use egui::TextStyle::{Body, Button, Heading, Monospace, Small};
-    // U-1: Small を 11→12.5pt に（日本語の視認性向上）
-    style.text_styles = [
-        (Heading, egui::FontId::proportional(18.0)),
-        (Body, egui::FontId::proportional(TABLE_FONT_SIZE)),
-        (Button, egui::FontId::proportional(TABLE_FONT_SIZE)),
-        (Small, egui::FontId::proportional(12.5)),
-        (Monospace, egui::FontId::monospace(13.0)),
-    ]
-    .into();
-    ctx.set_global_style(style);
+    // ライト・ダークの両方に設定する。`set_global_style` は今のテーマの Style にしか書かないので、
+    // 途中でテーマを切り替えると、もう片方は egui 既定（Small 9pt など）のままになる。
+    ctx.all_styles_mut(|style| {
+        // U-1: Small を 11→12.5pt に（日本語の視認性向上）
+        style.text_styles = [
+            (Heading, egui::FontId::proportional(18.0)),
+            (Body, egui::FontId::proportional(TABLE_FONT_SIZE)),
+            (Button, egui::FontId::proportional(TABLE_FONT_SIZE)),
+            (Small, egui::FontId::proportional(12.5)),
+            (Monospace, egui::FontId::monospace(13.0)),
+        ]
+        .into();
+    });
 }
 
 /// 本番の `Context` 初期設定。テストのハーネスからも同じものを適用するため、
@@ -162,6 +164,17 @@ pub fn subdued_text_color(dark_mode: bool) -> Color32 {
         Color32::from_gray(154)
     } else {
         Color32::from_gray(86)
+    }
+}
+
+/// 結果テーブルの列の区切り線（egui_table が `noninteractive.bg_stroke` で描く、列幅を変えるつまみ）。
+/// 線はファイル別の見出し行の帯も縦に貫くので、入力欄・ボタンの輪郭（3:1）より弱める。
+/// つまみはホバーで `hovered.bg_stroke`、ドラッグ中は `active.bg_stroke` に変わる（egui_table）。
+pub fn table_column_line_color(dark_mode: bool) -> Color32 {
+    if dark_mode {
+        Color32::from_rgb(82, 84, 96)
+    } else {
+        Color32::from_rgb(150, 150, 160)
     }
 }
 
@@ -451,6 +464,30 @@ mod tests {
         );
     }
 
+    /// 文字サイズはライト・ダークの両方に効く。起動時のテーマだけに設定すると、途中で
+    /// テーマを切り替えたときに egui 既定（Small 9pt など）へ戻ってしまう。
+    #[test]
+    fn text_styles_apply_to_both_themes() {
+        for start in [egui::Theme::Dark, egui::Theme::Light] {
+            let ctx = egui::Context::default();
+            ctx.set_theme(start);
+            configure_context(&ctx);
+            for theme in [egui::Theme::Light, egui::Theme::Dark] {
+                let small = &ctx.style_of(theme).text_styles[&egui::TextStyle::Small];
+                assert_eq!(
+                    small.size, 12.5,
+                    "{start:?} で起動したときの {theme:?} の Small が {} pt",
+                    small.size
+                );
+            }
+            assert_eq!(
+                ctx.style_of(egui::Theme::Light).text_styles,
+                ctx.style_of(egui::Theme::Dark).text_styles,
+                "{start:?} で起動したとき、ライトとダークで文字サイズが違う"
+            );
+        }
+    }
+
     /// 通常テキストの WCAG AA 基準。本アプリの文字は最大 14pt（= large text の
     /// 18pt 相当に届かない）ため、3:1 への緩和は使えない。
     const AA_TEXT: f64 = 4.5;
@@ -488,6 +525,50 @@ mod tests {
                 assert!(
                     ratio >= AA_NON_TEXT,
                     "dark_mode={dark} {name}: {ratio:.2}:1 < {AA_NON_TEXT}:1"
+                );
+            }
+        }
+    }
+
+    /// 列の区切り線の下限（設計値）。縞と同じ考えで、弱めても線が消えないこと。
+    const MIN_COLUMN_LINE: f64 = 1.5;
+
+    /// 列の区切り線は、入力欄・ボタンの輪郭より弱く、パネル・縞・選択行のどの上でも見える。
+    #[test]
+    fn table_column_line_is_softer_than_outlines_but_visible() {
+        for (dark, v) in themes() {
+            let line = table_column_line_color(dark);
+            let outline = contrast_ratio(v.widgets.inactive.bg_stroke.color, v.panel_fill);
+            let on_panel = contrast_ratio(line, v.panel_fill);
+            assert!(
+                on_panel < outline,
+                "dark_mode={dark}: 区切り線 {on_panel:.2}:1 が輪郭 {outline:.2}:1 より弱くない"
+            );
+            for (name, bg) in [
+                ("panel", v.panel_fill),
+                ("faint", v.faint_bg_color),
+                ("selected", selected_row_fill(dark)),
+            ] {
+                let ratio = contrast_ratio(line, bg);
+                assert!(
+                    ratio >= MIN_COLUMN_LINE,
+                    "dark_mode={dark} on {name}: {ratio:.2}:1 < {MIN_COLUMN_LINE}:1"
+                );
+            }
+        }
+    }
+
+    /// 表示形式のトグルで選ばれている側の太い枠（`selection.stroke` の色。`results_toolbar.rs`）は、
+    /// パネル背景と選択の塗りの両方に対して 3:1 以上（WCAG 1.4.11）。
+    #[test]
+    fn selection_stroke_meets_non_text_contrast() {
+        for (dark, v) in themes() {
+            let stroke = v.selection.stroke.color;
+            for (name, bg) in [("panel", v.panel_fill), ("selection", v.selection.bg_fill)] {
+                let ratio = contrast_ratio(stroke, bg);
+                assert!(
+                    ratio >= AA_NON_TEXT,
+                    "dark_mode={dark} on {name}: {ratio:.2}:1 < {AA_NON_TEXT}:1"
                 );
             }
         }
