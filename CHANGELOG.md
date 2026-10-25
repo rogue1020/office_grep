@@ -2,6 +2,16 @@
 
 ---
 
+## 2026-10-25 テスト整理のレビュー指摘に対応した（分割テストの RED 確認・アサートの共通化・改名の手直し）
+
+**分割したツールバーテストの RED 確認:** 下の「テストコードを整理した」で 9 件に分けた `results_toolbar.rs` の `toolbar_fits_the_minimum_width_*` について、本番の `toolbar_plan` を一時的に「何も省かない」状態に変えて実行した。9 件すべてが失敗し、失敗メッセージのケース名（`全語ヒット … / 中断 …`・`語なし`・ドリルダウン版の 4 通り）も 9 通りに分かれていた。各テストが別々のケースを検証していることも、これで確かめた。変更は確認後に元に戻し、バックアップとの一致を `diff` で確かめた。
+
+**アサートの共通化:** ドリルダウン版のヘルパーが通常版と同じ 4 つの配置アサートを書き写していたので、`assert_toolbar_parts_fit` に切り出して両方から呼ぶようにした。ドリルダウン版に固有なのは「限定中と解除」「解除とスキップ」が重ならないことの 2 つだけ。所要時間のコメントは、直列で約 1.4 秒、並列で約 2.5 秒という実測値に直した。
+
+**改名の手直し:** `gif_japanese_pdf_with_embedded_fonts_is_not_scanned` は「スキャン（処理）されない」とも読めるため、`gif_japanese_pdf_with_embedded_fonts_is_not_misdetected_as_scanned` に改めた。旧名 `埋め込みフォントの日本語pdfはスキャン誤判定されない` に対応するのはこの名前。
+
+**下のエントリの訂正:** 「規約は `docs/TESTING.md`「テストを書く際の注意事項」に移した」は誤り。規約は以前から同じ節にあり、内容を「テスト名は英語の snake_case、コメントとメッセージは日本語」に書き換えただけ。
+
 ## 2026-10-25 テストコードを整理した（テスト名を英語に統一・メッセージを日本語に統一・遅いテストを分割）
 
 **テスト名:** 日本語名だった 40 件（`src/pdf.rs` 26・`src/matcher.rs` 4・`tests/integration/` の `search_progress_cancel.rs` 5・`gif_realworld.rs` 2・`pdf_table_duplicate.rs` 2・`main.rs` 1）を英語の snake_case に改名した。規約は `docs/TESTING.md`「テストを書く際の注意事項」に移した。過去のエントリが旧名で引いているテストは次のとおり: `すべてのテストファイルがmod宣言されている` → `every_test_file_is_declared_as_a_mod`、`進捗が最終的に総数へ到達する` → `progress_reaches_the_total`、`逐次パスを含む場合も進捗が総数へ到達する` → `progress_reaches_the_total_with_the_sequential_path`、`埋め込みフォントの日本語pdfはスキャン誤判定されない` → `gif_japanese_pdf_with_embedded_fonts_is_not_scanned`。

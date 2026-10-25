@@ -789,6 +789,11 @@ mod tests {
     fn assert_toolbar_fits(state: AppState, case: &str) {
         let mut h = app_harness(min_window(), state);
         h.run_steps(3);
+        assert_toolbar_parts_fit(&h, case);
+    }
+
+    /// スキップから右寄せの部品までが重ならず、再検索の右端が最小ウィンドウ内に収まる。
+    fn assert_toolbar_parts_fit(h: &egui_kittest::Harness<'static, AppState>, case: &str) {
         let skip = h.get_by_label(&skip_button_label(999)).rect();
         let filter = h.get_by_label(FILTER_FIELD_LABEL).rect();
         let grouped = h.get_by_label(VIEW_GROUPED_LABEL).rect();
@@ -814,7 +819,8 @@ mod tests {
         );
     }
 
-    // 1 ケースが 1 秒強かかる（10 万件の fixture を描く）ため、ケースごとに別テストへ分けて並列に回す。
+    // 10 万件の fixture を描くので 1 ケースが直列で約 1.4 秒かかる。ケースごとに別テストへ分けて
+    // 並列に回す（並列では CPU を取り合い 1 件あたり約 2.5 秒。2026-10-25 実測）。
     fn assert_longest_toolbar_fits(all_hit: bool, cancelled: bool) {
         assert_toolbar_fits(
             state_with_longest_toolbar(all_hit, cancelled),
@@ -865,10 +871,6 @@ mod tests {
         let drill = h.get_by_label("🔍 9999 ファイルに限定中").rect();
         let release = h.get_by_label("解除").rect();
         let skip = h.get_by_label(&skip_button_label(999)).rect();
-        let filter = h.get_by_label(FILTER_FIELD_LABEL).rect();
-        let grouped = h.get_by_label(VIEW_GROUPED_LABEL).rect();
-        let list = h.get_by_label(VIEW_LIST_LABEL).rect();
-        let rerun = h.get_by_label_contains("ファイルで再検索").rect();
         assert!(
             drill.right() <= release.left(),
             "限定中と解除が重なる（{case}）"
@@ -877,23 +879,7 @@ mod tests {
             release.right() <= skip.left(),
             "解除 {release:?} とスキップ {skip:?} が重なる（{case}）"
         );
-        assert!(
-            skip.right() <= filter.left(),
-            "スキップ右端 {} が絞り込み欄の左端 {} に食い込む（{case}）",
-            skip.right(),
-            filter.left()
-        );
-        assert!(
-            filter.right() <= grouped.left()
-                && grouped.right() <= list.left()
-                && list.right() <= rerun.left(),
-            "右寄せの部品どうしが重なる（{case}）: {filter:?} / {grouped:?} / {list:?} / {rerun:?}"
-        );
-        assert!(
-            rerun.right() <= min_window().x,
-            "再検索の右端 {} がウィンドウ外（{case}）",
-            rerun.right()
-        );
+        assert_toolbar_parts_fit(&h, &case);
     }
 
     #[test]

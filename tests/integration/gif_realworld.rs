@@ -95,7 +95,7 @@ fn gif_smoke_pptx() {
 
 #[test]
 #[ignore = "requires GIF-2.3 test data"]
-fn gif_japanese_pdf_with_embedded_fonts_is_not_scanned() {
+fn gif_japanese_pdf_with_embedded_fonts_is_not_misdetected_as_scanned() {
     let criteria = base_criteria();
     let pattern = build_pattern("他", false, true, false).unwrap();
     let path = gif_dir()
