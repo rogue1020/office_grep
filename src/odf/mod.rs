@@ -186,10 +186,10 @@ mod tests {
           </office:automatic-styles>
         </office:document-content>"#;
         let styles = collect_strike_styles(xml, "");
-        assert!(styles.contains("T1"), "T1 should be strike style");
+        assert!(styles.contains("T1"), "T1 は取り消し線スタイルのはず");
         assert!(
             !styles.contains("T2"),
-            "T2 (none) should not be strike style"
+            "T2（none）は取り消し線スタイルではないはず"
         );
     }
 }

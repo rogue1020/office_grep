@@ -93,7 +93,7 @@ fn run_and_collect(criteria: SearchCriteria, cancel: Arc<AtomicBool>) -> Collect
 /// 挙動が意図的に違うが、テキストのみのフィクスチャでは逐次ループが空回りし、
 /// このガードが一度も実行されない。
 #[test]
-fn 開始前にキャンセル済みならファイル処理に入らない() {
+fn cancelled_before_start_processes_no_files() {
     let dir = make_temp_dir_with_files(5);
     // 逐次パス（.doc/.ppt）側のキャンセルガードも踏むために1件混ぜる
     std::fs::write(dir.path().join("legacy.doc"), b"dummy").unwrap();
@@ -126,7 +126,7 @@ fn 開始前にキャンセル済みならファイル処理に入らない() {
 
 /// 進捗の総数が対象ファイル数と一致し、最初に 0 件で通知されること
 #[test]
-fn 進捗の総数が対象ファイル数と一致する() {
+fn progress_total_equals_target_file_count() {
     let dir = make_temp_dir_with_files(4);
     let criteria = base_criteria(dir.path().to_path_buf());
     let cancel = Arc::new(AtomicBool::new(false));
@@ -151,7 +151,7 @@ fn 進捗の総数が対象ファイル数と一致する() {
 /// 分割時に完了カウンタ（`done_count`）を取り違えても結果件数は変わらないため、
 /// ここで到達点を固定しておく。
 #[test]
-fn 進捗が最終的に総数へ到達する() {
+fn progress_reaches_the_total() {
     let dir = make_temp_dir_with_files(4);
     let criteria = base_criteria(dir.path().to_path_buf());
     let cancel = Arc::new(AtomicBool::new(false));
@@ -174,7 +174,7 @@ fn 進捗が最終的に総数へ到達する() {
 /// `.doc` パーサーは即 `Err` を返すスタブなので COM も実ファイルも不要。
 /// エラーでも完了カウントは進む（＝スキップ一覧に出つつ進捗は完走する）。
 #[test]
-fn 逐次パスを含む場合も進捗が総数へ到達する() {
+fn progress_reaches_the_total_with_the_sequential_path() {
     let dir = make_temp_dir_with_files(2);
     // 中身は問われない（DocParser が即 Err を返すため）
     std::fs::write(dir.path().join("legacy.doc"), b"dummy").unwrap();
@@ -214,7 +214,7 @@ fn 逐次パスを含む場合も進捗が総数へ到達する() {
 
 /// 処理中のファイルが通知されること（対象ファイル数と同数）
 #[test]
-fn 処理したファイルがcurrentfileで通知される() {
+fn processed_files_are_reported_as_current_file() {
     let dir = make_temp_dir_with_files(3);
     let criteria = base_criteria(dir.path().to_path_buf());
     let cancel = Arc::new(AtomicBool::new(false));

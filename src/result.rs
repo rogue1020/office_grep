@@ -336,18 +336,18 @@ mod tests {
         save_results_to_folder(folder, &[result], &[])?;
 
         let results_csv_path = folder.join("results.csv");
-        assert!(results_csv_path.exists(), "results.csv should be created");
+        assert!(results_csv_path.exists(), "results.csv が作られるはず");
 
         let content = std::fs::read(&results_csv_path)?;
         assert!(
             content.starts_with(b"\xEF\xBB\xBF"),
-            "results.csv should start with UTF-8 BOM"
+            "results.csv は UTF-8 BOM で始まるはず"
         );
 
         let skipped_csv_path = folder.join("skipped.csv");
         assert!(
             !skipped_csv_path.exists(),
-            "skipped.csv should not exist when skipped is empty"
+            "スキップが空なら skipped.csv は作られないはず"
         );
 
         Ok(())
@@ -368,19 +368,19 @@ mod tests {
         let results_csv_path = folder.join("results.csv");
         assert!(
             results_csv_path.exists(),
-            "results.csv should be created even when results is empty"
+            "結果が空でも results.csv は作られるはず"
         );
 
         let skipped_csv_path = folder.join("skipped.csv");
         assert!(
             skipped_csv_path.exists(),
-            "skipped.csv should be created when skipped is nonempty"
+            "スキップがあれば skipped.csv が作られるはず"
         );
 
         let content = std::fs::read(&skipped_csv_path)?;
         assert!(
             content.starts_with(b"\xEF\xBB\xBF"),
-            "skipped.csv should start with UTF-8 BOM"
+            "skipped.csv は UTF-8 BOM で始まるはず"
         );
 
         Ok(())

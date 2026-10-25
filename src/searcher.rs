@@ -1759,7 +1759,7 @@ mod tests {
     #[test]
     fn bounded_timeout_returns_disconnected_and_releases_counter_when_work_panics() {
         let result = run_with_bounded_timeout(
-            || -> i32 { panic!("intentional panic for test") },
+            || -> i32 { panic!("テスト用の意図的な panic") },
             std::time::Duration::from_secs(5),
             &PANIC_COUNTER,
             /* cap */ 4,

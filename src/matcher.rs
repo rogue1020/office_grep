@@ -619,7 +619,7 @@ pub fn highlight_match_from(
 mod tests {
     use super::*;
 
-    // --- normalize_pattern ---
+    // ─── normalize_pattern ───
 
     #[test]
     fn normalize_fullwidth_digits() {
@@ -681,7 +681,7 @@ mod tests {
         assert_eq!(normalize_pattern("（株）"), "(株)");
     }
 
-    // --- build_pattern ---
+    // ─── build_pattern ───
 
     #[test]
     fn build_pattern_basic() {
@@ -716,7 +716,7 @@ mod tests {
         assert!(build_pattern("[unclosed", true, true, false).is_err());
     }
 
-    // --- highlight_match ---
+    // ─── highlight_match ───
 
     #[test]
     fn highlight_match_basic() {
@@ -822,7 +822,7 @@ mod tests {
         assert_eq!(highlight_match("ab", &re, false, 40).unwrap(), "\x01\x02ab");
     }
 
-    // --- mark_all_matches ---
+    // ─── mark_all_matches ───
 
     #[test]
     fn mark_all_matches_marks_every_match_in_the_whole_text() {
@@ -854,7 +854,7 @@ mod tests {
         assert_eq!(mark_all_matches("abab", &re, false), "a\x01b\x02a\x01b\x02");
     }
 
-    // --- build_fuzzy_pdf_pattern ---
+    // ─── build_fuzzy_pdf_pattern ───
 
     #[test]
     fn fuzzy_pdf_pattern_matches_with_spaces() {
@@ -902,7 +902,7 @@ mod tests {
         assert!(s.contains('\x01') && s.contains('\x02'));
     }
 
-    // --- normalize_text_with_map ---
+    // ─── normalize_text_with_map ───
 
     #[test]
     fn normalized_with_map_identity() {
@@ -1036,7 +1036,7 @@ mod tests {
         assert!(result.contains("\x01ｶﾞｲﾄﾞ\x02"), "got: {result:?}");
     }
 
-    // --- build_pattern (use_regex=false / literal mode) ---
+    // ─── build_pattern (use_regex=false / literal mode) ───
 
     #[test]
     fn build_pattern_literal_fullwidth_paren_ignore_width() {
@@ -1132,7 +1132,7 @@ mod tests {
         assert!(!re.is_match("(ver.1.0)")); // '+' はリテラル（'+' なしはマッチしない）
     }
 
-    // --- build_fuzzy_pdf_pattern (use_regex=false + 全角記号の回帰テスト) ---
+    // ─── build_fuzzy_pdf_pattern (use_regex=false + 全角記号の回帰テスト) ───
 
     #[test]
     fn fuzzy_pdf_pattern_fullwidth_paren_literal() {
@@ -1158,20 +1158,20 @@ mod tests {
     /// `max == 0` のとき、省略記号だけが残って `max` を超えてしまわないこと。
     /// doc の「戻り値は省略記号込みで `max` 文字以内」を全ての `max` で満たすため。
     #[test]
-    fn elide_middleはmax0なら空文字を返す() {
+    fn elide_middle_returns_empty_when_max_is_zero() {
         assert_eq!(elide_middle("abcdef", 0), "");
     }
 
     /// 上限ちょうどは1文字も変えない（他パーサーの既存表示を変えないことの保証）
     #[test]
-    fn elide_middleは上限ちょうどなら変更しない() {
+    fn elide_middle_keeps_text_at_the_exact_limit() {
         let s = "あ".repeat(MATCH_DISPLAY_MAX_CHARS);
         assert_eq!(elide_middle(&s, MATCH_DISPLAY_MAX_CHARS), s);
     }
 
     /// 上限を1文字超えたら中略し、結果は上限以内に収まる
     #[test]
-    fn elide_middleは上限を1文字超えると中略する() {
+    fn elide_middle_elides_one_char_over_the_limit() {
         let s = "あ".repeat(MATCH_DISPLAY_MAX_CHARS + 1);
         let out = elide_middle(&s, MATCH_DISPLAY_MAX_CHARS);
         assert_ne!(out, s);
@@ -1182,7 +1182,7 @@ mod tests {
     /// 空行をまたいで数行先まで飲み込みうる）で、該当箇所列の表示が破綻しないこと。
     /// `context` は前後の文脈しか制限しないため、matched 側にも上限が要る。
     #[test]
-    fn ハイライトのマッチ部分は上限を超えると中略される() {
+    fn highlight_elides_a_matched_part_over_the_limit() {
         let re = build_fuzzy_pdf_pattern("AB", false, true, false).unwrap();
         let text = format!("A{}B", " ".repeat(500));
 
@@ -1228,7 +1228,7 @@ mod tests {
         assert_eq!(m.end, 3);
     }
 
-    // --- ミューテーション検査で見つかった missed を潰すテスト（2026-09-09） ---
+    // ─── ミューテーション検査で見つかった missed を潰すテスト（2026-09-09） ───
     // 各テストが対応する mutants.out/missed.txt の候補をコメントで明示する。
 
     /// missed: src/matcher.rs:33 `orig_chars[i + 1] == '\u{FF9F}'`（半角半濁点）の
@@ -1375,7 +1375,7 @@ mod tests {
         assert!(!re.is_match("C/Data")); // バックスラッシュはリテラル
     }
 
-    // --- split_search_terms ---
+    // ─── split_search_terms ───
 
     /// `;` を含まない生文字列は、そのまま1語として扱う（前後スペースも保持）。
     /// `crates/gui/src/app.rs` の「生入力をそのまま格納（前後スペースも保持）」の
@@ -1430,7 +1430,7 @@ mod tests {
         assert!(re.is_match(";"));
     }
 
-    // --- split_filter_terms（除外パターン・ファイル除外パターン用） ---
+    // ─── split_filter_terms（除外パターン・ファイル除外パターン用） ───
 
     /// 検索パターン欄と違い、`;` が無くても常に trim される
     /// （前後スペース保持の契約は検索パターン欄だけのもの）。
@@ -1456,7 +1456,7 @@ mod tests {
         assert_eq!(split_filter_terms(r"a\;b;c", true), vec![r"a\;b", "c"]);
     }
 
-    // --- build_combined_fuzzy_pdf_pattern ---
+    // ─── build_combined_fuzzy_pdf_pattern ───
 
     /// 各パートが独立して fuzzy 変換（文字間 `\s*` 挿入）されたうえで結合されること。
     #[test]

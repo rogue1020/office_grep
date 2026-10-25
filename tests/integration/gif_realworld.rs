@@ -60,10 +60,10 @@ fn gif_smoke_docx() {
     let pattern = base_pattern();
     let criteria = base_criteria();
     let files = collect_files(&gif_dir(), "docx");
-    assert!(!files.is_empty(), "docx files not found in {}", GIF_DIR);
+    assert!(!files.is_empty(), "{} に docx が見つからない", GIF_DIR);
     for path in &files {
         let result = search_docx_file(path, &criteria, &pattern);
-        assert!(result.is_ok(), "parse failed: {}", path.display());
+        assert!(result.is_ok(), "解析に失敗: {}", path.display());
     }
 }
 
@@ -73,10 +73,10 @@ fn gif_smoke_xlsx() {
     let pattern = base_pattern();
     let criteria = base_criteria();
     let files = collect_files(&gif_dir(), "xlsx");
-    assert!(!files.is_empty(), "xlsx files not found in {}", GIF_DIR);
+    assert!(!files.is_empty(), "{} に xlsx が見つからない", GIF_DIR);
     for path in &files {
         let result = search_xlsx_file(path, &criteria, &pattern);
-        assert!(result.is_ok(), "parse failed: {}", path.display());
+        assert!(result.is_ok(), "解析に失敗: {}", path.display());
     }
 }
 
@@ -86,16 +86,16 @@ fn gif_smoke_pptx() {
     let pattern = base_pattern();
     let criteria = base_criteria();
     let files = collect_files(&gif_dir(), "pptx");
-    assert!(!files.is_empty(), "pptx files not found in {}", GIF_DIR);
+    assert!(!files.is_empty(), "{} に pptx が見つからない", GIF_DIR);
     for path in &files {
         let result = search_pptx_file(path, &criteria, &pattern);
-        assert!(result.is_ok(), "parse failed: {}", path.display());
+        assert!(result.is_ok(), "解析に失敗: {}", path.display());
     }
 }
 
 #[test]
 #[ignore = "requires GIF-2.3 test data"]
-fn 埋め込みフォントの日本語pdfはスキャン誤判定されない() {
+fn gif_japanese_pdf_with_embedded_fonts_is_not_scanned() {
     let criteria = base_criteria();
     let pattern = build_pattern("他", false, true, false).unwrap();
     let path = gif_dir()
@@ -128,7 +128,7 @@ fn 埋め込みフォントの日本語pdfはスキャン誤判定されない()
 /// 一時追加する必要がある）。
 #[test]
 #[ignore = "requires GIF-2.3 test data"]
-fn 実pdfで行を跨ぐ語がfuzzy有効時にヒットする() {
+fn gif_real_pdf_fuzzy_matches_a_word_split_across_lines() {
     let path = gif_dir()
         .join("451_実装データモデル_行政")
         .join("451-1-1_申請（個人）データモデル_クラス図.pdf");
@@ -171,13 +171,13 @@ fn gif_smoke_pdf() {
     let pattern = base_pattern();
     let criteria = base_criteria();
     let files = collect_files(&gif_dir(), "pdf");
-    assert!(!files.is_empty(), "pdf files not found in {}", GIF_DIR);
+    assert!(!files.is_empty(), "{} に pdf が見つからない", GIF_DIR);
     for path in &files {
         let result = search_pdf_file(path, &criteria, &pattern);
         match &result {
             Ok(_) => {}
             Err(e) if e.contains("スキャンPDF") => {} // スキャンPDFは合格扱い
-            Err(e) => panic!("parse failed: {} — {}", path.display(), e),
+            Err(e) => panic!("解析に失敗: {} — {}", path.display(), e),
         }
     }
 }

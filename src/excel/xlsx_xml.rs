@@ -864,8 +864,8 @@ impl XmlParseHandler for ParseCellFormulasHandler<'_> {
     }
     fn on_empty(&mut self, e: &BytesStart<'_>) {
         // 空要素では構造要素だけを処理し、`<f>` は意図的に無視する。
-        // <f t="shared" si="N"/> (shared formula reference) must NOT set in_f=true —
-        // it has no text content, and leaving in_f=true would leak subsequent text into formula_buf.
+        // <f t="shared" si="N"/>（共有数式の参照）で in_f=true にしてはならない。
+        // テキストを持たないため、in_f=true のままだと後続のテキストが formula_buf に漏れる。
         // 回帰テスト: parse_cell_formulas_shared_formula_ref_does_not_leak_value
         self.handle_structural(e);
     }
@@ -1977,7 +1977,7 @@ mod tests {
         );
     }
 
-    /// テスト1: 共有文字列テーブル（SST）経由の参照が正しく解決される
+    /// 共有文字列テーブル（SST）経由の参照が正しく解決される
     #[test]
     fn shared_string_resolved() {
         // sharedStrings 相当のデータを直接スライスとして渡す
@@ -2010,7 +2010,7 @@ mod tests {
         );
     }
 
-    /// テスト1補足: 範囲外の SST インデックスは空文字扱いで結果に含まれない
+    /// 範囲外の SST インデックスは空文字扱いで結果に含まれない
     #[test]
     fn shared_string_out_of_range_skipped() {
         let shared = vec!["only_one".to_string()];
@@ -2034,7 +2034,7 @@ mod tests {
         );
     }
 
-    /// テスト2: 数式セル（t="str"）の計算済み結果値が検索対象になる
+    /// 数式セル（t="str"）の計算済み結果値が検索対象になる
     #[test]
     fn formula_cell_value_extracted() {
         // t="str" は数式の評価済み文字列値を <v> に持つ
@@ -2052,7 +2052,7 @@ mod tests {
         assert_eq!(results[0].2, "HelloWorld", "計算済み結果値が取得される");
     }
 
-    /// テスト3: インライン文字列セル（t="inlineStr"）が正しく処理される
+    /// インライン文字列セル（t="inlineStr"）が正しく処理される
     #[test]
     fn inline_string_cell_matched() {
         // inlineStr は <is><t>テキスト</t></is> 構造を持つ
@@ -2266,7 +2266,7 @@ mod tests {
         );
     }
 
-    /// テスト3補足: 非表示行の inlineStr セルは exclude_hidden=true でスキップされる
+    /// 非表示行の inlineStr セルは exclude_hidden=true でスキップされる
     #[test]
     fn inline_string_hidden_row_skipped() {
         let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
@@ -2284,9 +2284,9 @@ mod tests {
         assert_eq!(results[0].2, "表示テキスト");
     }
 
-    // ─── parse_workbook_sheets（テスト4: 非表示シート state 確認）──────
+    // ─── parse_workbook_sheets（非表示シート state 確認）──────
 
-    /// テスト4: parse_workbook_sheets が非表示シートの state="hidden" を返す
+    /// parse_workbook_sheets が非表示シートの state="hidden" を返す
     /// 呼び出し元はこの state を見てスキップするため、パーサーが正しく state を抽出することを確認する
     #[test]
     fn hidden_sheet_state_returned() {

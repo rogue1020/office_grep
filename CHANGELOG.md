@@ -2,6 +2,16 @@
 
 ---
 
+## 2026-10-25 テストコードを整理した（テスト名を英語に統一・メッセージを日本語に統一・遅いテストを分割）
+
+**テスト名:** 日本語名だった 40 件（`src/pdf.rs` 26・`src/matcher.rs` 4・`tests/integration/` の `search_progress_cancel.rs` 5・`gif_realworld.rs` 2・`pdf_table_duplicate.rs` 2・`main.rs` 1）を英語の snake_case に改名した。規約は `docs/TESTING.md`「テストを書く際の注意事項」に移した。過去のエントリが旧名で引いているテストは次のとおり: `すべてのテストファイルがmod宣言されている` → `every_test_file_is_declared_as_a_mod`、`進捗が最終的に総数へ到達する` → `progress_reaches_the_total`、`逐次パスを含む場合も進捗が総数へ到達する` → `progress_reaches_the_total_with_the_sequential_path`、`埋め込みフォントの日本語pdfはスキャン誤判定されない` → `gif_japanese_pdf_with_embedded_fonts_is_not_scanned`。
+
+**メッセージとコメント:** 英語のアサート・panic メッセージ（`result.rs`・`odf/mod.rs`・`xml_util.rs`・`searcher.rs`・`gif_realworld.rs`）とコメント（`office_integration.rs` の fixture 注記、`xlsx_xml.rs` の `on_empty` の説明）を日本語にした。テスト部の区切りコメントは `// ─── x ───` に揃え、開発時の番号（「テスト1:」「追加テスト 1:」）を外した。関数内の手順見出しの `// --- x ---` は本番コードと同じ書き方なので残した。
+
+**遅いテストの分割:** `results_toolbar.rs` の `toolbar_fits_the_minimum_width`（5 ケース）とドリルダウン版（4 ケース）は、10 万件の fixture を描くケースを 1 テスト内で順に回していた。これをケースごとに 9 テストに分け、並列に走るようにした。アサートの中身は変えていない。GUI テストのバイナリは 7.78 秒から 4.73 秒になった（どちらも同じマシンで `--report-time` を使って実測。並列で CPU を取り合うため、1 ケースあたりは約 1.4 秒から約 2.5 秒に延びている）。いまの律速は、狭い幅と広い幅で 2 回描く `toolbar_omits_format_badges_only_when_they_do_not_fit` と `rerun_button_becomes_an_icon_but_keeps_its_name`（各 4.1 秒）。
+
+**テスト件数:** lib 482・統合 386（20 件 ignore）は変化なし。GUI は 231 → 238（2 件を 9 件に分けた分）。削除したテストはない。
+
 ## 2026-10-22 リリースワークフローのサードパーティのアクションを、コミット SHA に固定した
 
 **リリースワークフロー:** `release.yml` は `contents: write` で配布物を公開するので、`taiki-e/install-action`（v2.87.30）・`Swatinem/rust-cache`（v2.9.3）・`softprops/action-gh-release`（v3.0.3）・`dtolnay/rust-toolchain` を 40 桁のコミット SHA に固定した（行末のコメントにバージョン）。固定した SHA は、それまで動くタグ（`@v2`・`@v3`）が指していたコミットと同じなので、挙動は変わらない。`actions/checkout` は GitHub 公式なのでタグのまま。`ci.yml` は書き込み権限がないため今回は触っていない。更新は Dependabot の github-actions（週次）が PR で出す。

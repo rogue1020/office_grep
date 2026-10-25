@@ -812,7 +812,7 @@ mod text_buffer_tests {
             Ok(Event::Text(e)) => {
                 assert_eq!(e.as_ref(), " hello ");
             }
-            other => panic!("expected Text, got {:?}", other),
+            other => panic!("Text イベントのはずが {:?}", other),
         }
     }
 

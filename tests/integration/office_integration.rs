@@ -304,7 +304,7 @@ const WORKBOOK_RELS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
     Target="worksheets/sheet1.xml"/>
 </Relationships>"#;
 
-/// A1=sharedString[0] (struck), B1=sharedString[1] (visible)
+/// A1=sharedString[0]（取り消し線）、B1=sharedString[1]（表示）
 const SHEET_XML_SS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <sheetData>
@@ -533,8 +533,8 @@ fn xlsx_app_manager_is_searchable() {
 
 // ─── .xlsx 統合テスト（セルスタイル取り消し線 Phase B）───────────
 
-/// font 0: <strike/>, font 1: normal
-/// xf 0: fontId=0 applyFont=1 → strike, xf 1: fontId=1 applyFont=1 → normal
+/// font 0: <strike/>、font 1: 通常
+/// xf 0: fontId=0 applyFont=1 → 取り消し線、xf 1: fontId=1 applyFont=1 → 通常
 const STYLES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <fonts count="2">
@@ -547,7 +547,7 @@ const STYLES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
   </cellXfs>
 </styleSheet>"#;
 
-/// A1: inlineStr s=0 (strike style), B1: inlineStr s=1 (normal style)
+/// A1: inlineStr s=0（取り消し線スタイル）、B1: inlineStr s=1（通常スタイル）
 const SHEET_XML_STYLE: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <sheetData>

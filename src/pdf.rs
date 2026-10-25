@@ -366,11 +366,11 @@ mod tests {
         assert!(!is_scan_pdf("  a  "));
     }
 
-    // --- search_pdf_text のテスト ---
+    // ─── search_pdf_text のテスト ───
 
     /// 単一ページ: section が空、location が "行N" になること
     #[test]
-    fn 単一ページでマッチする行がある() {
+    fn single_page_reports_the_matching_line() {
         let text = "no match here\nhello world\nanother line";
         let criteria = SearchCriteria {
             search_pattern: "hello".to_string(),
@@ -390,7 +390,7 @@ mod tests {
 
     /// 複数ページ: \x0C 区切りで section が "ページN"、location が空になること
     #[test]
-    fn 複数ページでsectionとlocationが正しい() {
+    fn multi_page_sets_section_and_location() {
         let text = "page one content\x0Chello from page two\x0Cpage three";
         let criteria = SearchCriteria {
             search_pattern: "hello".to_string(),
@@ -409,7 +409,7 @@ mod tests {
 
     /// 空行はスキップされること
     #[test]
-    fn 空行はスキップされる() {
+    fn blank_lines_are_skipped() {
         let text = "   \nhello\n\n   \nworld";
         let criteria = SearchCriteria {
             search_pattern: "hello".to_string(),
@@ -427,7 +427,7 @@ mod tests {
 
     /// マッチしない場合は空 Vec を返すこと
     #[test]
-    fn マッチしない場合は空vecを返す() {
+    fn no_match_returns_empty_vec() {
         let text = "no match here\nnothing to find";
         let criteria = SearchCriteria {
             search_pattern: "hello".to_string(),
@@ -443,7 +443,7 @@ mod tests {
 
     /// pdf_fuzzy_whitespace=true のとき、空白で分割されたテキストもマッチすること
     #[test]
-    fn fuzzy_whitespace有効時に空白入りテキストがマッチする() {
+    fn fuzzy_matches_text_split_by_spaces() {
         // PDF抽出で "hello" が "h e l l o" のようにスペース区切りになるケース
         let text = "h e l l o world";
         let criteria = SearchCriteria {
@@ -469,7 +469,7 @@ mod tests {
     /// pdf_oxide が同一ベースライン上にある語を別行として出力する実PDFがあり、
     /// 行単位マッチではヒットしなかったための対応（2026-08-14）。
     #[test]
-    fn fuzzy有効時に改行を跨ぐ語がマッチする() {
+    fn fuzzy_matches_a_word_split_across_lines() {
         let text = "利用者\n情報ＩＤ";
         let criteria = SearchCriteria {
             search_pattern: "利用者情報".to_string(),
@@ -488,7 +488,7 @@ mod tests {
 
     /// fuzzy モードでもマッチ開始位置の行番号を報告すること（単一ページ時）
     #[test]
-    fn fuzzy有効時のlocationがマッチ開始行を指す() {
+    fn fuzzy_location_points_to_the_first_matched_line() {
         let text = "先頭行\nダミー\n利用者\n情報ＩＤ";
         let criteria = SearchCriteria {
             search_pattern: "利用者情報".to_string(),
@@ -508,7 +508,7 @@ mod tests {
 
     /// ページ単位マッチに切り替えても、同一ページ内の複数マッチを取りこぼさないこと
     #[test]
-    fn fuzzy有効時にページ内の複数マッチをすべて報告する() {
+    fn fuzzy_reports_every_match_in_a_page() {
         let text = "利用者\n情報\nダミー\n利用者\n情報";
         let criteria = SearchCriteria {
             search_pattern: "利用者情報".to_string(),
@@ -534,7 +534,7 @@ mod tests {
     /// 次の検索開始位置をマッチが跨る行範囲の末尾まで進めることで、同一行範囲内の
     /// 2件目以降は報告しなくなる。
     #[test]
-    fn fuzzy有効時に同じ行範囲の複数マッチは1件にまとめる() {
+    fn fuzzy_merges_matches_in_the_same_line_range() {
         let text = "h e l l o world";
         let criteria = SearchCriteria {
             search_pattern: "hello;world".to_string(),
@@ -562,7 +562,7 @@ mod tests {
 
     /// 該当箇所列は1行のラベルで描画されるため、改行が残ると表示が崩れる
     #[test]
-    fn fuzzy有効時のハイライトに改行が含まれない() {
+    fn fuzzy_highlight_has_no_newlines() {
         let text = "利用者\n情報ＩＤ";
         let criteria = SearchCriteria {
             search_pattern: "利用者情報".to_string(),
@@ -586,7 +586,7 @@ mod tests {
 
     /// full_value は CSV の1セルに出るため、ページ全体ではなくマッチが跨いだ行だけにする
     #[test]
-    fn fuzzy有効時のfull_valueがマッチした行の範囲に限定される() {
+    fn fuzzy_full_value_is_limited_to_the_matched_lines() {
         let text = "無関係な行\n利用者\n情報ＩＤ\n別の行";
         let criteria = SearchCriteria {
             search_pattern: "利用者情報".to_string(),
@@ -608,7 +608,7 @@ mod tests {
     /// 行単位パスと同じ location/section の扱いを維持していることを確認する。
     /// （TDD の駆動テストではなく、未カバーだった `by_page == true` 側の分岐を塞ぐ回帰テスト）
     #[test]
-    fn fuzzy有効時の複数ページではページ番号が入り行番号は空になる() {
+    fn fuzzy_multi_page_sets_page_section_and_empty_location() {
         let text = "ダミー\x0C利用者\n情報ＩＤ";
         let criteria = SearchCriteria {
             search_pattern: "利用者情報".to_string(),
@@ -634,7 +634,7 @@ mod tests {
     /// `pattern` が尊重されるなら 0 件、`criteria.search_pattern` から再構築されるなら
     /// 1 件ヒットする（現状の実装は後者で、これが DP-PDF-5 の根本原因）。
     #[test]
-    fn fuzzy有効時にpattern引数がsearch_patternより優先される() {
+    fn fuzzy_uses_the_pattern_argument_over_search_pattern() {
         let text = "hello world";
         let criteria = SearchCriteria {
             search_pattern: "hello".to_string(),
@@ -656,7 +656,7 @@ mod tests {
         );
     }
 
-    // --- partial_failure_warning のテスト ---
+    // ─── partial_failure_warning のテスト ───
 
     #[test]
     fn partial_failure_warning_lists_the_unreadable_pages() {
@@ -678,7 +678,7 @@ mod tests {
         );
     }
 
-    // --- assemble_pages_text のテスト ---
+    // ─── assemble_pages_text のテスト ───
     // pdf_oxide にページ単位で失敗する実PDFを食わせるのが難しいため、
     // ページ抽出をクロージャとして受け取る純粋関数に切り出してテストする。
 
@@ -686,7 +686,7 @@ mod tests {
     /// 失敗ページは空文字列としてスロットを維持するため、
     /// 3ページ中2ページ目が失敗しても split('\x0C') の要素数は3のまま。
     #[test]
-    fn assemble_pages_text_途中ページ失敗でも残りページを抽出できる() {
+    fn assemble_pages_text_extracts_the_rest_after_a_middle_page_fails() {
         let result = assemble_pages_text(3, |page_idx| match page_idx {
             0 => Ok("page one".to_string()),
             1 => Err("boom".to_string()),
@@ -712,7 +712,7 @@ mod tests {
 
     /// 全ページが失敗した場合は Err（最初の失敗理由）を返すこと。
     #[test]
-    fn assemble_pages_text_全ページ失敗時はエラーを返す() {
+    fn assemble_pages_text_returns_error_when_every_page_fails() {
         let result = assemble_pages_text(2, |page_idx| match page_idx {
             0 => Err("最初の失敗".to_string()),
             1 => Err("2番目の失敗".to_string()),
@@ -725,7 +725,7 @@ mod tests {
     /// 全ページ成功時は、従来の単純連結とバイト単位で同一であること（回帰ガード）。
     /// first_err も None であること。
     #[test]
-    fn assemble_pages_text_全ページ成功時は従来と同一の結合結果になる() {
+    fn assemble_pages_text_all_success_matches_plain_join() {
         let result = assemble_pages_text(3, |page_idx| match page_idx {
             0 => Ok("p1".to_string()),
             1 => Ok("p2".to_string()),
@@ -738,7 +738,7 @@ mod tests {
 
     /// ページ数0の場合は空文字列・エラーなしを返すこと（境界値）。
     #[test]
-    fn assemble_pages_text_ページ数0の場合は空文字列を返す() {
+    fn assemble_pages_text_zero_pages_returns_empty() {
         let result = assemble_pages_text(0, |_page_idx: usize| -> Result<String, String> {
             unreachable!("ページ数0ならクロージャは呼ばれないはず")
         });
@@ -748,7 +748,7 @@ mod tests {
 
     /// 先頭ページが失敗しても、\x0C スロットは維持されること（境界値）。
     #[test]
-    fn assemble_pages_text_先頭ページ失敗() {
+    fn assemble_pages_text_first_page_fails() {
         let result = assemble_pages_text(2, |page_idx| match page_idx {
             0 => Err("先頭失敗".to_string()),
             1 => Ok("p2".to_string()),
@@ -763,7 +763,7 @@ mod tests {
 
     /// 末尾ページが失敗しても、\x0C スロットは維持されること（境界値）。
     #[test]
-    fn assemble_pages_text_末尾ページ失敗() {
+    fn assemble_pages_text_last_page_fails() {
         let result = assemble_pages_text(2, |page_idx| match page_idx {
             0 => Ok("p1".to_string()),
             1 => Err("末尾失敗".to_string()),
@@ -778,7 +778,7 @@ mod tests {
 
     /// 連続する複数ページが失敗しても、それぞれの \x0C スロットが維持されること（境界値）。
     #[test]
-    fn assemble_pages_text_連続失敗() {
+    fn assemble_pages_text_consecutive_pages_fail() {
         let result = assemble_pages_text(4, |page_idx| match page_idx {
             0 => Ok("p1".to_string()),
             1 => Err("2番目失敗".to_string()),
@@ -799,7 +799,7 @@ mod tests {
     /// 失敗ページを挟んでも、後続ページの「ページN」表示が従来通りの番号を指すこと
     /// （search_pdf_text と組み合わせたエンドツーエンドの番号保持確認）。
     #[test]
-    fn assemble_pages_text_失敗ページを挟んでも後続ページ番号がずれない() {
+    fn assemble_pages_text_keeps_page_numbers_after_a_failed_page() {
         let (text, _first_err) = assemble_pages_text(3, |page_idx| match page_idx {
             0 => Ok("nothing here".to_string()),
             1 => Err("抽出失敗".to_string()),
@@ -824,18 +824,18 @@ mod tests {
         );
     }
 
-    // --- resolve_extraction_result のテスト ---
+    // ─── resolve_extraction_result のテスト ───
 
     /// 実質的な内容があれば first_page_err の有無に関わらずそのまま返すこと。
     #[test]
-    fn resolve_extraction_result_内容があればそのまま返す() {
+    fn resolve_extraction_result_returns_content_as_is() {
         let result = resolve_extraction_result("hello world".to_string(), None);
         assert_eq!(result, Ok("hello world".to_string()));
     }
 
     /// 失敗なしで空白のみの場合は従来通り「スキャンPDF」と判定すること（回帰ガード）。
     #[test]
-    fn resolve_extraction_result_失敗なしで空白のみならスキャンpdf判定() {
+    fn resolve_extraction_result_blank_without_failure_is_scanned_pdf() {
         let result = resolve_extraction_result("   \n\t".to_string(), None);
         assert_eq!(result, Err("スキャンPDF（テキスト未検出）".to_string()));
     }
@@ -844,7 +844,7 @@ mod tests {
     /// 「スキャンPDF」ではなく元の抽出失敗理由を優先して返すこと。
     /// これが本テストの核心（部分失敗＋白紙の誤表示修正）。
     #[test]
-    fn resolve_extraction_result_失敗ページありで残りが空白ならスキャンpdfより失敗理由を優先する() {
+    fn resolve_extraction_result_prefers_failure_reason_over_scanned_pdf() {
         let result = resolve_extraction_result(
             "\x0C   ".to_string(),
             Some("PDF解析失敗: 抽出失敗".to_string()),
@@ -859,7 +859,7 @@ mod tests {
     /// 一部ページが失敗していても、残った成功ページに実質的な内容があれば
     /// 通常通り検索対象として扱うこと（失敗理由は握りつぶさずそのまま無視する）。
     #[test]
-    fn resolve_extraction_result_失敗ページありでも内容があれば検索対象になる() {
+    fn resolve_extraction_result_partial_failure_with_content_is_searched() {
         let result = resolve_extraction_result(
             "hello world".to_string(),
             Some("PDF解析失敗: 抽出失敗".to_string()),
@@ -871,7 +871,7 @@ mod tests {
     /// ページ単位に切り替える利点がない。逆に `^` `$` が「ページの先頭/末尾」に
     /// なってしまい行アンカーが壊れるので、行単位マッチを維持する。
     #[test]
-    fn regexモードではfuzzy有効でも行アンカーが機能する() {
+    fn regex_mode_keeps_line_anchors_even_with_fuzzy() {
         let text = "利用者\n情報ＩＤ";
         let criteria = SearchCriteria {
             search_pattern: "^情報".to_string(),

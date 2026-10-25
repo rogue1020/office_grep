@@ -814,17 +814,37 @@ mod tests {
         );
     }
 
+    // 1 ケースが 1 秒強かかる（10 万件の fixture を描く）ため、ケースごとに別テストへ分けて並列に回す。
+    fn assert_longest_toolbar_fits(all_hit: bool, cancelled: bool) {
+        assert_toolbar_fits(
+            state_with_longest_toolbar(all_hit, cancelled),
+            &format!("全語ヒット {all_hit} / 中断 {cancelled}"),
+        );
+    }
+
     #[test]
-    fn toolbar_fits_the_minimum_width() {
-        for all_hit in [false, true] {
-            for cancelled in [false, true] {
-                assert_toolbar_fits(
-                    state_with_longest_toolbar(all_hit, cancelled),
-                    &format!("全語ヒット {all_hit} / 中断 {cancelled}"),
-                );
-            }
-        }
-        // 語ごとの表示が無い（1 語検索）ケース。
+    fn toolbar_fits_the_minimum_width_with_missed_terms() {
+        assert_longest_toolbar_fits(false, false);
+    }
+
+    #[test]
+    fn toolbar_fits_the_minimum_width_with_all_terms_hit() {
+        assert_longest_toolbar_fits(true, false);
+    }
+
+    #[test]
+    fn toolbar_fits_the_minimum_width_with_missed_terms_when_cancelled() {
+        assert_longest_toolbar_fits(false, true);
+    }
+
+    #[test]
+    fn toolbar_fits_the_minimum_width_with_all_terms_hit_when_cancelled() {
+        assert_longest_toolbar_fits(true, true);
+    }
+
+    /// 語ごとの表示が無い（1 語検索）ケース。
+    #[test]
+    fn toolbar_fits_the_minimum_width_with_a_single_term() {
         let mut state = state_with_longest_toolbar(false, false);
         state
             .search
@@ -832,53 +852,68 @@ mod tests {
         assert_toolbar_fits(state, "語なし");
     }
 
-    /// Task 7 からの持ち越し: ドリルダウン中（数千ファイル）に最大桁（99,995 件・スキップ 999）を
+    /// ドリルダウン中（数千ファイル）に最大桁（99,995 件・スキップ 999）を
     /// 重ねても、最小幅でツールバーの部品が重ならず、ウィンドウ内に収まる。
+    fn assert_drilled_down_toolbar_fits(all_hit: bool, cancelled: bool) {
+        let mut state = state_with_longest_toolbar(all_hit, cancelled);
+        state.drilldown_files = (0..9_999)
+            .map(|i| PathBuf::from(format!("C:/tmp/d{i}.xlsx")))
+            .collect();
+        let case = format!("ドリルダウン 9999 / 全語ヒット {all_hit} / 中断 {cancelled}");
+        let mut h = app_harness(min_window(), state);
+        h.run_steps(3);
+        let drill = h.get_by_label("🔍 9999 ファイルに限定中").rect();
+        let release = h.get_by_label("解除").rect();
+        let skip = h.get_by_label(&skip_button_label(999)).rect();
+        let filter = h.get_by_label(FILTER_FIELD_LABEL).rect();
+        let grouped = h.get_by_label(VIEW_GROUPED_LABEL).rect();
+        let list = h.get_by_label(VIEW_LIST_LABEL).rect();
+        let rerun = h.get_by_label_contains("ファイルで再検索").rect();
+        assert!(
+            drill.right() <= release.left(),
+            "限定中と解除が重なる（{case}）"
+        );
+        assert!(
+            release.right() <= skip.left(),
+            "解除 {release:?} とスキップ {skip:?} が重なる（{case}）"
+        );
+        assert!(
+            skip.right() <= filter.left(),
+            "スキップ右端 {} が絞り込み欄の左端 {} に食い込む（{case}）",
+            skip.right(),
+            filter.left()
+        );
+        assert!(
+            filter.right() <= grouped.left()
+                && grouped.right() <= list.left()
+                && list.right() <= rerun.left(),
+            "右寄せの部品どうしが重なる（{case}）: {filter:?} / {grouped:?} / {list:?} / {rerun:?}"
+        );
+        assert!(
+            rerun.right() <= min_window().x,
+            "再検索の右端 {} がウィンドウ外（{case}）",
+            rerun.right()
+        );
+    }
+
     #[test]
-    fn toolbar_fits_the_minimum_width_while_drilled_down_with_thousands_of_files() {
-        for all_hit in [false, true] {
-            for cancelled in [false, true] {
-                let mut state = state_with_longest_toolbar(all_hit, cancelled);
-                state.drilldown_files = (0..9_999)
-                    .map(|i| PathBuf::from(format!("C:/tmp/d{i}.xlsx")))
-                    .collect();
-                let case = format!("ドリルダウン 9999 / 全語ヒット {all_hit} / 中断 {cancelled}");
-                let mut h = app_harness(min_window(), state);
-                h.run_steps(3);
-                let drill = h.get_by_label("🔍 9999 ファイルに限定中").rect();
-                let release = h.get_by_label("解除").rect();
-                let skip = h.get_by_label(&skip_button_label(999)).rect();
-                let filter = h.get_by_label(FILTER_FIELD_LABEL).rect();
-                let grouped = h.get_by_label(VIEW_GROUPED_LABEL).rect();
-                let list = h.get_by_label(VIEW_LIST_LABEL).rect();
-                let rerun = h.get_by_label_contains("ファイルで再検索").rect();
-                assert!(
-                    drill.right() <= release.left(),
-                    "限定中と解除が重なる（{case}）"
-                );
-                assert!(
-                    release.right() <= skip.left(),
-                    "解除 {release:?} とスキップ {skip:?} が重なる（{case}）"
-                );
-                assert!(
-                    skip.right() <= filter.left(),
-                    "スキップ右端 {} が絞り込み欄の左端 {} に食い込む（{case}）",
-                    skip.right(),
-                    filter.left()
-                );
-                assert!(
-                    filter.right() <= grouped.left()
-                        && grouped.right() <= list.left()
-                        && list.right() <= rerun.left(),
-                    "右寄せの部品どうしが重なる（{case}）: {filter:?} / {grouped:?} / {list:?} / {rerun:?}"
-                );
-                assert!(
-                    rerun.right() <= min_window().x,
-                    "再検索の右端 {} がウィンドウ外（{case}）",
-                    rerun.right()
-                );
-            }
-        }
+    fn toolbar_fits_the_minimum_width_while_drilled_down_with_missed_terms() {
+        assert_drilled_down_toolbar_fits(false, false);
+    }
+
+    #[test]
+    fn toolbar_fits_the_minimum_width_while_drilled_down_with_all_terms_hit() {
+        assert_drilled_down_toolbar_fits(true, false);
+    }
+
+    #[test]
+    fn toolbar_fits_the_minimum_width_while_drilled_down_with_missed_terms_when_cancelled() {
+        assert_drilled_down_toolbar_fits(false, true);
+    }
+
+    #[test]
+    fn toolbar_fits_the_minimum_width_while_drilled_down_with_all_terms_hit_when_cancelled() {
+        assert_drilled_down_toolbar_fits(true, true);
     }
 
     /// 幅が足りないと再検索ボタンはアイコンだけになるが、アクセシブルな名前は変わらない。

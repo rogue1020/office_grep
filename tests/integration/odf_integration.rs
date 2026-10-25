@@ -178,7 +178,7 @@ fn search_odt_file_finds_paragraph_text() {
     drop(dir);
 }
 
-// ─── 追加テスト 1: ODT 脚注 ────────────────────────────────────────
+// ─── ODT 脚注 ────────────────────────────────────────
 
 const ODT_FOOTNOTE_XML: &str = r#"<?xml version="1.0"?>
 <office:document-content
@@ -207,7 +207,7 @@ fn build_odt_footnote() -> Vec<u8> {
     ])
 }
 
-/// テスト1: ODT 脚注テキストが検索にヒットすること
+/// ODT 脚注テキストが検索にヒットすること
 #[test]
 fn odt_footnote_content_matched() {
     let (dir, path) = write_tempfile(build_odt_footnote(), "odt");
@@ -229,7 +229,7 @@ fn odt_footnote_content_matched() {
     drop(dir);
 }
 
-// ─── 追加テスト 2: ODT 表セル ─────────────────────────────────────
+// ─── ODT 表セル ─────────────────────────────────────
 
 const ODT_TABLE_XML: &str = r#"<?xml version="1.0"?>
 <office:document-content
@@ -260,7 +260,7 @@ fn build_odt_table() -> Vec<u8> {
     ])
 }
 
-/// テスト2: ODT 表セル内テキストが検索にヒットすること
+/// ODT 表セル内テキストが検索にヒットすること
 #[test]
 fn odt_table_cell_matched() {
     let (dir, path) = write_tempfile(build_odt_table(), "odt");
@@ -282,7 +282,7 @@ fn odt_table_cell_matched() {
     drop(dir);
 }
 
-// ─── 追加テスト 3: ODS 数式セルの表示値 ──────────────────────────
+// ─── ODS 数式セルの表示値 ──────────────────────────
 
 const ODS_FORMULA_XML: &str = r#"<?xml version="1.0"?>
 <office:document-content
@@ -315,7 +315,7 @@ fn build_ods_formula() -> Vec<u8> {
     ])
 }
 
-/// テスト3: ODS 数式セルの表示値テキストが検索にヒットすること
+/// ODS 数式セルの表示値テキストが検索にヒットすること
 #[test]
 fn ods_formula_cell_value_matched() {
     let (dir, path) = write_tempfile(build_ods_formula(), "ods");
@@ -337,7 +337,7 @@ fn ods_formula_cell_value_matched() {
     drop(dir);
 }
 
-// ─── 追加テスト 4: ODP 発表者ノート ──────────────────────────────
+// ─── ODP 発表者ノート ──────────────────────────────
 
 const ODP_NOTES_XML: &str = r#"<?xml version="1.0"?>
 <office:document-content
@@ -370,7 +370,7 @@ fn build_odp_notes() -> Vec<u8> {
     ])
 }
 
-/// テスト4: ODP 発表者ノートが検索にヒットすること
+/// ODP 発表者ノートが検索にヒットすること
 #[test]
 fn odp_notes_matched() {
     let (dir, path) = write_tempfile(build_odp_notes(), "odp");
@@ -395,7 +395,7 @@ fn odp_notes_matched() {
     drop(dir);
 }
 
-// ─── 追加テスト 5: ODT 取り消し線スキップ ────────────────────────
+// ─── ODT 取り消し線スキップ ────────────────────────
 
 /// styles.xml に取り消し線スタイル定義を含む ODT ZIPを構築する
 fn build_odt_strikethrough() -> Vec<u8> {
@@ -439,7 +439,7 @@ fn build_odt_strikethrough() -> Vec<u8> {
     ])
 }
 
-/// テスト5: ODT の取り消し線テキストが skip_strikethrough=true のときスキップされること
+/// ODT の取り消し線テキストが skip_strikethrough=true のときスキップされること
 #[test]
 fn odt_strikethrough_skipped() {
     let (dir, path) = write_tempfile(build_odt_strikethrough(), "odt");

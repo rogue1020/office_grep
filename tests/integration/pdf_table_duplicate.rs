@@ -186,7 +186,7 @@ fn assert_table_detected(content: &str) {
 }
 
 #[test]
-fn 行まるごと1個のtjで描かれた表の語は二重ヒットしない() {
+fn table_row_drawn_as_one_tj_is_not_hit_twice() {
     let content = content_row_as_single_tj();
     assert_table_detected(&content);
     // 前提確認: そもそも語が抽出できていること
@@ -207,7 +207,7 @@ fn 行まるごと1個のtjで描かれた表の語は二重ヒットしない()
 }
 
 #[test]
-fn セルごとに描かれた表の語は二重ヒットしない() {
+fn table_drawn_cell_by_cell_is_not_hit_twice() {
     let content = content_cell_by_cell();
     assert_table_detected(&content);
     assert_eq!(

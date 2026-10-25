@@ -44,7 +44,7 @@
 /// サブディレクトリも `read_dir` が非再帰なので `mod` 側が余って落ちる。
 /// どちらも「壊れている」のではなく、この検査の対象外という意味。
 #[test]
-fn すべてのテストファイルがmod宣言されている() {
+fn every_test_file_is_declared_as_a_mod() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/integration");
 
     // to_string_lossy: 非 UTF-8 のファイル名を黙って捨てると「宣言漏れの見逃し」
