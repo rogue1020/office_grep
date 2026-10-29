@@ -90,6 +90,7 @@ mod gif_realworld;
 mod matched_terms;
 mod odf_integration;
 mod office_integration;
+mod pdf_memory;
 mod pdf_table_duplicate;
 mod pptx_parser;
 mod search_conditions;

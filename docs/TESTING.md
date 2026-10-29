@@ -28,6 +28,7 @@ tests/
     ├── external_corpus.rs       # 外部OSS実ファイルスモークテスト（ignored、要手動配置。GIF/と同様）
     ├── docx_parser.rs           # DOCX パーサー XML 入力単体テスト
     ├── pptx_parser.rs           # PPTX パーサー単体テスト
+    ├── pdf_memory.rs            # pdf_oxide のフォントキャッシュを無効にしていること（DP-PDF-6）
     ├── pdf_table_duplicate.rs   # PDF 表の二重出力回帰テスト
     ├── text_encoding.rs         # UTF-8 BOM/SJIS/UTF-16LE エンコーディング判定
     ├── width_normalize.rs       # 全角半角正規化テスト

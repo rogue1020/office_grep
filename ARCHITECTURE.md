@@ -1198,6 +1198,15 @@ ods は `<text:p>` の表示文字列を読むため、この項目の対象外�
 
 `matcher::build_combined_fuzzy_pdf_pattern()` を新設した理由: `build_combined_pattern()` が返す結合後文字列（`(?:pat1)|(?:pat2)`）は既にエスケープ済みのため、これを `build_fuzzy_pdf_pattern()`（文字ごとに再エスケープして `\s*` を挿む）に通すと二重エスケープで壊れる。そのため `file_not_contains` の `;` 区切り生パターンから個別に fuzzy 変換してから結合する専用関数にした（`build_combined_pattern` と共通の内部ヘルパー `build_combined_pattern_with` を介して重複を避けている）。
 
+#### DP-PDF-6: **pdf_oxide のフォントキャッシュは無効にする**（`searcher.rs::start_search`）
+
+**結論**: `start_search()` は検索スレッドの先頭で `pdf_oxide::set_global_font_cache_capacity(0)` を呼び、プロセス全体で共有されるフォントキャッシュを使わない。
+**壊れ方（有効に戻すと）**: 既定の上限（1024 件）まで埋まったキャッシュが検索後も解放されず、PDF の多いフォルダでは数百 MB が残る（実測値は `docs/PERFORMANCE.md`「PDF のフォントキャッシュ」）。
+**トレードオフ**: 同じフォントを使う PDF でも毎回フォントを解析し直す。上の実測では所要時間は延びなかったが、フォントを丸ごと埋め込んだ PDF がもっと多いフォルダでは遅くなる可能性がある。
+**回帰テスト**: `tests/integration/pdf_memory.rs`（上限が 0 になっていることを見る。件数は並行する他のテストの PDF 解析で揺れるので見ない）
+
+キャッシュに入るのは、Type3 でなく、`/BaseFont` があり、それがサブセット（`ABCDEF+` の接頭辞つき）でないフォントだけ（pdf_oxide 0.3.78 の `document.rs::font_is_document_local`）。日本語 PDF に多いサブセットフォントは元から入らないので、テスト用フィクスチャでは件数が 0 のままで症状を再現できない。もう一つの全体キャッシュである CMap キャッシュ（上限 1024 件、上限の変更 API なし）は残している。検索完了時に `pdf_oxide::clear_cmap_cache()` で捨てることはできるが、件数は並行する他のテストの PDF 解析で揺れるため、捨てたことを確かめるテストが書けない。見込める効果も小さい（実測は `docs/PERFORMANCE.md` の同じ節）。
+
 #### DP-SEARCH-1: **複数キーワード一括検索（A2）は結合 regex 1本でパーサーに渡し、語の帰属は `searcher.rs` の後判定で決める**（`searcher.rs::compile_patterns` / `search_file`）
 
 **結論**: 検索パターン欄の `;` 区切り語は `matcher::build_combined_pattern` / `build_combined_fuzzy_pdf_pattern` で結合した1本の正規表現としてパーサーに渡す（パーサー側は無変更）。「どの語にヒットしたか」（`MatchResult::matched_terms`）は、`dispatch()` の結果（`full_value`）に対して `searcher.rs::search_file` が語ごとの後判定パターン（`TermPattern`）で個別に `is_match` して決める。語ごとのパターンも `OwnedPatternSet` と同様に `general`/`pdf` を対で持ち、ファイル種別（`parser_registry::format_of`）で選ぶ（PDF fuzzy モードでは `full_value` が空白入りになるため `.general` では一致しない。DP-PDF-5 と同じ理由）。

@@ -94,6 +94,8 @@ pub(crate) fn background_thread_count(cpu_count: usize) -> usize {
 }
 
 /// バックグラウンドスレッドで検索を実行する
+///
+/// pdf_oxide のフォントキャッシュの上限をプロセス全体で 0 にし、戻さない（DP-PDF-6）。
 pub fn start_search(
     criteria: SearchCriteria,
     sender: mpsc::Sender<SearchMsg>,
@@ -103,6 +105,8 @@ pub fn start_search(
         if criteria.background_mode {
             set_thread_priority_below_normal();
         }
+        // pdf_oxide のフォントキャッシュは検索後もメモリを抱え込むため無効にする（DP-PDF-6）
+        pdf_oxide::set_global_font_cache_capacity(0);
 
         let Some(patterns) = compile_patterns(&criteria, &sender) else {
             let _ = sender.send(SearchMsg::Done);
