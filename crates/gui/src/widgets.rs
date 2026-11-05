@@ -4,6 +4,10 @@
 use egui::text::{LayoutJob, TextFormat};
 use egui::{FontFamily, FontId, Ui};
 
+/// 入力欄の内側の余白。egui 0.37 の既定は `button_padding` から取るので、それを 0.36 の値に固定した
+/// （`ARCHITECTURE.md` DP-UI-10）ままだと縦が 1 になり、欄が 2pt 低くなる。
+const TEXT_EDIT_MARGIN: egui::Margin = egui::Margin::symmetric(4, 2);
+
 /// `\x01キーワード\x02` マーカーを LayoutJob のインラインハイライトに変換する。
 /// ダーク/ライトテーマに応じてハイライト色を切り替える。
 /// マーカーに制御文字（\x01/\x02）を使うのは、ユーザー文字列に含まれうる「【】」との衝突を避けるため。
@@ -90,7 +94,7 @@ pub fn ime_text_field(
 /// `ime_text_field` の id 固定版。同じ親 UI で、欄より前に条件付きで出入りする部品（「×」など）が
 /// あるときに使う。自動 id は「その UI に何個の部品を置いたか」で決まるため、前の部品が
 /// 増減すると欄の id がずれ、egui が別の部品と見なしてフォーカスが外れる（1 文字打つたびに外れる）。
-/// id は UI の階層に依らない絶対 id（`Id::new("…")`）を渡す。
+/// id は UI の階層に依らない絶対 id（`Id::unique("…")`）を渡す。
 pub fn ime_text_field_with_id(
     ui: &mut Ui,
     id: egui::Id,
@@ -121,6 +125,7 @@ fn ime_text_field_inner(
     hint: &str,
 ) -> egui::Response {
     let mut edit = egui::TextEdit::singleline(value)
+        .margin(TEXT_EDIT_MARGIN)
         .desired_width(width)
         .hint_text(hint)
         .lock_focus(*ime_composing);
@@ -141,6 +146,7 @@ fn ime_text_field_inner(
 pub fn text_field(ui: &mut Ui, value: &mut String, width: f32, hint: &str) -> egui::Response {
     ui.add(
         egui::TextEdit::singleline(value)
+            .margin(TEXT_EDIT_MARGIN)
             .desired_width(width)
             .hint_text(hint),
     )

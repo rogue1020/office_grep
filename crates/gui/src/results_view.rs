@@ -242,9 +242,12 @@ pub(crate) fn show(ui: &mut Ui, state: &mut AppState) {
 
     // delegate ブロックで &mut AppState を返却してからソートを適用する
     let sort_col = {
+        let mut body_viewport = ui.available_rect_before_wrap();
+        body_viewport.min.y += HEADER_HEIGHT;
         let mut delegate = ResultsDelegate {
             state,
             view,
+            body_viewport,
             sort_clicked: Cell::new(None),
             col_rights: Vec::new(),
             opened: false,
@@ -326,7 +329,7 @@ fn column(width: f32, preview_min: Option<f32>) -> egui_table::Column {
         .resizable(true)
 }
 
-/// egui_table は、固定列（sticky）の領域でも `header_cell_ui` / `row_ui` を呼ぶ。固定列を使わない
+/// egui_table は、固定列（sticky）の領域でも `row_ui` を呼ぶ（0.11 の見出しは 1 回だけだが、判定は共通で害がない）。固定列を使わない
 /// このテーブルでは、その領域の描画幅は 0 で、見えないのに同じ部品が二重に作られ、
 /// 1 クリックが二度処理される（開閉が元に戻る）。幅 0 の領域では何も描かない。
 fn is_empty_region(ui: &Ui) -> bool {
@@ -343,6 +346,8 @@ fn full_row_rect(ui: &Ui) -> egui::Rect {
 
 struct ResultsDelegate<'a> {
     state: &'a mut AppState,
+    /// 表の本体（見出し行を除く）の見える範囲。`row_ui` がクリップをこれに戻す。
+    body_viewport: egui::Rect,
     view: Effective,
     sort_clicked: Cell<Option<ResultColumn>>,
     /// このフレームに描いたセルの右端（重複なし）。
@@ -353,14 +358,14 @@ struct ResultsDelegate<'a> {
 }
 
 fn col_edges_id() -> egui::Id {
-    egui::Id::new("results_view_col_edges")
+    egui::Id::unique("results_view_col_edges")
 }
 
 #[cfg(test)]
 /// 表の表示領域（スクロール領域の見える範囲）。`row_ui` が毎フレーム記録し、テストが
 /// 除外帯の位置を求めるために読む。
 fn viewport_id() -> egui::Id {
-    egui::Id::new("results_view_viewport")
+    egui::Id::unique("results_view_viewport")
 }
 
 /// ポインタが「行の地の部分」の上にあるか。選択・ダブルクリックで開く判定の共通部品。
@@ -532,9 +537,7 @@ impl ResultsDelegate<'_> {
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text(hover);
                 underline_when_active(ui, &toggle, ui.visuals().text_color());
-                toggle.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name)
-                });
+                toggle.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
                 scroll_into_view_on_key_focus(ui, &toggle);
                 if toggle.clicked() {
                     if collapsed {
@@ -578,7 +581,7 @@ impl ResultsDelegate<'_> {
                 // （`with_stable_id` と同じ理由）。
                 with_stable_id(
                     ui,
-                    egui::Id::new(("results_header_file_name", first)),
+                    egui::Id::unique(("results_header_file_name", first)),
                     |ui| file_name_link(ui, self.state, &file_path, &fname, true, &mut self.opened),
                 );
             },
@@ -611,7 +614,7 @@ impl ResultsDelegate<'_> {
                 // 明示 id で固定する: 列見出しの中身の自動 id はルートの詳細ペインの出入りで
                 // ずれ、フォーカスが外れる（`with_stable_id` と同じ理由）。ボタンは 1 つだけ。
                 UiBuilder::new()
-                    .id(egui::Id::new("results_bulk_toggle"))
+                    .scope_id(egui::Id::unique("results_bulk_toggle"))
                     .max_rect(area)
                     .layout(Layout::right_to_left(Align::Center)),
                 |ui| ui.small_button(label).on_hover_text(hover).clicked(),
@@ -687,7 +690,7 @@ impl TableDelegate for ResultsDelegate<'_> {
                     // ヘッダーセルの中身の自動 id は、ルートで出入りする詳細ペインの分だけずれて
                     // フォーカスが外れる。列で id を固定する（`with_stable_id` と同じ理由）。
                     let clicked =
-                        with_stable_id(ui, egui::Id::new(("results_list_header", *col)), |ui| {
+                        with_stable_id(ui, egui::Id::unique(("results_list_header", *col)), |ui| {
                             ui.button(format!("{name}{ind}")).clicked()
                         });
                     if clicked {
@@ -713,6 +716,9 @@ impl TableDelegate for ResultsDelegate<'_> {
         if is_empty_region(ui) {
             return;
         }
+        // egui_table 0.11 は本体のクリップを「見える範囲 ∩ 列幅の合計」に狭めた。行の背景・
+        // 「N 件」・スクロールバーの除外帯は見える範囲を基準にするので、この行の Ui だけ戻す。
+        ui.set_clip_rect(self.body_viewport);
         // テストが除外帯の位置を求めるための記録（本番では不要なのでテストビルドだけ）。
         #[cfg(test)]
         ui.data_mut(|d| d.insert_temp(viewport_id(), ui.clip_rect()));
@@ -730,7 +736,7 @@ impl TableDelegate for ResultsDelegate<'_> {
                     first,
                     count,
                     collapsed,
-                }) => with_stable_id(ui, egui::Id::new(("results_header", first)), |ui| {
+                }) => with_stable_id(ui, egui::Id::unique(("results_header", first)), |ui| {
                     self.file_header_ui(ui, first, count, collapsed)
                 }),
                 Some(ResultRow::Hit { index }) => {
@@ -755,7 +761,7 @@ impl TableDelegate for ResultsDelegate<'_> {
                 else {
                     return;
                 };
-                let id = egui::Id::new(("results_list_cell", idx, cell.col_nr));
+                let id = egui::Id::unique(("results_list_cell", idx, cell.col_nr));
                 with_stable_id(ui, id, |ui| self.list_cell_ui(ui, cell.col_nr, idx));
             }
             Effective::Grouped(_) => {
@@ -767,7 +773,7 @@ impl TableDelegate for ResultsDelegate<'_> {
                 let Some(r) = self.state.search.results.get(index) else {
                     return;
                 };
-                let id = egui::Id::new(("results_grouped_cell", index, cell.col_nr));
+                let id = egui::Id::unique(("results_grouped_cell", index, cell.col_nr));
                 with_stable_id(ui, id, |ui| match cell.col_nr {
                     0 => {
                         ui.add_space(14.0); // 見出しの下に入れ子に見せる
@@ -914,7 +920,7 @@ fn underline_when_active(ui: &Ui, resp: &egui::Response, color: egui::Color32) {
 /// id がずれ、Tab で寄せたセルのフォーカスが外れる。明示 id なら中の自動 id はそれだけで決まる。
 /// 行番号ではなく結果の番号を使うのは、並べ替え・絞り込みで行番号が変わっても同じ結果を指すため。
 fn with_stable_id<R>(ui: &mut Ui, id: egui::Id, add: impl FnOnce(&mut Ui) -> R) -> R {
-    ui.scope_builder(UiBuilder::new().id(id), add).inner
+    ui.scope_builder(UiBuilder::new().scope_id(id), add).inner
 }
 
 /// フォルダ（ダブルクリックでエクスプローラー。ホバー時の下線のみ・カーソルは既定。計画 D9）。
@@ -1489,6 +1495,7 @@ mod tests {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, -100_000.0),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
             modifiers: Default::default(),
         });
         h.step();
@@ -1699,7 +1706,7 @@ mod tests {
         // 該当箇所のテキストの右（列の余白。ウィジェットは無い）。場所のラベルは使わない。
         let pos = egui::pos2(hit.right() + 40.0, hit.center().y);
         assert!(
-            loc.right() < hit.left(),
+            loc.right() <= hit.left(),
             "場所 {loc:?} は該当箇所 {hit:?} の左"
         );
         crate::test_support::click_at(&h, pos);
@@ -2064,6 +2071,7 @@ mod tests {
                 unit: egui::MouseWheelUnit::Point,
                 delta: egui::vec2(0.0, -100.0),
                 phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
                 modifiers: Default::default(),
             });
             h.step();
@@ -2299,6 +2307,7 @@ mod tests {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, -shift),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
             modifiers: Default::default(),
         });
         h.step();
