@@ -226,8 +226,17 @@ impl SearchController {
         let msgs: Vec<SearchMsg> = match &self.receiver {
             Some(rx) => {
                 let mut buf = Vec::new();
-                while let Ok(msg) = rx.try_recv() {
-                    buf.push(msg);
+                let disconnected = loop {
+                    match rx.try_recv() {
+                        Ok(msg) => buf.push(msg),
+                        Err(mpsc::TryRecvError::Empty) => break false,
+                        Err(mpsc::TryRecvError::Disconnected) => break true,
+                    }
+                };
+                // Done の前に検索スレッドが終わった（パニック等）。検索中のまま残さない
+                if disconnected && !buf.iter().any(|m| matches!(m, SearchMsg::Done)) {
+                    buf.push(SearchMsg::Error("検索が途中で異常終了しました".to_string()));
+                    buf.push(SearchMsg::Done);
                 }
                 buf
             }
@@ -290,6 +299,63 @@ impl Default for SearchController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn searching_with(rx: mpsc::Receiver<SearchMsg>) -> SearchController {
+        let mut c = SearchController::new();
+        c.receiver = Some(rx);
+        c.is_searching = true;
+        c.status_message = "検索中...".to_string();
+        c
+    }
+
+    /// 検索スレッドが Done を送らずに終わっても、検索中のまま残らず、エラーを表示する。
+    #[test]
+    fn poll_ends_search_when_sender_is_gone_without_done() {
+        let (tx, rx) = mpsc::channel();
+        let mut c = searching_with(rx);
+        tx.send(SearchMsg::Progress(1, 3)).unwrap();
+        drop(tx);
+
+        c.poll();
+
+        assert!(!c.is_searching);
+        assert!(c.search_done);
+        assert!(c.receiver.is_none());
+        assert_eq!(c.progress_done, 1, "切断の前に届いた分は反映する");
+        assert!(
+            c.status_message.starts_with("エラー"),
+            "{}",
+            c.status_message
+        );
+    }
+
+    /// Done の後の切断は正常な終了で、エラーにしない
+    /// （ステータスの「検索中」を GUI 側が完了の文言に置き換える）。
+    #[test]
+    fn poll_does_not_report_error_when_done_arrived_before_sender_dropped() {
+        let (tx, rx) = mpsc::channel();
+        let mut c = searching_with(rx);
+        tx.send(SearchMsg::Done).unwrap();
+        drop(tx);
+
+        c.poll();
+
+        assert!(c.search_done);
+        assert_eq!(c.status_message, "検索中...");
+    }
+
+    /// 送信側が生きていてメッセージが無いだけなら、検索は続いている。
+    #[test]
+    fn poll_keeps_searching_while_sender_is_alive() {
+        let (_tx, rx) = mpsc::channel();
+        let mut c = searching_with(rx);
+
+        c.poll();
+
+        assert!(c.is_searching);
+        assert!(!c.search_done);
+        assert!(c.receiver.is_some());
+    }
 
     fn hit(file: &str, full_value: &str) -> MatchResult {
         MatchResult {

@@ -814,28 +814,75 @@ fn process_files(
 /// rayon ワーカー内から呼ぶことで並列検索スレッドの優先度を下げられる。
 #[cfg(target_os = "windows")]
 fn set_thread_priority_below_normal() {
-    unsafe extern "system" {
-        fn GetCurrentThread() -> isize;
-        fn SetThreadPriority(hThread: isize, nPriority: i32) -> i32;
-    }
     const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
-    unsafe {
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-    }
+    set_thread_priority(THREAD_PRIORITY_BELOW_NORMAL);
 }
 
 #[cfg(not(target_os = "windows"))]
 fn set_thread_priority_below_normal() {}
 
+#[cfg(target_os = "windows")]
+unsafe extern "system" {
+    fn GetCurrentThread() -> isize;
+    fn GetThreadPriority(hThread: isize) -> i32;
+    fn SetThreadPriority(hThread: isize, nPriority: i32) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+fn current_thread_priority() -> i32 {
+    unsafe { GetThreadPriority(GetCurrentThread()) }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn current_thread_priority() -> i32 {
+    0
+}
+
+#[cfg(target_os = "windows")]
+fn set_thread_priority(priority: i32) {
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), priority);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_thread_priority(_priority: i32) {}
+
 /// `run_with_bounded_timeout()` の実行結果。
 #[derive(Debug)]
 enum BoundedRun<T> {
-    /// 制限時間内に完了（同期実行での完了も含む）。
+    /// 制限時間内に完了（完了を待つ経路も含む）。
     Completed(T),
     /// 制限時間内に完了しなかった（スレッドは放棄され、バックグラウンドで動き続ける）。
     TimedOut,
-    /// 実行スレッドが結果を送らずに終了した（パニック等）。
+    /// `work` が結果を返さずに終わった（パニック等）。
     Disconnected,
+}
+
+/// `work` を使い捨てのスレッドで実行し、完了を待つ。パニックは `BoundedRun::Disconnected` になる。
+///
+/// パニックをそのまま伝えると、rayon が呼び出し元へ再送出して検索スレッドごと終わり、残りの
+/// ファイルが検索されない。`catch_unwind` で受け止めて同じワーカーを使い続けると、パーサーの
+/// スレッドローカルが次のファイルに残る（pdf_oxide の `load_object` は再帰の深さと解決中の参照を
+/// パニック時に戻さない）。確保の失敗はパニックではなくプロセスの異常終了で、ここでは防げない
+/// （`docs/KNOWN_LIMITATIONS.md`）。ワーカーに設定したバックグラウンドモードの優先度を保つため、
+/// 呼び出し元の優先度を引き継ぐ。スレッドを作れないときも、そのファイルのスキップに留める。
+fn run_on_scoped_thread<F, T>(work: F) -> BoundedRun<T>
+where
+    F: FnOnce() -> T + Send,
+    T: Send,
+{
+    let priority = current_thread_priority();
+    std::thread::scope(|s| {
+        let spawned = std::thread::Builder::new().spawn_scoped(s, move || {
+            set_thread_priority(priority);
+            work()
+        });
+        match spawned.map(|thread| thread.join()) {
+            Ok(Ok(t)) => BoundedRun::Completed(t),
+            _ => BoundedRun::Disconnected,
+        }
+    })
 }
 
 /// `work` を最大 `cap` 本までの放棄可能スレッドで実行する。
@@ -843,8 +890,8 @@ enum BoundedRun<T> {
 /// タイムアウト時にスレッドを放棄する設計（`search_file_with_timeout` 参照）は、
 /// 応答しないファイルI/Oや外部クレートの異常系が連続すると OS スレッドが際限なく
 /// 増え続けるおそれがある。`counter` は放棄中も含めて「現在生存している放棄可能スレッド数」を
-/// プロセス全体で共有するカウンタで、`cap` に達している間は新規スレッドを生成せず
-/// 呼び出し元のスレッドで `work` を同期実行する（この呼び出しはタイムアウト保護を受けないが、
+/// プロセス全体で共有するカウンタで、`cap` に達している間は放棄可能スレッドを増やさず、
+/// `run_on_scoped_thread` で `work` の完了を待つ（この呼び出しはタイムアウト保護を受けないが、
 /// 結果は失われず、放棄可能スレッドは `cap` 本程度に収まる。カウンタ確認と加算は
 /// アトミックな一操作ではないため、複数スレッドが同時にタイムアウトした場合に `cap` を
 /// 若干超えることがあるが、無制限な増加を防ぐ安全網としては十分機能する）。
@@ -859,7 +906,7 @@ where
     T: Send + 'static,
 {
     if counter.load(Ordering::Relaxed) >= cap {
-        return BoundedRun::Completed(work());
+        return run_on_scoped_thread(work);
     }
 
     counter.fetch_add(1, Ordering::Relaxed);
@@ -896,10 +943,11 @@ static LEAKED_TIMEOUT_THREAD_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 /// search_file をタイムアウト付きで呼び出す。
-/// criteria.search_timeout_secs == 0 の場合はタイムアウトなしで直接呼ぶ。
+/// criteria.search_timeout_secs == 0 の場合はタイムアウトなしで完了を待つ（パニックはそのファイルの
+/// スキップに留める）。
 /// タイムアウト時はスレッドを放棄して Err を返す（スレッドは自然終了を待つ）。
-/// 放棄可能スレッドが `MAX_LEAKED_TIMEOUT_THREADS` に達している間は、新規スレッドを
-/// 生成せず呼び出し元のスレッドで同期実行する（タイムアウト保護は受けないが結果は失われない）。
+/// 放棄可能スレッドが `MAX_LEAKED_TIMEOUT_THREADS` に達している間も、放棄可能スレッドを増やさず
+/// 完了を待つ（タイムアウト保護は受けないが結果は失われない）。
 fn search_file_with_timeout(
     file_path: &Path,
     criteria: &SearchCriteria,
@@ -909,39 +957,41 @@ fn search_file_with_timeout(
     terms: &[TermPattern],
 ) -> Result<(Vec<MatchResult>, Vec<String>), FileSearchError> {
     let timeout_secs = criteria.search_timeout_secs;
-    if timeout_secs == 0 {
-        return search_file(
-            file_path,
-            criteria,
-            pattern,
-            exclude_regexes,
-            file_not_contains,
-            terms,
-        );
-    }
-
-    let path_owned = file_path.to_path_buf();
-    let crit_cloned = criteria.clone();
-    let pat_cloned = pattern.clone();
-    let excl_cloned: Vec<regex::Regex> = exclude_regexes.to_vec();
-    let fnc_cloned: Option<OwnedPatternSet> = file_not_contains.cloned();
-    let terms_cloned: Vec<TermPattern> = terms.to_vec();
-
-    let outcome = run_with_bounded_timeout(
-        move || {
+    let outcome = if timeout_secs == 0 {
+        run_on_scoped_thread(|| {
             search_file(
-                &path_owned,
-                &crit_cloned,
-                &pat_cloned,
-                &excl_cloned,
-                fnc_cloned.as_ref(),
-                &terms_cloned,
+                file_path,
+                criteria,
+                pattern,
+                exclude_regexes,
+                file_not_contains,
+                terms,
             )
-        },
-        std::time::Duration::from_secs(timeout_secs),
-        &LEAKED_TIMEOUT_THREAD_COUNT,
-        MAX_LEAKED_TIMEOUT_THREADS,
-    );
+        })
+    } else {
+        let path_owned = file_path.to_path_buf();
+        let crit_cloned = criteria.clone();
+        let pat_cloned = pattern.clone();
+        let excl_cloned: Vec<regex::Regex> = exclude_regexes.to_vec();
+        let fnc_cloned: Option<OwnedPatternSet> = file_not_contains.cloned();
+        let terms_cloned: Vec<TermPattern> = terms.to_vec();
+
+        run_with_bounded_timeout(
+            move || {
+                search_file(
+                    &path_owned,
+                    &crit_cloned,
+                    &pat_cloned,
+                    &excl_cloned,
+                    fnc_cloned.as_ref(),
+                    &terms_cloned,
+                )
+            },
+            std::time::Duration::from_secs(timeout_secs),
+            &LEAKED_TIMEOUT_THREAD_COUNT,
+            MAX_LEAKED_TIMEOUT_THREADS,
+        )
+    };
 
     match outcome {
         BoundedRun::Completed(result) => result,
@@ -950,7 +1000,7 @@ fn search_file_with_timeout(
             timeout_secs
         ))),
         BoundedRun::Disconnected => Err(FileSearchError::Skipped(
-            "検索スレッドが異常終了しました".to_string(),
+            "このファイルの処理中に異常終了しました".to_string(),
         )),
     }
 }
@@ -1638,12 +1688,12 @@ mod tests {
         assert_matches!(
             result,
             BoundedRun::Completed(42),
-            "上限到達時は同期実行され、結果が失われないこと"
+            "上限到達時も結果が失われないこと"
         );
         assert_eq!(
             CAP_REACHED_COUNTER.load(Ordering::Relaxed),
             cap,
-            "同期実行はスレッドを生成しないため、カウンタは変化しない"
+            "上限到達時のスレッドは放棄しないので、カウンタは変化しない"
         );
     }
 
@@ -1722,7 +1772,7 @@ mod tests {
         std::sync::atomic::AtomicUsize::new(0);
 
     /// 統合テスト: 放棄されたスレッドでカウンタが上限に達している間、
-    /// 後続の呼び出しはスレッドを増やさず同期実行にフォールバックすることを確認する。
+    /// 後続の呼び出しは放棄可能スレッドを増やさず完了を待つことを確認する。
     #[test]
     fn bounded_timeout_falls_back_after_leaked_thread_fills_cap() {
         let cap = 1;
@@ -1744,7 +1794,7 @@ mod tests {
             "1本目放棄直後はカウンタが上限に達していること"
         );
 
-        // 2本目: 放棄スレッドがまだ生きている間に呼ぶ → 上限到達により同期実行されるはず
+        // 2本目: 放棄スレッドがまだ生きている間に呼ぶ → 上限到達により完了を待つはず
         let second = run_with_bounded_timeout(
             || 2,
             std::time::Duration::from_secs(5),
@@ -1754,7 +1804,7 @@ mod tests {
         assert_matches!(
             second,
             BoundedRun::Completed(2),
-            "上限到達中でも同期実行で結果が返ること（結果を失わない）"
+            "上限到達中でも結果が返ること（結果を失わない）"
         );
     }
 
@@ -1787,6 +1837,121 @@ mod tests {
         assert!(
             released,
             "パニック時もカウンタは解放されること（Dropガード経由）"
+        );
+    }
+
+    static CAP_PANIC_COUNTER: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    /// 放棄スレッドの上限に達したときも、パニックをそのファイルの失敗に留める。
+    /// 呼び出し元へ伝わると、rayon の残りのファイルごと検索が止まる。
+    #[test]
+    fn bounded_timeout_returns_disconnected_when_work_panics_at_cap() {
+        let cap = 2;
+        CAP_PANIC_COUNTER.store(cap, Ordering::Relaxed);
+
+        let result = run_with_bounded_timeout(
+            || -> i32 { panic!("テスト用の意図的な panic") },
+            std::time::Duration::from_secs(5),
+            &CAP_PANIC_COUNTER,
+            cap,
+        );
+
+        assert_matches!(result, BoundedRun::Disconnected);
+    }
+
+    static CAP_THREAD_LOCAL_COUNTER: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    /// パニックしたファイルのスレッドローカルを、次のファイルに持ち越さない。
+    /// pdf_oxide の `load_object` は再帰の深さと解決中の参照をスレッドローカルに持ち、
+    /// パニックすると戻さない。同じスレッドで続けると、次の PDF が誤ってエラーになりうる。
+    #[test]
+    fn panicking_work_at_cap_does_not_leave_thread_local_for_next_work() {
+        thread_local! {
+            static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        }
+        let cap = 2;
+        CAP_THREAD_LOCAL_COUNTER.store(cap, Ordering::Relaxed);
+        let run = |work: fn() -> u32| {
+            run_with_bounded_timeout(
+                work,
+                std::time::Duration::from_secs(5),
+                &CAP_THREAD_LOCAL_COUNTER,
+                cap,
+            )
+        };
+
+        let first = run(|| {
+            DEPTH.with(|d| d.set(1));
+            panic!("テスト用の意図的な panic")
+        });
+        assert_matches!(first, BoundedRun::Disconnected);
+
+        let second = run(|| DEPTH.with(|d| d.get()));
+        assert_matches!(second, BoundedRun::Completed(0));
+    }
+
+    /// 使い捨てのスレッドは呼び出し元の優先度で動く。ワーカーに設定した
+    /// バックグラウンドモードの優先度を、完了を待つ経路でも保つため。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn scoped_thread_keeps_priority_of_caller() {
+        let result = std::thread::spawn(|| {
+            set_thread_priority_below_normal();
+            run_on_scoped_thread(current_thread_priority)
+        })
+        .join()
+        .unwrap();
+
+        assert_matches!(result, BoundedRun::Completed(-1));
+    }
+
+    /// タイムアウト 0 でも、パニックするファイルはスキップ一覧に載り、
+    /// 他のファイルの検索は続いて Done まで届く。
+    /// 切り詰めた `.xls` は calamine 0.38 でパニックする（上流の issue #764）。上流で直ると
+    /// 理由の検証で失敗するので、そのときは別のパニック源に差し替える。そうしないと
+    /// タイムアウト 0 の経路のパニックを守るテストが無くなる。
+    #[test]
+    fn search_without_timeout_skips_panicking_file_and_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let sample = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/test_sample.xls"
+        ))
+        .unwrap();
+        let broken = dir.path().join("broken.xls");
+        std::fs::write(&broken, &sample[..4101]).unwrap();
+        std::fs::write(dir.path().join("other.txt"), "語句\n").unwrap();
+
+        let criteria = SearchCriteria {
+            folder_path: dir.path().to_path_buf(),
+            search_pattern: "語句".to_string(),
+            target_excel: true,
+            target_text: true,
+            search_timeout_secs: 0,
+            ..Default::default()
+        };
+        let (tx, rx) = mpsc::channel();
+        start_search(criteria, tx, Arc::new(AtomicBool::new(false)));
+
+        let mut hits = Vec::new();
+        let mut skipped = Vec::new();
+        loop {
+            match rx.recv().expect("Done が届く前に検索スレッドが終了した") {
+                SearchMsg::Result(r) => hits.push(r.file_name),
+                SearchMsg::Skipped(path, reason) => skipped.push((path, reason)),
+                SearchMsg::Done => break,
+                _ => {}
+            }
+        }
+        assert_eq!(hits, ["other.txt"]);
+        assert_eq!(
+            skipped,
+            [(
+                "broken.xls".to_string(),
+                "このファイルの処理中に異常終了しました".to_string()
+            )]
         );
     }
 }

@@ -2,6 +2,18 @@
 
 ---
 
+## 2026-11-06 同期実行のパニックで検索が止まる不具合を直し、.xls の残課題を記録した
+
+**症状:** タイムアウトを 0 にしたときと、放棄スレッドが上限に達しているときは、ファイルを rayon のワーカーで直接検索していた。ここでパーサーがパニックすると、残りのファイルが検索されず、完了の通知も届かないので、画面が「検索中」のまま残るはずだった（検索スレッドの終了はテストで確認。画面は実機で未確認）。切り詰めただけの `.xls` でも起きる（`test_sample.xls` の 139 か所の切り詰めのうち 24 か所がパニック）。
+
+**対処:** この 2 つの経路も別スレッドで検索して完了を待ち、パニックをそのファイルのスキップに留める（`catch_unwind` にしなかった理由は `ARCHITECTURE.md`「非同期処理の仕組み」）。別スレッドは呼び出し元の優先度を引き継ぐので、バックグラウンドモードの優先度は変わらない。スキップの理由は「このファイルの処理中に異常終了しました」に改めた。さらに、完了の通知なしで検索スレッドが終わったときは、エラーを表示して検索を終える（`ARCHITECTURE.md`「非同期処理の仕組み」）。
+
+**回帰テスト:** `search_without_timeout_skips_panicking_file_and_finishes`（calamine が切り詰めでパニックしなくなると失敗するので、そのときは別のパニック源に差し替える）、`bounded_timeout_returns_disconnected_when_work_panics_at_cap`、`panicking_work_at_cap_does_not_leave_thread_local_for_next_work`、`scoped_thread_keeps_priority_of_caller`、`poll_ends_search_when_sender_is_gone_without_done`、`poll_does_not_report_error_when_done_arrived_before_sender_dropped`、`poll_keeps_searching_while_sender_is_alive`。実装を 1 か所ずつ壊す変更で、対応するテストが失敗することを確認した。
+
+**残課題:** calamine 0.38 のメモリの経路は上流の修正を待つ。FAT の鎖だけでなく、シートの寸法やセルの位置からも大量に確保するので、記述を改めた（`docs/KNOWN_LIMITATIONS.md`「細工した `.xls` で…」）。確保の失敗はプロセスの異常終了で、今回の修正では防げない。
+
+---
+
 ## 2026-11-05 calamine 0.38 の BIFF5 と DIFAT に回帰テストを足した
 
 **背景:** 0.38 への更新（次のエントリ）で利用者に最も見える変化の BIFF5 のマルチバイト文字列と、DIFAT の経路にテストが無かった。製品コードは変えていない。このテストの追加で、次のエントリの「回帰テストはない」は解消した。
