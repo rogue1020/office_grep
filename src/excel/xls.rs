@@ -223,6 +223,53 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// RUSTSEC-2026-0436: ディレクトリのセクタがファイル末尾で途切れた .xls を開いても、
+    /// パニックせずエラーを返す（calamine 0.37 は短い断片を固定位置で読んでパニックした）。
+    #[test]
+    fn search_xls_file_returns_error_on_truncated_directory_sector() {
+        const ENDOFCHAIN: u32 = 0xFFFF_FFFE;
+        const FATSECT: u32 = 0xFFFF_FFFD;
+        const FREESECT: u32 = 0xFFFF_FFFF;
+
+        // ヘッダー（512 バイト）。セクタ 0 が FAT、セクタ 1 がディレクトリ。
+        let mut bytes = vec![0u8; 512];
+        bytes[..8].copy_from_slice(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
+        bytes[26..28].copy_from_slice(&3u16.to_le_bytes()); // メジャーバージョン
+        bytes[28..30].copy_from_slice(&0xFFFEu16.to_le_bytes()); // バイト順
+        bytes[30..32].copy_from_slice(&9u16.to_le_bytes()); // セクタ 512 バイト
+        bytes[32..34].copy_from_slice(&6u16.to_le_bytes()); // ミニセクタ 64 バイト
+        bytes[44..48].copy_from_slice(&1u32.to_le_bytes()); // FAT のセクタ数
+        bytes[48..52].copy_from_slice(&1u32.to_le_bytes()); // ディレクトリの開始セクタ
+        bytes[60..64].copy_from_slice(&ENDOFCHAIN.to_le_bytes()); // ミニ FAT なし
+        bytes[68..72].copy_from_slice(&ENDOFCHAIN.to_le_bytes()); // DIFAT の続きなし
+        bytes[76..80].copy_from_slice(&0u32.to_le_bytes()); // DIFAT[0] = FAT はセクタ 0
+        for slot in bytes[80..512].chunks_mut(4) {
+            slot.copy_from_slice(&FREESECT.to_le_bytes());
+        }
+        // セクタ 0: FAT
+        for entry in [FATSECT, ENDOFCHAIN] {
+            bytes.extend_from_slice(&entry.to_le_bytes());
+        }
+        for _ in 2..128 {
+            bytes.extend_from_slice(&FREESECT.to_le_bytes());
+        }
+        // セクタ 1: ディレクトリ。1 エントリ（128 バイト）に満たず途切れている。
+        bytes.extend_from_slice(&[0u8; 100]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("truncated.xls");
+        std::fs::write(&path, bytes).unwrap();
+
+        let criteria = SearchCriteria {
+            ..Default::default()
+        };
+        let pattern = build_pattern("x", false, false, false).unwrap();
+        // エラーの種類まで見る（バイト列の組み立てを誤って手前で弾かれても通らないように）。
+        let err = super::search_xls_file(&path, &criteria, &pattern)
+            .expect_err("途切れたディレクトリはエラーになる");
+        assert!(err.contains("Empty Root"), "想定外のエラー: {err}");
+    }
+
     #[test]
     fn col_num_to_letter_single() {
         assert_eq!(col_num_to_letter(0), "A");
