@@ -18,16 +18,22 @@ pub const CUD_GREEN: Color32 = Color32::from_rgb(3, 175, 122);
 /// 字面が小さく見えるため、最も長時間読まれるテーブルだけ小さいのは逆行する。
 pub const TABLE_FONT_SIZE: f32 = 14.0;
 
-/// フォントとテキストスタイルを登録する。
-///
-/// `Context` を受け取る形にしてあるのは、テストから本番と同一の文字送りで
-/// レイアウトを計測できるようにするため（列幅がヘッダー文字に足りているか等）。
-pub fn configure_fonts_and_text_styles(ctx: &egui::Context) {
+/// 同梱の日本語フォント。可変フォントで既定の太さは Thin（wght 100）なので、Regular を指定する。
+fn noto_sans_jp() -> egui::FontData {
+    egui::FontData::from_static(include_bytes!("../../../assets/NotoSansJP.ttf")).tweak(
+        egui::FontTweak {
+            coords: egui::epaint::text::VariationCoords::new([(b"wght", 400.0)]),
+            ..Default::default()
+        },
+    )
+}
+
+/// 本番で登録するフォント定義。
+fn font_definitions() -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert(
-        "NotoSansJP".to_owned(),
-        egui::FontData::from_static(include_bytes!("../../../assets/NotoSansJP.ttf")).into(),
-    );
+    fonts
+        .font_data
+        .insert("NotoSansJP".to_owned(), noto_sans_jp().into());
     fonts
         .families
         .entry(egui::FontFamily::Proportional)
@@ -38,7 +44,15 @@ pub fn configure_fonts_and_text_styles(ctx: &egui::Context) {
         .entry(egui::FontFamily::Monospace)
         .or_default()
         .push("NotoSansJP".to_owned());
-    ctx.set_fonts(fonts);
+    fonts
+}
+
+/// フォントとテキストスタイルを登録する。
+///
+/// `Context` を受け取る形にしてあるのは、テストから本番と同一の文字送りで
+/// レイアウトを計測できるようにするため（列幅がヘッダー文字に足りているか等）。
+pub fn configure_fonts_and_text_styles(ctx: &egui::Context) {
+    ctx.set_fonts(font_definitions());
 
     use egui::TextStyle::{Body, Button, Heading, Monospace, Small};
     // ライト・ダークの両方に設定する。`set_global_style` は今のテーマの Style にしか書かないので、
@@ -340,6 +354,45 @@ pub fn blend_over(fg: Color32, backdrop: Color32) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 同じ日本語を描いたときにフォントアトラスへ増える α の合計（インクの量）。
+    fn japanese_ink(definitions: egui::FontDefinitions, family: egui::FontFamily) -> u64 {
+        use egui::epaint::text::{Fonts, TextOptions};
+        let ink = |fonts: &Fonts| -> u64 {
+            let image = fonts.image();
+            image.pixels.iter().map(|p| u64::from(p.a())).sum()
+        };
+        let mut fonts = Fonts::new(TextOptions::default(), definitions);
+        let before = ink(&fonts);
+        let _ = fonts.with_pixels_per_point(1.0).layout_no_wrap(
+            "日本語の検索結果あいうえお".to_owned(),
+            egui::FontId::new(TABLE_FONT_SIZE, family),
+            Color32::WHITE,
+        );
+        ink(&fonts) - before
+    }
+
+    /// 同梱フォントの既定は Thin なので、太さの指定が本番のフォント定義から抜けたり、
+    /// 描画に効かなくなったりすると、日本語のインクの量が既定と同じになる。
+    #[test]
+    fn japanese_font_is_drawn_heavier_than_the_thin_default_weight() {
+        let mut thin = font_definitions();
+        thin.font_data.insert(
+            "NotoSansJP".to_owned(),
+            egui::FontData::from_static(include_bytes!("../../../assets/NotoSansJP.ttf")).into(),
+        );
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            let production = japanese_ink(font_definitions(), family.clone());
+            let default_weight = japanese_ink(thin.clone(), family.clone());
+            assert!(default_weight > 0, "{family:?}: インクの量を測れていない");
+            // 実測は約 1.85 倍。Light（wght 300、約 1.38 倍）以下に細くしたら落ちるよう、
+            // 下限を 1.5 倍にする。
+            assert!(
+                production * 2 >= default_weight * 3,
+                "{family:?}: 本番 {production} / 既定 {default_weight}"
+            );
+        }
+    }
 
     /// 本番コードの文字列リテラルから、ASCII・かな・漢字・全角記号以外の文字（記号類）を集める。
     /// コメント行・行末コメント・`mod tests` 以降は除く。`(文字, 最初に現れたファイル)` を返す。
