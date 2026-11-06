@@ -11,7 +11,7 @@ use crate::xml_util::{
     extract_chart_texts, extract_diagram_texts, run_xml_loop,
 };
 use crate::zip_util::{
-    make_rels_path, normalize_zip_path, parse_rels, read_doc_props, read_zip_entry, zip_names,
+    PartFailures, make_rels_path, normalize_zip_path, parse_rels, read_doc_props, zip_names,
 };
 
 // 状態遷移:
@@ -457,6 +457,17 @@ pub fn search_docx_file(
     criteria: &SearchCriteria,
     pattern: &Regex,
 ) -> Result<Vec<MatchResult>, String> {
+    search_docx_file_with_warnings(file_path, criteria, pattern).map(|(results, _)| results)
+}
+
+/// [`search_docx_file`] と同じ検索に加え、読めなかったパートの警告を返す
+/// （[`PartFailures`]。`ARCHITECTURE.md` DP-PARSER-16）。
+pub fn search_docx_file_with_warnings(
+    file_path: &Path,
+    criteria: &SearchCriteria,
+    pattern: &Regex,
+) -> Result<(Vec<MatchResult>, Vec<String>), String> {
+    let mut failures = PartFailures::default();
     let mut results = Vec::new();
     let fname = file_path
         .file_name()
@@ -469,7 +480,7 @@ pub fn search_docx_file(
         std::fs::File::open(file_path).map_err(|e| format!("ファイルを開けませんでした: {}", e))?;
     let mut zf = ZipArchive::new(file).map_err(|e| format!("ZIP展開失敗: {}", e))?;
 
-    let names = zip_names(&mut zf);
+    let names = zip_names(&zf);
     let names_set: std::collections::HashSet<String> = names.into_iter().collect();
 
     let filter = RunFilter {
@@ -499,12 +510,12 @@ pub fn search_docx_file(
     };
 
     // --- ドキュメントプロパティ ---
-    for (field, value) in read_doc_props(&mut zf) {
+    for (field, value) in read_doc_props(&mut zf, &mut failures) {
         add("ドキュメントプロパティ", &field, ItemType::Property, &value);
     }
 
     // --- 本文 ---
-    if let Some(doc_xml) = read_zip_entry(&mut zf, "word/document.xml") {
+    if let Some(doc_xml) = failures.read(&mut zf, "word/document.xml") {
         for (i, para) in extract_paragraphs(&doc_xml, filter).into_iter().enumerate() {
             add(
                 "本文",
@@ -545,17 +556,18 @@ pub fn search_docx_file(
 
     // --- グラフ（word/document.xml の rels から辿る）---
     let doc_rels_path = make_rels_path("word/document.xml");
-    if let Some(rels_xml) = read_zip_entry(&mut zf, &doc_rels_path) {
+    if let Some(rels_xml) = failures.read(&mut zf, &doc_rels_path) {
         let rels = parse_rels(&rels_xml);
         for target in rels.values() {
             let target_lower = target.to_lowercase();
-            if target_lower.contains("chart") {
+            // Target は部分一致で見るので、`flowchart.png` のような画像を拡張子で除く
+            if target_lower.ends_with(".xml") && target_lower.contains("chart") {
                 let chart_path = normalize_zip_path(&doc_rels_path, target);
                 // S-5: 期待ディレクトリ外へのパスは拒否
                 if !chart_path.starts_with("word/") {
                     continue;
                 }
-                if let Some(chart_xml) = read_zip_entry(&mut zf, &chart_path) {
+                if let Some(chart_xml) = failures.read(&mut zf, &chart_path) {
                     for text in extract_chart_texts(&chart_xml) {
                         add("本文", "グラフ", ItemType::Chart, &text);
                     }
@@ -567,7 +579,7 @@ pub fn search_docx_file(
                 if !diagram_path.starts_with("word/") {
                     continue;
                 }
-                if let Some(diagram_xml) = read_zip_entry(&mut zf, &diagram_path) {
+                if let Some(diagram_xml) = failures.read(&mut zf, &diagram_path) {
                     for text in extract_diagram_texts(&diagram_xml) {
                         add("本文", "図表", ItemType::Diagram, &text);
                     }
@@ -591,7 +603,7 @@ pub fn search_docx_file(
         .collect();
 
     for (label, entry_name) in hf_entries {
-        if let Some(xml) = read_zip_entry(&mut zf, &entry_name) {
+        if let Some(xml) = failures.read(&mut zf, &entry_name) {
             for (i, para) in extract_paragraphs(&xml, filter).into_iter().enumerate() {
                 add(
                     &label,
@@ -613,7 +625,7 @@ pub fn search_docx_file(
 
     // --- コメント ---
     if names_set.contains("word/comments.xml")
-        && let Some(cmt_xml) = read_zip_entry(&mut zf, "word/comments.xml")
+        && let Some(cmt_xml) = failures.read(&mut zf, "word/comments.xml")
     {
         for text in extract_comments(&cmt_xml) {
             add("コメント", "コメント", ItemType::Comment, &text);
@@ -622,7 +634,7 @@ pub fn search_docx_file(
 
     // --- 脚注 ---
     if names_set.contains("word/footnotes.xml")
-        && let Some(fn_xml) = read_zip_entry(&mut zf, "word/footnotes.xml")
+        && let Some(fn_xml) = failures.read(&mut zf, "word/footnotes.xml")
     {
         for (i, para) in extract_paragraphs(&fn_xml, filter).into_iter().enumerate() {
             add(
@@ -644,7 +656,7 @@ pub fn search_docx_file(
 
     // --- 文末脚注 ---
     if names_set.contains("word/endnotes.xml")
-        && let Some(en_xml) = read_zip_entry(&mut zf, "word/endnotes.xml")
+        && let Some(en_xml) = failures.read(&mut zf, "word/endnotes.xml")
     {
         for (i, para) in extract_paragraphs(&en_xml, filter).into_iter().enumerate() {
             add(
@@ -666,7 +678,7 @@ pub fn search_docx_file(
 
     // --- グロッサリー（文書パーツ）---
     if names_set.contains("word/glossary/document.xml")
-        && let Some(gl_xml) = read_zip_entry(&mut zf, "word/glossary/document.xml")
+        && let Some(gl_xml) = failures.read(&mut zf, "word/glossary/document.xml")
     {
         for (i, para) in extract_paragraphs(&gl_xml, filter).into_iter().enumerate() {
             add(
@@ -686,7 +698,7 @@ pub fn search_docx_file(
         }
     }
 
-    Ok(results)
+    Ok((results, failures.into_warnings()))
 }
 
 pub(crate) struct DocxParser;
@@ -705,6 +717,14 @@ impl crate::parser_registry::FileSearcher for DocxParser {
         pattern: &regex::Regex,
     ) -> Result<Vec<crate::result::MatchResult>, String> {
         search_docx_file(path, criteria, pattern)
+    }
+    fn search_with_warnings(
+        &self,
+        path: &std::path::Path,
+        criteria: &crate::criteria::SearchCriteria,
+        pattern: &regex::Regex,
+    ) -> Result<(Vec<crate::result::MatchResult>, Vec<String>), String> {
+        search_docx_file_with_warnings(path, criteria, pattern)
     }
 }
 

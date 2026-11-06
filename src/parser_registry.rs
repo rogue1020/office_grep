@@ -24,8 +24,9 @@ pub(crate) trait FileSearcher: Send + Sync {
         pattern: &Regex,
     ) -> Result<Vec<MatchResult>, String>;
     /// [`FileSearcher::search`] に加え、結果を返したうえでの警告（スキップ一覧に載る）を返す。
-    /// 既定は警告なし。一部のページを読めなかったことを伝える PDF だけが上書きする
-    /// （`ARCHITECTURE.md` DP-PDF-4）。
+    /// 既定は警告なし。一部のページを読めなかったことを伝える PDF（`ARCHITECTURE.md`
+    /// DP-PDF-4）と、一部のパートを読めなかったことを伝える ZIP 系の形式
+    /// （同 DP-PARSER-16）が上書きする。
     fn search_with_warnings(
         &self,
         path: &Path,

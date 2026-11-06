@@ -11,7 +11,7 @@ use crate::xml_util::{
     extract_chart_texts, extract_diagram_texts, run_xml_loop,
 };
 use crate::zip_util::{
-    make_rels_path, normalize_zip_path, parse_rels, read_doc_props, read_zip_entry, zip_names,
+    PartFailures, make_rels_path, normalize_zip_path, parse_rels, read_doc_props, zip_names,
 };
 
 /// pptx コメントパート（レガシー `ppt/comments/*.xml`・モダン `ppt/commentThreads/*.xml`
@@ -344,6 +344,17 @@ pub fn search_pptx_file(
     criteria: &SearchCriteria,
     pattern: &Regex,
 ) -> Result<Vec<MatchResult>, String> {
+    search_pptx_file_with_warnings(file_path, criteria, pattern).map(|(results, _)| results)
+}
+
+/// [`search_pptx_file`] と同じ検索に加え、読めなかったパートの警告を返す
+/// （[`PartFailures`]。`ARCHITECTURE.md` DP-PARSER-16）。
+pub fn search_pptx_file_with_warnings(
+    file_path: &Path,
+    criteria: &SearchCriteria,
+    pattern: &Regex,
+) -> Result<(Vec<MatchResult>, Vec<String>), String> {
+    let mut failures = PartFailures::default();
     let mut results = Vec::new();
 
     let file =
@@ -376,7 +387,7 @@ pub fn search_pptx_file(
     };
 
     // --- ドキュメントプロパティ ---
-    for (field, value) in read_doc_props(&mut zf) {
+    for (field, value) in read_doc_props(&mut zf, &mut failures) {
         if let Some(h) = highlight_match(
             &value,
             pattern,
@@ -395,7 +406,7 @@ pub fn search_pptx_file(
     }
 
     // --- セクション名 ---
-    if let Some(pres_xml) = read_zip_entry(&mut zf, "ppt/presentation.xml") {
+    if let Some(pres_xml) = failures.read(&mut zf, "ppt/presentation.xml") {
         for name in collect_attr_values(&pres_xml, &["section"], "name") {
             if let Some(h) =
                 highlight_match(&name, pattern, criteria.ignore_width(), MATCH_CONTEXT_CHARS)
@@ -413,7 +424,7 @@ pub fn search_pptx_file(
     }
 
     // ZIP 内エントリ一覧を取得してスライド・ノートのパスを収集
-    let names = zip_names(&mut zf);
+    let names = zip_names(&zf);
 
     // スライドファイルを番号順にソート
     let mut slide_names: Vec<&str> = names
@@ -443,7 +454,7 @@ pub fn search_pptx_file(
     // ─── スライド本文を検索 ───
     for slide_name in &slide_names {
         let slide_num = slide_number(slide_name);
-        let xml = match read_zip_entry(&mut zf, slide_name) {
+        let xml = match failures.read(&mut zf, slide_name) {
             Some(x) => x,
             None => continue,
         };
@@ -505,16 +516,17 @@ pub fn search_pptx_file(
         // slide_name 例: "ppt/slides/slide1.xml"
         // → rels: "ppt/slides/_rels/slide1.xml.rels"
         let slide_rels_path = make_rels_path(slide_name);
-        if let Some(rels_xml) = read_zip_entry(&mut zf, &slide_rels_path) {
+        if let Some(rels_xml) = failures.read(&mut zf, &slide_rels_path) {
             let rels = parse_rels(&rels_xml);
             for target in rels.values() {
                 let target_lower = target.to_lowercase();
-                if target_lower.contains("chart") {
+                // Target は部分一致で見るので、`chart_logo.png` のような画像を拡張子で除く
+                if target_lower.ends_with(".xml") && target_lower.contains("chart") {
                     let chart_path = normalize_zip_path(&slide_rels_path, target);
                     if !chart_path.starts_with("ppt/") {
                         continue;
                     }
-                    if let Some(chart_xml) = read_zip_entry(&mut zf, &chart_path) {
+                    if let Some(chart_xml) = failures.read(&mut zf, &chart_path) {
                         for text in extract_chart_texts(&chart_xml) {
                             if let Some(h) = highlight_match(
                                 &text,
@@ -539,7 +551,7 @@ pub fn search_pptx_file(
                     if !diagram_path.starts_with("ppt/") {
                         continue;
                     }
-                    if let Some(diagram_xml) = read_zip_entry(&mut zf, &diagram_path) {
+                    if let Some(diagram_xml) = failures.read(&mut zf, &diagram_path) {
                         for text in extract_diagram_texts(&diagram_xml) {
                             if let Some(h) = highlight_match(
                                 &text,
@@ -559,12 +571,12 @@ pub fn search_pptx_file(
                         }
                     }
                 }
-                if target_lower.contains("comment") {
+                if target_lower.ends_with(".xml") && target_lower.contains("comment") {
                     let comment_path = normalize_zip_path(&slide_rels_path, target);
                     if !comment_path.starts_with("ppt/") {
                         continue;
                     }
-                    if let Some(comment_xml) = read_zip_entry(&mut zf, &comment_path) {
+                    if let Some(comment_xml) = failures.read(&mut zf, &comment_path) {
                         for text in extract_pptx_comment_texts(&comment_xml) {
                             if let Some(h) = highlight_match(
                                 &text,
@@ -601,7 +613,8 @@ pub fn search_pptx_file(
         //   そのまま使う。rels が壊れている・欠けている稀なケースでは、この番号が
         //   実際のスライドと一致せず誤除外／除外漏れが起こり得ることを許容している）。
         let notes_rels_path = make_rels_path(notes_name);
-        let slide_num = read_zip_entry(&mut zf, &notes_rels_path)
+        let slide_num = failures
+            .read(&mut zf, &notes_rels_path)
             .map(|rels_xml| parse_rels(&rels_xml))
             .and_then(|rels| {
                 rels.values()
@@ -614,7 +627,7 @@ pub fn search_pptx_file(
         if hidden_slides.contains(&slide_num) {
             continue;
         }
-        let xml = match read_zip_entry(&mut zf, notes_name) {
+        let xml = match failures.read(&mut zf, notes_name) {
             Some(x) => x,
             None => continue,
         };
@@ -656,7 +669,7 @@ pub fn search_pptx_file(
             .collect();
 
         for part_name in &part_names {
-            let Some(xml) = read_zip_entry(&mut zf, part_name) else {
+            let Some(xml) = failures.read(&mut zf, part_name) else {
                 continue;
             };
             for (label, text) in extract_hf_placeholders(&xml, skip_st) {
@@ -683,7 +696,7 @@ pub fn search_pptx_file(
         }
     }
 
-    Ok(results)
+    Ok((results, failures.into_warnings()))
 }
 
 pub(crate) struct PptxParser;
@@ -702,6 +715,14 @@ impl crate::parser_registry::FileSearcher for PptxParser {
         pattern: &regex::Regex,
     ) -> Result<Vec<crate::result::MatchResult>, String> {
         search_pptx_file(path, criteria, pattern)
+    }
+    fn search_with_warnings(
+        &self,
+        path: &std::path::Path,
+        criteria: &crate::criteria::SearchCriteria,
+        pattern: &regex::Regex,
+    ) -> Result<(Vec<crate::result::MatchResult>, Vec<String>), String> {
+        search_pptx_file_with_warnings(path, criteria, pattern)
     }
 }
 

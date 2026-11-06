@@ -763,3 +763,524 @@ fn s2_invalid_utf8_is_err_not_absent() {
         "不在ではなく読み取り失敗として返ること: {err}"
     );
 }
+
+// ─── S-2: 上限超過のパートをスキップ一覧に載せる ───────────────────────
+//
+// 上限を超えたパートが黙って読み飛ばされると、利用者はヒットの取りこぼしに
+// 気づけない。宣言サイズだけを上限超にしたエントリなら 1 段目の検査が本物の
+// `MAX_ENTRY_BYTES` で発火するので、50MB のフィクスチャは要らない。検索は
+// `start_search` から通し、パーサーからスキップ一覧までの配線ごと見る。
+
+/// 上限を超えると宣言するエントリの宣言値
+const S2_OVER_LIMIT: Option<u32> = Some((MAX_ENTRY_BYTES + 1) as u32);
+/// フィクスチャの中で探す語
+const S2_HIT_WORD: &str = "S2HITWORD";
+
+/// `entries` を `file_name` の ZIP にして検索し、(ヒットの値, スキップの理由) を返す
+fn search_forged(file_name: &str, entries: &[ForgedEntry]) -> (Vec<String>, Vec<String>) {
+    search_forged_with(file_name, entries, |_| {})
+}
+
+/// [`search_forged`] の、検索条件を変えられる版
+fn search_forged_with(
+    file_name: &str,
+    entries: &[ForgedEntry],
+    configure: impl FnOnce(&mut SearchCriteria),
+) -> (Vec<String>, Vec<String>) {
+    search_zip_bytes(file_name, &build_forged_zip(entries), configure)
+}
+
+/// ZIP のバイト列を `file_name` に書いて検索し、(ヒットの値, スキップの理由) を返す
+fn search_zip_bytes(
+    file_name: &str,
+    bytes: &[u8],
+    configure: impl FnOnce(&mut SearchCriteria),
+) -> (Vec<String>, Vec<String>) {
+    use office_grep::searcher::{SearchMsg, start_search};
+
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(dir.path().join(file_name), bytes).unwrap();
+    let mut criteria = SearchCriteria {
+        folder_path: dir.path().to_path_buf(),
+        search_pattern: S2_HIT_WORD.to_string(),
+        target_excel: true,
+        target_word: true,
+        target_powerpoint: true,
+        search_timeout_secs: 60,
+        ..Default::default()
+    };
+    configure(&mut criteria);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    start_search(criteria, tx, cancel);
+    let (mut hits, mut skipped) = (Vec::new(), Vec::new());
+    loop {
+        match rx.recv().unwrap() {
+            SearchMsg::Result(r) => hits.push(r.full_value),
+            SearchMsg::Skipped(_, reason) => skipped.push(reason),
+            SearchMsg::Done => break,
+            _ => {}
+        }
+    }
+    (hits, skipped)
+}
+
+/// 正直なサイズのエントリ
+fn honest<'a>(name: &'a str, data: &'a str) -> ForgedEntry<'a> {
+    ForgedEntry {
+        name,
+        data: data.as_bytes(),
+        declared_size: None,
+    }
+}
+
+/// 上限超を宣言するエントリ（中身はヒットする語を含む小さな XML）
+fn over_limit<'a>(name: &'a str, data: &'a str) -> ForgedEntry<'a> {
+    ForgedEntry {
+        name,
+        data: data.as_bytes(),
+        declared_size: S2_OVER_LIMIT,
+    }
+}
+
+const TWO_SHEET_WORKBOOK: &str = r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Big" sheetId="1" r:id="rId1"/><sheet name="Small" sheetId="2" r:id="rId2"/></sheets></workbook>"#;
+const TWO_SHEET_RELS: &str = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Target="worksheets/sheet2.xml"/></Relationships>"#;
+const HIT_SHEET: &str = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>S2HITWORD</t></is></c></row></sheetData></worksheet>"#;
+
+/// 上限を超えたシートはスキップ一覧に理由つきで載り、ほかのシートのヒットは残ること。
+#[test]
+fn s2_oversized_sheet_is_reported_and_other_sheets_are_searched() {
+    let (hits, skipped) = search_forged(
+        "big.xlsx",
+        &[
+            honest("xl/workbook.xml", TWO_SHEET_WORKBOOK),
+            honest("xl/_rels/workbook.xml.rels", TWO_SHEET_RELS),
+            over_limit("xl/worksheets/sheet1.xml", HIT_SHEET),
+            honest("xl/worksheets/sheet2.xml", HIT_SHEET),
+        ],
+    );
+    assert_eq!(hits, [S2_HIT_WORD], "読めるシートのヒットは残ること");
+    assert_eq!(
+        skipped.len(),
+        1,
+        "スキップ一覧に 1 行で載ること: {skipped:?}"
+    );
+    assert!(
+        skipped[0].contains("xl/worksheets/sheet1.xml")
+            && skipped[0].contains("サイズ制限を超えています")
+            && skipped[0].contains("50MB"),
+        "どのパートをなぜ読めなかったかが分かること: {}",
+        skipped[0]
+    );
+}
+
+/// 正常なファイルでは警告が出ないこと（陽性対照）。
+#[test]
+fn s2_within_limit_parts_produce_no_warning() {
+    let (hits, skipped) = search_forged(
+        "ok.xlsx",
+        &[
+            honest("xl/workbook.xml", TWO_SHEET_WORKBOOK),
+            honest("xl/_rels/workbook.xml.rels", TWO_SHEET_RELS),
+            honest("xl/worksheets/sheet1.xml", HIT_SHEET),
+            honest("xl/worksheets/sheet2.xml", HIT_SHEET),
+        ],
+    );
+    assert_eq!(hits.len(), 2);
+    assert!(skipped.is_empty(), "{skipped:?}");
+}
+
+/// `workbook.xml` が上限を超えたら、「見つかりません」ではなく本当の理由で載ること。
+#[test]
+fn s2_oversized_workbook_is_reported_with_the_real_reason() {
+    let (hits, skipped) = search_forged(
+        "big.xlsx",
+        &[
+            over_limit("xl/workbook.xml", TWO_SHEET_WORKBOOK),
+            honest("xl/_rels/workbook.xml.rels", TWO_SHEET_RELS),
+            honest("xl/worksheets/sheet1.xml", HIT_SHEET),
+        ],
+    );
+    assert!(hits.is_empty());
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert!(
+        skipped[0].contains("サイズ制限を超えています") && !skipped[0].contains("見つかりません"),
+        "{}",
+        skipped[0]
+    );
+}
+
+/// ブックの rels が上限を超えたら、全シートが消えるのでファイル全体を載せること。
+#[test]
+fn s2_oversized_workbook_rels_is_reported() {
+    let (_, skipped) = search_forged(
+        "big.xlsx",
+        &[
+            honest("xl/workbook.xml", TWO_SHEET_WORKBOOK),
+            over_limit("xl/_rels/workbook.xml.rels", TWO_SHEET_RELS),
+            honest("xl/worksheets/sheet1.xml", HIT_SHEET),
+        ],
+    );
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert!(skipped[0].contains("workbook.xml.rels"), "{}", skipped[0]);
+}
+
+/// 同じパートを何度読んでも、警告には 1 回しか出ないこと。
+#[test]
+fn s2_part_read_twice_is_reported_once() {
+    let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Target="worksheets/sheet1.xml"/></Relationships>"#;
+    let (_, skipped) = search_forged(
+        "big.xlsx",
+        &[
+            honest("xl/workbook.xml", TWO_SHEET_WORKBOOK),
+            honest("xl/_rels/workbook.xml.rels", rels),
+            over_limit("xl/worksheets/sheet1.xml", HIT_SHEET),
+        ],
+    );
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert_eq!(
+        skipped[0].matches("sheet1.xml").count(),
+        1,
+        "{}",
+        skipped[0]
+    );
+}
+
+/// パートが多くても警告は 1 行で、先頭 5 件と残りの件数にまとまること。
+#[test]
+fn s2_many_failed_parts_collapse_into_one_warning() {
+    let names: Vec<String> = (1..=7)
+        .map(|i| format!("xl/worksheets/sheet{i}.xml"))
+        .collect();
+    let workbook = format!(
+        r#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>{}</sheets></workbook>"#,
+        (1..=7)
+            .map(|i| format!(r#"<sheet name="S{i}" sheetId="{i}" r:id="rId{i}"/>"#))
+            .collect::<String>()
+    );
+    let rels = format!(
+        r#"<Relationships>{}</Relationships>"#,
+        (1..=7)
+            .map(|i| format!(r#"<Relationship Id="rId{i}" Target="worksheets/sheet{i}.xml"/>"#))
+            .collect::<String>()
+    );
+    let mut entries = vec![
+        honest("xl/workbook.xml", &workbook),
+        honest("xl/_rels/workbook.xml.rels", &rels),
+    ];
+    entries.extend(names.iter().map(|n| over_limit(n, HIT_SHEET)));
+    let (_, skipped) = search_forged("big.xlsx", &entries);
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert_eq!(
+        skipped[0].matches("サイズ制限").count(),
+        5,
+        "{}",
+        skipped[0]
+    );
+    assert!(skipped[0].contains("ほか 2 件"), "{}", skipped[0]);
+}
+
+/// ドキュメントプロパティのパートも対象であること（`read_doc_props` の経路）。
+#[test]
+fn s2_oversized_doc_props_are_reported() {
+    let (hits, skipped) = search_forged(
+        "big.xlsx",
+        &[
+            over_limit("docProps/core.xml", "<coreProperties/>"),
+            honest("xl/workbook.xml", TWO_SHEET_WORKBOOK),
+            honest("xl/_rels/workbook.xml.rels", TWO_SHEET_RELS),
+            honest("xl/worksheets/sheet1.xml", HIT_SHEET),
+        ],
+    );
+    assert_eq!(hits.len(), 1);
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert!(skipped[0].contains("docProps/core.xml"), "{}", skipped[0]);
+}
+
+const DOCX_HIT: &str = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>S2HITWORD</w:t></w:r></w:p></w:body></w:document>"#;
+const DOCX_HEADER_HIT: &str = r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>S2HITWORD</w:t></w:r></w:p></w:hdr>"#;
+
+/// docx の本文が上限を超えても、理由が載り、ヘッダーのヒットは残ること。
+#[test]
+fn s2_oversized_docx_body_is_reported() {
+    let (hits, skipped) = search_forged(
+        "big.docx",
+        &[
+            over_limit("word/document.xml", DOCX_HIT),
+            honest("word/header1.xml", DOCX_HEADER_HIT),
+        ],
+    );
+    assert_eq!(hits, [S2_HIT_WORD], "読めるパートのヒットは残ること");
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert!(skipped[0].contains("word/document.xml"), "{}", skipped[0]);
+}
+
+const PPTX_HIT: &str = r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>S2HITWORD</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+
+/// pptx のスライドが上限を超えても、理由が載り、ほかのスライドのヒットは残ること。
+#[test]
+fn s2_oversized_pptx_slide_is_reported() {
+    let (hits, skipped) = search_forged(
+        "big.pptx",
+        &[
+            over_limit("ppt/slides/slide1.xml", PPTX_HIT),
+            honest("ppt/slides/slide2.xml", PPTX_HIT),
+        ],
+    );
+    assert_eq!(hits, [S2_HIT_WORD], "読めるスライドのヒットは残ること");
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert!(
+        skipped[0].contains("ppt/slides/slide1.xml"),
+        "{}",
+        skipped[0]
+    );
+}
+
+const ODF_NS: &str = r#"xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0""#;
+
+/// ODF 3 形式の、ヒットする語を含む `content.xml`
+fn odf_content(ext: &str) -> String {
+    let body = match ext {
+        "odt" => "<office:text><text:p>S2HITWORD</text:p></office:text>",
+        "ods" => {
+            r#"<office:spreadsheet><table:table table:name="S"><table:table-row><table:table-cell><text:p>S2HITWORD</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet>"#
+        }
+        "odp" => {
+            r#"<office:presentation><draw:page draw:name="p1"><draw:frame><draw:text-box><text:p>S2HITWORD</text:p></draw:text-box></draw:frame></draw:page></office:presentation>"#
+        }
+        _ => unreachable!(),
+    };
+    format!(
+        r#"<office:document-content {ODF_NS}><office:body>{body}</office:body></office:document-content>"#
+    )
+}
+
+/// ODF の `content.xml` が上限を超えたら、「見つかりません」ではなく本当の理由で載ること。
+#[test]
+fn s2_oversized_odf_content_is_reported_with_the_real_reason() {
+    for ext in ["odt", "ods", "odp"] {
+        let content = odf_content(ext);
+        let (hits, skipped) = search_forged(
+            &format!("big.{ext}"),
+            &[over_limit("content.xml", &content)],
+        );
+        assert!(hits.is_empty(), "{ext}");
+        assert_eq!(skipped.len(), 1, "{ext}: {skipped:?}");
+        assert!(
+            skipped[0].contains("サイズ制限を超えています")
+                && !skipped[0].contains("見つかりません"),
+            "{ext}: {}",
+            skipped[0]
+        );
+    }
+}
+
+/// ODF の `styles.xml` が上限を超えても、理由が載り、`content.xml` のヒットは残ること。
+/// 3 形式とも見るのは、警告を返す窓口がパーサーごとにあるため。
+#[test]
+fn s2_oversized_odf_styles_are_reported() {
+    for ext in ["odt", "ods", "odp"] {
+        let content = odf_content(ext);
+        let (hits, skipped) = search_forged(
+            &format!("big.{ext}"),
+            &[
+                honest("content.xml", &content),
+                over_limit("styles.xml", "<office:document-styles/>"),
+            ],
+        );
+        assert_eq!(hits, [S2_HIT_WORD], "{ext}");
+        assert_eq!(skipped.len(), 1, "{ext}: {skipped:?}");
+        assert!(skipped[0].contains("styles.xml"), "{ext}: {}", skipped[0]);
+    }
+}
+
+/// 宣言値を偽らない実寸のシートでも同じであること。圧縮率の高い 50MB 超のシートは
+/// 7MB ほどのファイルになり、ファイルサイズ上限（S-6）を通ってこの経路に届く。
+/// ヒットする語は上限より手前の 1 行目に置く。展開の前に弾くので検索は一瞬で終わる。
+#[test]
+fn s2_real_oversized_sheet_is_reported() {
+    let mut sheet = String::from(
+        r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>S2HITWORD</t></is></c></row>"#,
+    );
+    let mut row = 2;
+    while sheet.len() as u64 <= MAX_ENTRY_BYTES {
+        sheet.push_str(&format!(
+            r#"<row r="{row}"><c r="A{row}" t="inlineStr"><is><t>filler {row}</t></is></c></row>"#
+        ));
+        row += 1;
+    }
+    sheet.push_str("</sheetData></worksheet>");
+
+    let (hits, skipped) = search_forged(
+        "big.xlsx",
+        &[
+            honest("xl/workbook.xml", TWO_SHEET_WORKBOOK),
+            honest("xl/_rels/workbook.xml.rels", TWO_SHEET_RELS),
+            honest("xl/worksheets/sheet1.xml", &sheet),
+        ],
+    );
+    assert!(hits.is_empty(), "上限を超えたシートは読まれないこと");
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert!(
+        skipped[0].contains("xl/worksheets/sheet1.xml") && skipped[0].contains("50MB"),
+        "{}",
+        skipped[0]
+    );
+}
+
+/// `xl/styles.xml` は全セルの解釈（日付・取り消し線）を決めるので、読めなければ
+/// 誤ったヒットと取りこぼしを出さず、ファイルごとスキップすること。
+#[test]
+fn s2_oversized_xlsx_styles_skip_the_whole_file() {
+    let (hits, skipped) = search_forged(
+        "big.xlsx",
+        &[
+            over_limit("xl/styles.xml", "<styleSheet/>"),
+            honest("xl/workbook.xml", TWO_SHEET_WORKBOOK),
+            honest("xl/_rels/workbook.xml.rels", TWO_SHEET_RELS),
+            honest("xl/worksheets/sheet1.xml", HIT_SHEET),
+        ],
+    );
+    assert!(
+        hits.is_empty(),
+        "解釈を確定できないセルをヒットにしないこと"
+    );
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert!(
+        skipped[0].contains("xl/styles.xml") && !skipped[0].contains("読めた部分"),
+        "{}",
+        skipped[0]
+    );
+}
+
+/// ODF の `styles.xml` も、取り消し線を除外する設定では全体の解釈に関わるので
+/// ファイルごとスキップすること。
+#[test]
+fn s2_oversized_odf_styles_skip_the_file_when_excluding_strikethrough() {
+    for ext in ["odt", "ods", "odp"] {
+        let content = odf_content(ext);
+        let (hits, skipped) = search_forged_with(
+            &format!("big.{ext}"),
+            &[
+                honest("content.xml", &content),
+                over_limit("styles.xml", "<office:document-styles/>"),
+            ],
+            |c| c.skip_strikethrough = true,
+        );
+        assert!(hits.is_empty(), "{ext}");
+        assert_eq!(skipped.len(), 1, "{ext}: {skipped:?}");
+        assert!(!skipped[0].contains("読めた部分"), "{ext}: {}", skipped[0]);
+    }
+}
+
+/// 名前に `chart` や `drawing` を含むだけの画像は、読みに行かず警告も出さないこと。
+/// rels の Target は部分一致で判定しているので、拡張子で絞らないと正常なファイルに
+/// 「不正な UTF-8」の警告が出る。
+#[test]
+fn s2_binary_part_named_like_a_chart_is_not_reported() {
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\xff\xfe";
+    let binary = |name| ForgedEntry {
+        name,
+        data: PNG,
+        declared_size: None,
+    };
+
+    let doc_rels =
+        r#"<Relationships><Relationship Id="rId1" Target="media/flowchart.png"/></Relationships>"#;
+    let (hits, skipped) = search_forged(
+        "ok.docx",
+        &[
+            honest("word/document.xml", DOCX_HIT),
+            honest("word/_rels/document.xml.rels", doc_rels),
+            binary("word/media/flowchart.png"),
+        ],
+    );
+    assert_eq!(hits.len(), 1);
+    assert!(skipped.is_empty(), "docx: {skipped:?}");
+
+    let slide_rels = r#"<Relationships><Relationship Id="rId1" Target="../media/chart_comment.png"/></Relationships>"#;
+    let (hits, skipped) = search_forged(
+        "ok.pptx",
+        &[
+            honest("ppt/slides/slide1.xml", PPTX_HIT),
+            honest("ppt/slides/_rels/slide1.xml.rels", slide_rels),
+            binary("ppt/media/chart_comment.png"),
+        ],
+    );
+    assert_eq!(hits.len(), 1);
+    assert!(skipped.is_empty(), "pptx: {skipped:?}");
+
+    let sheet_rels = r#"<Relationships><Relationship Id="rId1" Target="../media/drawing_comments.png"/><Relationship Id="rId2" Target="../drawings/drawing1.xml"/></Relationships>"#;
+    let drawing_rels = r#"<Relationships><Relationship Id="rId1" Target="../media/chart_logo.png"/></Relationships>"#;
+    let (hits, skipped) = search_forged(
+        "ok.xlsx",
+        &[
+            honest("xl/workbook.xml", TWO_SHEET_WORKBOOK),
+            honest("xl/_rels/workbook.xml.rels", TWO_SHEET_RELS),
+            honest("xl/worksheets/sheet1.xml", HIT_SHEET),
+            honest("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels),
+            honest("xl/drawings/drawing1.xml", "<wsDr/>"),
+            honest("xl/drawings/_rels/drawing1.xml.rels", drawing_rels),
+            binary("xl/media/drawing_comments.png"),
+            binary("xl/media/chart_logo.png"),
+        ],
+    );
+    assert_eq!(hits.len(), 1);
+    assert!(skipped.is_empty(), "xlsx: {skipped:?}");
+}
+
+/// `entry` のローカルヘッダーの署名を壊した ZIP を作る。中央ディレクトリは無傷なので
+/// `ZipArchive::new` は通り、そのエントリを開くときに初めて失敗する。
+fn zip_with_broken_local_header(entries: &[ForgedEntry], entry: &str) -> Vec<u8> {
+    let mut bytes = build_forged_zip(entries);
+    let name_at = bytes
+        .windows(entry.len())
+        .position(|w| w == entry.as_bytes())
+        .expect("エントリ名が見つかること");
+    // ローカルヘッダーの固定部は 30 バイトで、その直後に名前が続く
+    bytes[name_at - 30] = 0;
+    bytes
+}
+
+/// ローカルヘッダーが壊れたシートは「不在」ではなく、読めなかったパートとして載ること。
+#[test]
+fn s2_broken_local_header_is_reported_for_a_named_part() {
+    let bytes = zip_with_broken_local_header(
+        &[
+            honest("xl/workbook.xml", TWO_SHEET_WORKBOOK),
+            honest("xl/_rels/workbook.xml.rels", TWO_SHEET_RELS),
+            honest("xl/worksheets/sheet1.xml", HIT_SHEET),
+            honest("xl/worksheets/sheet2.xml", HIT_SHEET),
+        ],
+        "xl/worksheets/sheet1.xml",
+    );
+    let (hits, skipped) = search_zip_bytes("broken.xlsx", &bytes, |_| {});
+    assert_eq!(hits, [S2_HIT_WORD], "読めるシートのヒットは残ること");
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert!(
+        skipped[0].contains("xl/worksheets/sheet1.xml"),
+        "{}",
+        skipped[0]
+    );
+}
+
+/// 一覧から探すパート（pptx のスライド）でも、ヘッダーが壊れていれば載ること。
+/// `zip_names` が開けないエントリを落とすと、読みに行く前に消えて通知されない。
+#[test]
+fn s2_broken_local_header_is_reported_for_an_enumerated_part() {
+    let bytes = zip_with_broken_local_header(
+        &[
+            honest("ppt/slides/slide1.xml", PPTX_HIT),
+            honest("ppt/slides/slide2.xml", PPTX_HIT),
+        ],
+        "ppt/slides/slide1.xml",
+    );
+    let (hits, skipped) = search_zip_bytes("broken.pptx", &bytes, |_| {});
+    assert_eq!(hits, [S2_HIT_WORD], "読めるスライドのヒットは残ること");
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert!(
+        skipped[0].contains("ppt/slides/slide1.xml"),
+        "{}",
+        skipped[0]
+    );
+}

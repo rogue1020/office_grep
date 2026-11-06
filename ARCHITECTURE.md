@@ -132,7 +132,7 @@ main.rs
        │         ├─ criteria.rs [SearchCriteria]
        │         ├─ matcher.rs [build_pattern(), highlight()]
        │         ├─ result.rs [MatchResult, save_results_to_folder()]
-       │         ├─ zip_util.rs [read_zip_entry(), read_zip_entry_result(), zip_names(), read_doc_props(), parse_rels(), make_rels_path(), normalize_zip_path()]
+       │         ├─ zip_util.rs [PartFailures, read_zip_entry_result(), zip_names(), read_doc_props(), parse_rels(), make_rels_path(), normalize_zip_path()]
        │         ├─ xml_util.rs [wml_is_on, dml_is_strike, RunFilter, WmlRunState, DmlRunState, make_xml_reader, TextBuffer, XmlParseHandler, run_xml_loop, collect_tag_texts, extract_chart_texts, extract_diagram_texts]
        │         ├─ parser_registry.rs [FileSearcher trait, all_parsers(), dispatch_with_warnings(), dispatch()]
        │         ├─ excel/ [xlsx.rs → xlsx_xml.rs, xls.rs, date_text.rs（xlsx.rs・xls.rs 共通。DP-PARSER-14）]
@@ -328,7 +328,8 @@ searcher.rs::search_file()
        → all_parsers() を線形スキャン → FileSearcher::extensions() で一致を探す
        一致した場合: parser.format() == Pdf なら patterns.pdf、それ以外は patterns.general を
                      FileSearcher::search_with_warnings() に渡す（既定は search() を呼んで警告なし。
-                     各パーサーの search_*_file() に委譲。PDF だけ警告を返す。DP-PDF-4・DP-PDF-5）
+                     各パーサーの search_*_file() に委譲。警告を返すのは PDF と ZIP 系の形式。
+                     DP-PDF-4・DP-PDF-5・DP-PARSER-16）
        ※ searcher.rs が使うのは dispatch_with_warnings()。dispatch() は警告を捨てるラッパー
        一致しなかった場合: binary_or_text_fallback()（patterns.general を使う）
          → head_looks_binary()（先頭512バイト。DP-PARSER-12）
@@ -360,12 +361,11 @@ search_xlsx(path)
   → zip::ZipArchive を開く（各パートは zip_util 経由で読む。パーサー側での
     by_name / by_index の直読みは無く、src/ で呼ぶのは zip_util.rs 自身だけ。
     S-2 / DP-PARSER-11）
-    ※ xl/sharedStrings.xml だけは read_zip_entry ではなく read_zip_entry_result を使う。
-      不在（Ok(None)）は「文字列セルなし xlsx」で正常なので空で続行し、存在した
-      うえでの失敗（Err）は共有文字列が欠けて検索ヒットが静かに漏れるため中断する。
-      Option ではこの2つを区別できない（None でスキップするか Err に変換するかは
-      呼び出し側の方針であって read_zip_entry の性質ではない。read_zip_entry を使う
-      xl/workbook.xml も None を Err にしている）
+    ※ 読めなかったパートは PartFailures が記録して警告にし、残りの検索を続ける。
+      xl/sharedStrings.xml・xl/styles.xml・xl/workbook.xml・xl/_rels/workbook.xml.rels だけは
+      read_zip_entry_result を使い、失敗（Err）でファイル全体を中断する。これらが
+      欠けると結果全体を信用できないため（DP-PARSER-16）。sharedStrings の不在
+      （Ok(None)）は「文字列セルなし xlsx」で正常なので空で続行する
   → xl/workbook.xml → シート名リスト取得
       [include_formulas=true のとき] <definedNames> → parse_defined_names() → ItemType::NamedRange
           （sheet_or_section: ローカル名ならその参照先シート名、ブック全体スコープなら "(ブック全体)"、location: 参照範囲文字列）
@@ -540,12 +540,14 @@ ZIP まわりの防御は **2つの独立した関数**が担う。片方は ZIP
 ```
 read_zip_entry_result(archive, name) -> Result<Option<String>, String>  ← ZIP エントリを読む
   → エントリが存在しない                       → Ok(None)
+  → エントリを開けない（ローカルヘッダー破損など） → Err
   → ヘッダー宣言の展開後サイズ > 50MB          → Err (S-2 の1段目)
   → take(50MB + 1) で読み、長さが 50MB 超      → Err (S-2 の2段目＝二重防御。zip 9 では到達しない)
   → 読めた場合のみ Ok(Some(String))（メモリ上）を返す
 
-read_zip_entry(archive, name) -> Option<String>   ← 上の薄いラッパー
-  → 失敗理由を区別しない呼び出し側向け（Err も不在も None に潰す）
+PartFailures::read(archive, name) -> Option<String>   ← 上を呼び、失敗を記録する
+  → 不在と失敗はどちらも None。失敗は into_warnings() でスキップ一覧の警告になる
+    （DP-PARSER-16）
 
 normalize_zip_path(rels_path, target) -> String   ← ZIP 内パス文字列を正規化する
   → ".." は components が空でないときだけ pop する (S-1)
@@ -560,7 +562,7 @@ normalize_zip_path(rels_path, target) -> String   ← ZIP 内パス文字列を�
 
 **シンボリックリンクの検査は無い（設計上の帰結であって漏れではない）。** ZIP エントリを
 ファイルシステムへ展開する処理が存在しないため、リンクを辿る経路自体が無い
-（`read_zip_entry` は `read_to_end` + `String::from_utf8` でメモリに読むだけ。**ZIP エントリ名を出力先パスに
+（`read_zip_entry_result` は `read_to_end` + `String::from_utf8` でメモリに読むだけ。**ZIP エントリ名を出力先パスに
 使ってファイルを作る処理はどこにも無い** ── `result.rs` の CSV 保存も `session.rs` の
 セッション保存も、出力先は利用者が選んだパスである。ここで数えているのは OfficeGrep
 自身のコードによる書き出しだけで、eframe の `persistence` フィーチャ（`Cargo.toml` で
@@ -1111,10 +1113,10 @@ UI 再設計（2026-10）で、詳細設定をインラインで開閉する仕�
 
 #### DP-PARSER-11: **ZIP エントリの読み出しは `zip_util` に集約し、「不在」と「読み取り失敗」は `read_zip_entry_result()` で区別する**
 
-**結論**: パーサーが `by_name` / `by_index` で ZIP エントリを直接開くことはしない（`src/` でこれらを呼ぶのは `zip_util.rs` 自身だけ）。以下は `zip` クレート経由で読む OOXML / ODF についての話で、`.xls` は calamine の BIFF リーダーが扱う別コンテナ（ZIP ではない）ため対象外。失敗理由を区別しない側は `read_zip_entry()`、「不在なら空で続行・失敗なら中断」を分けたい側は `read_zip_entry_result()`（`Ok(None)` / `Ok(Some)` / `Err`）を使う。S-2 の上限判定は両者の下にある1つの実装だけが持つ。
+**結論**: パーサーが `by_name` / `by_index` で ZIP エントリを直接開くことはしない（`src/` でこれらを呼ぶのは `zip_util.rs` 自身だけ）。以下は `zip` クレート経由で読む OOXML / ODF についての話で、`.xls` は calamine の BIFF リーダーが扱う別コンテナ（ZIP ではない）ため対象外。失敗を警告にして続行する側は `PartFailures::read()`（DP-PARSER-16）、「不在なら空で続行・失敗なら中断」を分けたい側は `read_zip_entry_result()`（`Ok(None)` / `Ok(Some)` / `Err`）を使う。S-2 の上限判定は両者の下にある1つの実装だけが持つ。
 **壊れ方**: `xlsx.rs` は `xl/sharedStrings.xml` だけ `by_name` で直読みしていた。`read_zip_entry()` が `Option<String>` しか返さず「不在」と「読み取り失敗」を区別できなかったためで、使い分けの必要そのものは正当だった。しかし直読みに伴って S-2 の防御も自前で持つことになり、`e.size()`（ヘッダー宣言値）の検査だけで実読み取り量の制限が落ちていた。宣言値は攻撃者が自由に書ける数値で、実際の deflate ストリーム長とは独立している。当時（zip 8.6）の `zip` クレートの deflate 経路は展開後サイズを一切バウンドしなかった。`compression.rs` の `Decompressor::new()` は deflate 分岐で `flate2::bufread::DeflateDecoder` を上限なしで生成し、`uncompressed_size` 引数には `allow(unused)` が付いている。`Crc32Reader` もバイト数を数えず、CRC 検証は全量を展開し終えた EOF 後にしか走らなかった。そのため、サイズを偽った 1 エントリで 50MB 上限を無制限に踏み越えられた。**zip 9 では `ZipArchive` 経由の読み取りが宣言値で打ち切られ（宣言値より大きく展開されるとライブラリが Err を返す）、2 段目は今の経路では到達しない多重防御になった**（2026-10-21、zip 9.0.4 のソースで確認。2 段目を発火させるテストはなく、`s2_forged_*` の 2 件はライブラリ側の Err でも合格する）。S-6（ファイルサイズ上限）は OS メタデータで判定するので、deflate の圧縮率上限 1032:1 を使えば 4MB のファイルが 4GB に展開され、この防御も素通りする。
-**トレードオフ**: 上限超過を「黙って切り詰めて成功扱い」にせず `Err` にした。切り詰めた結果を正常な結果として流すと検索ヒットが静かに漏れる ── これは `xlsx.rs` が直読みしてまで避けようとしていたものそのもの。副作用として `read_zip_entry()` も、宣言値を偽ったエントリに対して「切り詰めた `Some`」ではなく `None` を返すようになる。正常な ZIP では到達しない経路なので well-formed なファイルの挙動は変わらない。実読み取りは `take(50MB + 1)`。ちょうど `50MB` にすると「上限ちょうどの正当なエントリ」と「切り詰められた巨大エントリ」が区別できない。
-**回帰テスト**: `tests/integration/security.rs` の `s2_*`。上限判定そのものは `read_zip_entry_result_with_limit()` に 64 バイトを渡す高速テスト（常時実行）で、xlsx 経路が実際にその防御を通っているかは実寸 50MB のフィクスチャを `search_xlsx_file` に通すテストで見る（常時実行する。`#[ignore]` にしない理由は `docs/TESTING.md` の S-2）。
+**トレードオフ**: 上限超過を「黙って切り詰めて成功扱い」にせず `Err` にした。切り詰めた結果を正常な結果として流すと検索ヒットが静かに漏れる ── これは `xlsx.rs` が直読みしてまで避けようとしていたものそのもの。正常な ZIP では到達しない経路なので well-formed なファイルの挙動は変わらない。実読み取りは `take(50MB + 1)`。ちょうど `50MB` にすると「上限ちょうどの正当なエントリ」と「切り詰められた巨大エントリ」が区別できない。
+**回帰テスト**: `tests/integration/security.rs` の `s2_*`。上限判定そのものは `read_zip_entry_result_with_limit()` に 64 バイトを渡す高速テスト（常時実行）で、xlsx 経路が実際にその防御を通っているかは実寸 50MB のフィクスチャを `search_xlsx_file` に通すテストで見る（常時実行する。`#[ignore]` にしない理由は `docs/TESTING.md` の S-2）。上限を超えたパートの通知のテストは DP-PARSER-16。
 
 #### DP-PARSER-12: **`BINARY_EXTS` は「開かずに済ませる」ための表で、正しさは中身の NUL 判定が担う**（`searcher.rs::BINARY_EXTS` / `searcher.rs::enumerate_target_files` のサイズ判定 / `parser_registry.rs::head_looks_binary` / `binary_or_text_fallback`）
 
@@ -1146,6 +1148,18 @@ ods は `<text:p>` の表示文字列を読むため、この項目の対象外�
 **壊れ方**: 2 つ目以降の一致は、正規化後のテキスト全体に `Regex::find_at` を位置をずらして当てて探す。残りの部分文字列を切り出して `find` すると、`\b` や `^` が切り出し位置を先頭とみなして誤判定する。位置は正規化前後の対応表（`char_map`）で元テキストに戻す。戻さないと、半角カナの濁点のように正規化で文字数が変わるテキストで、印が別の文字にずれる。
 **トレードオフ**: 1 ページを 1 本の文字列として照合する PDF（DP-PDF-1）では、ある結果の抜粋に、別の行として別の結果になっている一致の印も入りうる。全文（詳細ペイン）の印は範囲で切らずに全部付ける別の関数（`mark_all_matches`。DP-UI-7）。2 つ目以降の一致を探す `find_at` は、範囲の中に一致が無いと範囲の端を越えてテキストの末尾まで走査する。テキストを範囲の端で切って探すと末尾の `\b` / `$` の判定が変わるので、正しさを優先した。1 回の呼び出しは元々正規化などでテキスト長に比例するため計算量の次数は変わらないが、PDF のページ単位の照合では一致ごとに 1 回ぶんの走査が増える（未計測）。正規化のまとまり（`㍻` → `平成`、`à` + U+0301。DP-SEARCH-1「正規化の単位」）の途中で一致が終わると、印はまとまりの終わりまで広げる（`matcher::orig_end_of` / `end_map`）。2026-10-20 より前は終端がまとまりの先頭に戻り、印が空（`\x01\x02`）や短くなっていた。前の印がまとまりの終わりまで広がった結果、同じまとまりの中の 2 つ目以降の一致がその印に含まれる場合は、印を付けない（回帰テスト: `matcher::property_tests::highlighted_mark_alone_matches_the_term`、`matcher::tests::highlight_match_extends_the_mark_to_the_end_of_a_normalization_cluster` / `mark_all_matches_extends_marks_to_the_end_of_a_normalization_cluster` / `matches_inside_an_already_marked_cluster_get_no_extra_mark`）。
 **回帰テスト**: `matcher::tests` の `highlight_match_marks_every_match_inside_the_excerpt` / `highlight_match_keeps_the_leading_ellipsis_with_several_marks` / `highlight_match_elides_a_long_later_match_on_its_own` / `highlight_match_does_not_mark_matches_outside_or_across_the_excerpt_end` / `highlight_match_marks_each_keyword_of_a_combined_pattern` / `highlight_match_marks_later_matches_with_original_width_characters` / `highlight_match_maps_later_matches_back_when_normalization_shortens_the_text` / `highlight_match_does_not_mark_zero_width_matches_after_the_first`。
+
+#### DP-PARSER-16: **読めなかったパートは警告としてスキップ一覧に載せ、読めた部分の検索は続ける**（`zip_util.rs::PartFailures`）
+
+**結論**: OOXML / ODF のパートは `PartFailures::read()` で読む。読み取りに失敗したパート（S-2 の上限超過、不正な UTF-8 など）は記録し、そのパートだけを飛ばして検索を続け、最後に `into_warnings()` で警告にする。警告はファイルにつき 1 件で、同じパートは 1 回だけ、先頭 5 パートと残りの件数を示す。経路は DP-PDF-4 の警告と同じで、ヒットの有無にかかわらず出る。
+**例外**: 失敗するとファイル全体の結果を信用できないパートは `read_zip_entry_result()` で読み、ファイル全体を `Err` にする。xlsx の `xl/sharedStrings.xml`・`xl/styles.xml`・`xl/workbook.xml`・`xl/_rels/workbook.xml.rels` と、ODF の `content.xml` が該当する。`xl/styles.xml` が欠けると全セルの日付と取り消し線の判定が効かず、通し番号での誤ヒット、日付での取りこぼし、除外したはずのセルのヒットが出る。ODF の `styles.xml` は用途で分かれる。`skip_strikethrough` のときは同じ理由で `Err`、それ以外は失うのが ODP のマスターの内容だけなので警告にする（odt / ods では内容を失わなくても警告が出る。壊れたファイルでだけ起きるので許容した）。
+**壊れ方**: 以前は `read_zip_entry()` が失敗を `None` に潰し、シート・本文・スライドなどを通知なしで読み飛ばしていた。上限超のシートを含む xlsx は、ヒットする語があっても「ヒット 0 件・スキップ 0 件」で完了した（実測: 52MB のシート、ファイルは約 7MB、8ms。宣言サイズの検査で展開前に弾くので速い）。`xl/workbook.xml` と ODF の `content.xml` は通知されたが、上限超過でも理由が「見つかりません」になっていた。
+**トレードオフ**: ファイル全体を `Err` にすれば変更は小さいが、大きなシートが 1 枚あるだけで他のシートのヒットも失う。PDF の読めないページ（DP-PDF-4）と同じく、読めた部分の結果を残して理由を出す方を選んだ。そのため、結果とスキップ一覧の両方に同じファイルが出ることがある。
+**不在と失敗の区別**: `read_zip_entry_result_with_limit()` が `Ok(None)` にするのは `ZipError::FileNotFound` だけで、ローカルヘッダーの破損などは `Err` にする。`zip_names()` はエントリを開かず中央ディレクトリから列挙する。開いて列挙すると、壊れたエントリが読みに行く前に一覧から消えるため。
+**誤警告の防止**: rels の Target は部分一致で判定しているので、`flowchart.png` や `chart_logo.png` のような画像も読みに行き、以前は黙って `None` になっていた。警告を出すと正常なファイルが載るので、chart・drawing・comment の判定は `.xml` で終わる Target に絞った。`vmlDrawing*.vml` も読まなくなる（抽出するのは DrawingML の要素なので、検索結果は変わらない見込み。実ファイルでは未確認）。
+**再発防止**: `read_zip_entry()` は削除した。失敗を潰す読み取り関数が無いので、新しいパーサーでも `PartFailures` か `Result` を扱うことになる。`read_doc_props()` も `PartFailures` を受け取る。
+**回帰テスト**: `tests/integration/security.rs` の `s2_oversized_*` ほか。宣言サイズだけを上限超にした手組みの ZIP を `start_search` に通し、本物の `MAX_ENTRY_BYTES` で、パーサーからスキップ一覧までを見る（`s2_real_oversized_sheet_is_reported` だけは偽装なしの実寸）。全パートの呼び出し箇所をテストで見てはおらず、`read_zip_entry()` が無いことで守っている。
+**残る限界**: (1) UTF-16 の XML パートは読めず「不正な UTF-8」と表示される（中身が不正なわけではないが、検索できていないのは事実）。(2) pptx のノートの rels を読めないと、ファイル名の番号でスライドを推定するので、`exclude_hidden` のときに非表示スライドのノートがヒットすることがある（警告は出る）。(3) 不在のパートは通知しない。workbook の rels が指すシートが ZIP に無い場合などがこれにあたる。
 
 ### 非同期処理・スレッド
 
@@ -1185,7 +1199,7 @@ ods は `<text:p>` の表示文字列を読むため、この項目の対象外�
 
 `resolve_extraction_result` はスキャン PDF 判定（`is_scan_pdf`）と部分失敗の優先順位を決める: 成功ページに文字が無く、かつ失敗ページがある場合は「スキャンPDF（テキスト未検出）」ではなく抽出失敗理由を返す（破損ページを画像 PDF と誤診断しない）。失敗ページがあっても成功ページに文字があれば通常どおり検索し、失敗したページ番号を警告としてスキップ一覧（「エラー」タブ）に載せる（2026-10-13。以前は上位へ伝わらなかった）。
 
-**警告の経路**: ページ番号はページごとの抽出のクロージャが記録し（`assemble_pages_text` の戻り値は変えていない）、`partial_failure_warning` が文にする（6 ページ以上は先頭 5 ページと残りの数）。`search_pdf_file_with_warnings` → `FileSearcher::search_with_warnings`（既定の実装は警告なしで、PDF だけが上書きする。ほかのパーサーは変更不要）→ `parser_registry::dispatch_with_warnings` → `searcher::search_file`（`Ok((results, warnings))`）→ `process_files` が結果を送ったあと `send_file_warnings` で `SearchMsg::Skipped` にする。**警告はヒットの有無にかかわらず送る**（探している語が読めなかったページにあるかもしれないので、0 件のときこそ必要）。`file_not_contains` でファイルごと除外したときは警告も出さない。`dispatch`・`search_pdf_file` は警告を捨てる薄いラッパーとして残す（テストと `file_not_contains` の第 2 パス用）。スキップ一覧に載るので、同じファイルが結果と「エラー」タブの両方に出ることがある。
+**警告の経路**: ページ番号はページごとの抽出のクロージャが記録し（`assemble_pages_text` の戻り値は変えていない）、`partial_failure_warning` が文にする（6 ページ以上は先頭 5 ページと残りの数）。`search_pdf_file_with_warnings` → `FileSearcher::search_with_warnings`（既定の実装は警告なしで、PDF と ZIP 系の形式が上書きする。DP-PARSER-16）→ `parser_registry::dispatch_with_warnings` → `searcher::search_file`（`Ok((results, warnings))`）→ `process_files` が結果を送ったあと `send_file_warnings` で `SearchMsg::Skipped` にする。**警告はヒットの有無にかかわらず送る**（探している語が読めなかったページにあるかもしれないので、0 件のときこそ必要）。`file_not_contains` でファイルごと除外したときは警告も出さない。`dispatch`・`search_pdf_file` は警告を捨てる薄いラッパーとして残す（テストと `file_not_contains` の第 2 パス用）。スキップ一覧に載るので、同じファイルが結果と「エラー」タブの両方に出ることがある。
 **未検証の限界**: (1) 通知されるのは pdf_oxide がそのページで `Err` を返したときだけ。内容ストリームが壊れた（不正な FlateDecode）ページと、存在しないオブジェクトを `/Contents` で参照するページを合成して試したところ、どちらも `Err` ではなく空文字列を返した（2026-10-13、pdf_oxide 0.3.77）。このように空として返るページは、文字の無いページと区別できず通知されない。(2) 上の理由で一部のページだけが `Err` になる PDF を作れず、PDF の上書き（`search_with_warnings`）から検索ループまでの配線は端から端までのテストで守っていない。単体テストは `partial_failure_warning_*`（文）と `searcher::tests::file_warnings_are_sent_to_the_skipped_list_with_the_relative_path`（送信）。
 
 #### DP-PDF-5: **「照合するパターン」は `parser_registry::PatternSet` に一本化し、PDF fuzzy 変換は呼び出し側（`compile_patterns`）が行う**（解消済み、2026-09-19）

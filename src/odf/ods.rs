@@ -14,6 +14,16 @@ pub fn search_ods_file(
     criteria: &SearchCriteria,
     pattern: &Regex,
 ) -> Result<Vec<MatchResult>, String> {
+    search_ods_file_with_warnings(path, criteria, pattern).map(|(results, _)| results)
+}
+
+/// [`search_ods_file`] と同じ検索に加え、読めなかったパートの警告を返す
+/// （`ARCHITECTURE.md` DP-PARSER-16）。
+pub fn search_ods_file_with_warnings(
+    path: &Path,
+    criteria: &SearchCriteria,
+    pattern: &Regex,
+) -> Result<(Vec<MatchResult>, Vec<String>), String> {
     super::search_odf_file("ODS", path, criteria, |content, _styles, strike| {
         parse_ods_xml(content, criteria, pattern, strike)
     })
@@ -333,6 +343,14 @@ impl crate::parser_registry::FileSearcher for OdsParser {
         pattern: &regex::Regex,
     ) -> Result<Vec<crate::result::MatchResult>, String> {
         search_ods_file(path, criteria, pattern)
+    }
+    fn search_with_warnings(
+        &self,
+        path: &std::path::Path,
+        criteria: &crate::criteria::SearchCriteria,
+        pattern: &regex::Regex,
+    ) -> Result<(Vec<crate::result::MatchResult>, Vec<String>), String> {
+        search_ods_file_with_warnings(path, criteria, pattern)
     }
 }
 

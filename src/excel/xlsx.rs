@@ -14,7 +14,7 @@ use crate::matcher::{MATCH_CONTEXT_CHARS, highlight_match};
 use crate::result::{ItemType, MatchResult};
 use crate::xml_util::{collect_attr_values, extract_chart_texts};
 use crate::zip_util::{
-    make_rels_path, normalize_zip_path, parse_rels, read_doc_props, read_zip_entry,
+    PartFailures, make_rels_path, normalize_zip_path, parse_rels, read_doc_props,
     read_zip_entry_result,
 };
 
@@ -58,6 +58,17 @@ pub fn search_xlsx_file(
     criteria: &SearchCriteria,
     pattern: &Regex,
 ) -> Result<Vec<MatchResult>, String> {
+    search_xlsx_file_with_warnings(file_path, criteria, pattern).map(|(results, _)| results)
+}
+
+/// [`search_xlsx_file`] と同じ検索に加え、読めなかったパートの警告を返す
+/// （[`PartFailures`]。`ARCHITECTURE.md` DP-PARSER-16）。
+pub fn search_xlsx_file_with_warnings(
+    file_path: &Path,
+    criteria: &SearchCriteria,
+    pattern: &Regex,
+) -> Result<(Vec<MatchResult>, Vec<String>), String> {
+    let mut failures = PartFailures::default();
     let mut results = Vec::new();
     let fname = file_path
         .file_name()
@@ -89,7 +100,7 @@ pub fn search_xlsx_file(
     let mut zf = ZipArchive::new(file).map_err(|e| format!("ZIP展開失敗: {}", e))?;
 
     // --- ドキュメントプロパティ ---
-    for (field, value) in read_doc_props(&mut zf) {
+    for (field, value) in read_doc_props(&mut zf, &mut failures) {
         if let Some(h) = highlight_match(
             &value,
             pattern,
@@ -108,8 +119,10 @@ pub fn search_xlsx_file(
     }
 
     // --- セルスタイル取り消し線インデックス（Phase B）---
+    // styles.xml は全セルの解釈を決めるので、読み取り失敗はファイル全体の Err にする
+    // （取り消し線や日付の判定が効かないまま、誤ったヒットと取りこぼしを出さない）
     let strike_xf_indices = if criteria.skip_strikethrough {
-        read_zip_entry(&mut zf, "xl/styles.xml")
+        read_zip_entry_result(&mut zf, "xl/styles.xml")?
             .map(|s| parse_strike_xf_indices(&s))
             .unwrap_or_default()
     } else {
@@ -128,7 +141,8 @@ pub fn search_xlsx_file(
     };
 
     // --- シート一覧 ---
-    let workbook_xml = match read_zip_entry(&mut zf, "xl/workbook.xml") {
+    // シート一覧がないと何も探せないので、読み取り失敗はファイル全体の Err にする
+    let workbook_xml = match read_zip_entry_result(&mut zf, "xl/workbook.xml")? {
         Some(s) => s,
         None => {
             return Err(
@@ -163,12 +177,13 @@ pub fn search_xlsx_file(
     // --- 日付の判定（DP-PARSER-14）---
     // 取り消し線の集合と違い、オプションに関係なく常に読む
     let is_1904 = parse_date1904(&workbook_xml);
-    let date_xf_indices = read_zip_entry(&mut zf, "xl/styles.xml")
+    let date_xf_indices = read_zip_entry_result(&mut zf, "xl/styles.xml")?
         .map(|s| parse_date_xf_indices(&s))
         .unwrap_or_default();
 
     // --- workbook rels ---
-    let wb_rels = read_zip_entry(&mut zf, "xl/_rels/workbook.xml.rels")
+    // シート本体への参照なので、読み取り失敗はファイル全体の Err にする
+    let wb_rels = read_zip_entry_result(&mut zf, "xl/_rels/workbook.xml.rels")?
         .map(|s| parse_rels(&s))
         .unwrap_or_default();
 
@@ -203,7 +218,7 @@ pub fn search_xlsx_file(
         // Target は "worksheets/sheet1.xml" のような相対パス
         let sheet_path = format!("xl/{}", sheet_target.trim_start_matches('/'));
 
-        let sheet_xml = match read_zip_entry(&mut zf, &sheet_path) {
+        let sheet_xml = match failures.read(&mut zf, &sheet_path) {
             Some(s) => s,
             None => continue,
         };
@@ -325,17 +340,18 @@ pub fn search_xlsx_file(
         // コメントファイルは sheet rels から辿る
         let sheet_rels_path = make_rels_path(&sheet_path);
 
-        if let Some(rels_xml) = read_zip_entry(&mut zf, &sheet_rels_path) {
+        if let Some(rels_xml) = failures.read(&mut zf, &sheet_rels_path) {
             let rels = parse_rels(&rels_xml);
             for target in rels.values() {
+                // Target は部分一致で見るので、`chart_logo.png` のような画像を拡張子で除く
                 let target_lower = target.to_lowercase();
-                if target_lower.contains("comments") {
+                if target_lower.ends_with(".xml") && target_lower.contains("comments") {
                     let abs_path = normalize_zip_path(&sheet_rels_path, target);
                     // S-5: 期待ディレクトリ外へのパスは拒否
                     if !abs_path.starts_with("xl/") {
                         continue;
                     }
-                    if let Some(cmt_xml) = read_zip_entry(&mut zf, &abs_path) {
+                    if let Some(cmt_xml) = failures.read(&mut zf, &abs_path) {
                         for (cell_ref, text) in parse_comments_xml(&cmt_xml) {
                             if let Some(h) = highlight_match(
                                 &text,
@@ -355,13 +371,13 @@ pub fn search_xlsx_file(
                         }
                     }
                 }
-                if target_lower.contains("drawing") {
+                if target_lower.ends_with(".xml") && target_lower.contains("drawing") {
                     let abs_path = normalize_zip_path(&sheet_rels_path, target);
                     // S-5: 期待ディレクトリ外へのパスは拒否
                     if !abs_path.starts_with("xl/") {
                         continue;
                     }
-                    if let Some(drw_xml) = read_zip_entry(&mut zf, &abs_path) {
+                    if let Some(drw_xml) = failures.read(&mut zf, &abs_path) {
                         for text in extract_drawing_texts(&drw_xml, criteria.skip_strikethrough) {
                             if let Some(h) = highlight_match(
                                 &text,
@@ -420,15 +436,18 @@ pub fn search_xlsx_file(
                     // abs_path 例: "xl/drawings/drawing1.xml"
                     // → rels: "xl/drawings/_rels/drawing1.xml.rels"
                     let drw_rels_path = make_rels_path(&abs_path);
-                    if let Some(drw_rels_xml) = read_zip_entry(&mut zf, &drw_rels_path) {
+                    if let Some(drw_rels_xml) = failures.read(&mut zf, &drw_rels_path) {
                         let drw_rels = parse_rels(&drw_rels_xml);
                         for chart_target in drw_rels.values() {
-                            if chart_target.to_lowercase().contains("chart") {
+                            let chart_target_lower = chart_target.to_lowercase();
+                            if chart_target_lower.ends_with(".xml")
+                                && chart_target_lower.contains("chart")
+                            {
                                 let chart_path = normalize_zip_path(&drw_rels_path, chart_target);
                                 if !chart_path.starts_with("xl/") {
                                     continue;
                                 }
-                                if let Some(chart_xml) = read_zip_entry(&mut zf, &chart_path) {
+                                if let Some(chart_xml) = failures.read(&mut zf, &chart_path) {
                                     for text in extract_chart_texts(&chart_xml) {
                                         if let Some(h) = highlight_match(
                                             &text,
@@ -457,7 +476,7 @@ pub fn search_xlsx_file(
                     if !table_path.starts_with("xl/") {
                         continue;
                     }
-                    if let Some(table_xml) = read_zip_entry(&mut zf, &table_path)
+                    if let Some(table_xml) = failures.read(&mut zf, &table_path)
                         && let Some(name) = parse_table_name(&table_xml)
                         && let Some(h) = highlight_match(
                             &name,
@@ -482,7 +501,7 @@ pub fn search_xlsx_file(
                     if !slicer_path.starts_with("xl/") {
                         continue;
                     }
-                    if let Some(slicer_xml) = read_zip_entry(&mut zf, &slicer_path) {
+                    if let Some(slicer_xml) = failures.read(&mut zf, &slicer_path) {
                         for name in parse_slicer_names(&slicer_xml) {
                             if let Some(h) = highlight_match(
                                 &name,
@@ -506,7 +525,7 @@ pub fn search_xlsx_file(
         }
     }
 
-    Ok(results)
+    Ok((results, failures.into_warnings()))
 }
 
 pub(crate) struct ExcelXlsxParser;
@@ -525,5 +544,13 @@ impl crate::parser_registry::FileSearcher for ExcelXlsxParser {
         pattern: &regex::Regex,
     ) -> Result<Vec<crate::result::MatchResult>, String> {
         search_xlsx_file(path, criteria, pattern)
+    }
+    fn search_with_warnings(
+        &self,
+        path: &std::path::Path,
+        criteria: &crate::criteria::SearchCriteria,
+        pattern: &regex::Regex,
+    ) -> Result<(Vec<crate::result::MatchResult>, Vec<String>), String> {
+        search_xlsx_file_with_warnings(path, criteria, pattern)
     }
 }

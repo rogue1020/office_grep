@@ -15,6 +15,16 @@ pub fn search_odt_file(
     criteria: &SearchCriteria,
     pattern: &Regex,
 ) -> Result<Vec<MatchResult>, String> {
+    search_odt_file_with_warnings(path, criteria, pattern).map(|(results, _)| results)
+}
+
+/// [`search_odt_file`] と同じ検索に加え、読めなかったパートの警告を返す
+/// （`ARCHITECTURE.md` DP-PARSER-16）。
+pub fn search_odt_file_with_warnings(
+    path: &Path,
+    criteria: &SearchCriteria,
+    pattern: &Regex,
+) -> Result<(Vec<MatchResult>, Vec<String>), String> {
     super::search_odf_file("ODT", path, criteria, |content, _styles, strike| {
         parse_odt_xml(content, criteria, pattern, strike)
     })
@@ -416,6 +426,14 @@ impl crate::parser_registry::FileSearcher for OdtParser {
         pattern: &regex::Regex,
     ) -> Result<Vec<crate::result::MatchResult>, String> {
         search_odt_file(path, criteria, pattern)
+    }
+    fn search_with_warnings(
+        &self,
+        path: &std::path::Path,
+        criteria: &crate::criteria::SearchCriteria,
+        pattern: &regex::Regex,
+    ) -> Result<(Vec<crate::result::MatchResult>, Vec<String>), String> {
+        search_odt_file_with_warnings(path, criteria, pattern)
     }
 }
 

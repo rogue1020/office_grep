@@ -23,7 +23,8 @@ pub enum SearchMsg {
     CurrentFile(String),
     /// スキップ一覧（GUI の「エラー」タブ）に載せる 1 件: (パス, 理由)。
     /// 処理できなかったファイルのほか、結果を返したうえでの警告
-    /// （PDF の読めなかったページ。`send_file_warnings`）も載る
+    /// （PDF の読めなかったページ、ZIP 系の形式の読めなかったパート。
+    /// `send_file_warnings`）も載る
     Skipped(String, String),
     /// 対象外ファイル: (パス, 理由)
     NotTarget(String, String),
