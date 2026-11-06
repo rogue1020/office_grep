@@ -40,6 +40,11 @@ impl PartFailures {
         }
     }
 
+    /// 読み取り以外で分かった失敗を記録する（パートの参照先が無いなど）。
+    pub fn record(&mut self, key: &str, reason: String) {
+        self.by_part.insert(key.to_string(), reason);
+    }
+
     /// スキップ一覧に載せる警告にする。失敗がなければ空で、あれば 1 件にまとめる
     /// （パートを大量に持つ細工されたファイルが、一覧を埋めないようにする）。
     pub fn into_warnings(self) -> Vec<String> {

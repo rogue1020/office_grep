@@ -18,6 +18,9 @@ use crate::zip_util::{
     read_zip_entry_result,
 };
 
+/// ブックの rels。シートの Target はこのパートを基準に解決する
+const WORKBOOK_RELS_PATH: &str = "xl/_rels/workbook.xml.rels";
+
 const HF_KINDS: [&str; 2] = ["ヘッダー", "フッター"];
 const HF_PAGES: [&str; 3] = ["", "偶数ページ・", "最初のページ・"];
 const HF_SECTIONS: [HfSection; 3] = [HfSection::Left, HfSection::Center, HfSection::Right];
@@ -183,7 +186,7 @@ pub fn search_xlsx_file_with_warnings(
 
     // --- workbook rels ---
     // シート本体への参照なので、読み取り失敗はファイル全体の Err にする
-    let wb_rels = read_zip_entry_result(&mut zf, "xl/_rels/workbook.xml.rels")?
+    let wb_rels = read_zip_entry_result(&mut zf, WORKBOOK_RELS_PATH)?
         .map(|s| parse_rels(&s))
         .unwrap_or_default();
 
@@ -211,16 +214,39 @@ pub fn search_xlsx_file_with_warnings(
             );
         }
 
-        let sheet_target = match wb_rels.get(rid) {
-            Some(t) => t.clone(),
-            None => continue,
+        // シートの中身に辿り着けないときは、ヒットが漏れるので通知する（DP-PARSER-16）
+        let Some(sheet_target) = wb_rels.get(rid) else {
+            failures.record(
+                sheet_name,
+                format!("シート「{sheet_name}」の参照先がありません"),
+            );
+            continue;
         };
-        // Target は "worksheets/sheet1.xml" のような相対パス
-        let sheet_path = format!("xl/{}", sheet_target.trim_start_matches('/'));
+        // Target は相対パス（"worksheets/sheet1.xml"）のほか、絶対パスのこともある
+        // （"/xl/worksheets/sheet1.xml"。openpyxl が書く形式）
+        let sheet_path = normalize_zip_path(WORKBOOK_RELS_PATH, sheet_target);
+        // S-5: 期待ディレクトリ外へのパスは拒否
+        if !sheet_path.starts_with("xl/") {
+            failures.record(
+                sheet_name,
+                format!("シート「{sheet_name}」の参照先が xl/ の外にあります"),
+            );
+            continue;
+        }
 
-        let sheet_xml = match failures.read(&mut zf, &sheet_path) {
-            Some(s) => s,
-            None => continue,
+        let sheet_xml = match read_zip_entry_result(&mut zf, &sheet_path) {
+            Ok(Some(s)) => s,
+            Ok(None) => {
+                failures.record(
+                    sheet_name,
+                    format!("シート「{sheet_name}」の参照先 {sheet_path} がありません"),
+                );
+                continue;
+            }
+            Err(reason) => {
+                failures.record(&sheet_path, reason);
+                continue;
+            }
         };
 
         // セル値（日付・時刻の書式を持つ数値セルは日付の書き方で照合する。DP-PARSER-14）

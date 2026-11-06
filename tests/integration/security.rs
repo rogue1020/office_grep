@@ -987,8 +987,8 @@ fn s2_oversized_doc_props_are_reported() {
         "big.xlsx",
         &[
             over_limit("docProps/core.xml", "<coreProperties/>"),
-            honest("xl/workbook.xml", TWO_SHEET_WORKBOOK),
-            honest("xl/_rels/workbook.xml.rels", TWO_SHEET_RELS),
+            honest("xl/workbook.xml", ONE_SHEET_WORKBOOK),
+            honest("xl/_rels/workbook.xml.rels", ONE_SHEET_RELS),
             honest("xl/worksheets/sheet1.xml", HIT_SHEET),
         ],
     );
@@ -1114,8 +1114,8 @@ fn s2_real_oversized_sheet_is_reported() {
     let (hits, skipped) = search_forged(
         "big.xlsx",
         &[
-            honest("xl/workbook.xml", TWO_SHEET_WORKBOOK),
-            honest("xl/_rels/workbook.xml.rels", TWO_SHEET_RELS),
+            honest("xl/workbook.xml", ONE_SHEET_WORKBOOK),
+            honest("xl/_rels/workbook.xml.rels", ONE_SHEET_RELS),
             honest("xl/worksheets/sheet1.xml", &sheet),
         ],
     );
@@ -1215,8 +1215,8 @@ fn s2_binary_part_named_like_a_chart_is_not_reported() {
     let (hits, skipped) = search_forged(
         "ok.xlsx",
         &[
-            honest("xl/workbook.xml", TWO_SHEET_WORKBOOK),
-            honest("xl/_rels/workbook.xml.rels", TWO_SHEET_RELS),
+            honest("xl/workbook.xml", ONE_SHEET_WORKBOOK),
+            honest("xl/_rels/workbook.xml.rels", ONE_SHEET_RELS),
             honest("xl/worksheets/sheet1.xml", HIT_SHEET),
             honest("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels),
             honest("xl/drawings/drawing1.xml", "<wsDr/>"),
@@ -1283,4 +1283,74 @@ fn s2_broken_local_header_is_reported_for_an_enumerated_part() {
         "{}",
         skipped[0]
     );
+}
+
+// ─── xlsx: ブックの rels からシートのパートを解決する ───────────────────
+
+const ONE_SHEET_RELS: &str = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#;
+const ONE_SHEET_WORKBOOK: &str = r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Only" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+
+/// `rels` の Target でシートを指す xlsx を検索する。シートの本体は `sheet_entry` に置く
+fn search_xlsx_with_rels(rels: &str, sheet_entry: &str) -> (Vec<String>, Vec<String>) {
+    search_forged(
+        "rels.xlsx",
+        &[
+            honest("xl/workbook.xml", ONE_SHEET_WORKBOOK),
+            honest("xl/_rels/workbook.xml.rels", rels),
+            honest(sheet_entry, HIT_SHEET),
+        ],
+    )
+}
+
+fn rels_with_target(target: &str) -> String {
+    format!(r#"<Relationships><Relationship Id="rId1" Target="{target}"/></Relationships>"#)
+}
+
+/// 絶対パスの Target のシートが検索されること。openpyxl 3.1.5 はこの形式で書く
+/// （`worksheet.py` の `_path = "/xl/worksheets/sheet{0}.xml"`）。
+#[test]
+fn xlsx_sheet_with_absolute_target_is_searched() {
+    let rels = rels_with_target("/xl/worksheets/sheet1.xml");
+    let (hits, skipped) = search_xlsx_with_rels(&rels, "xl/worksheets/sheet1.xml");
+    assert_eq!(hits, [S2_HIT_WORD]);
+    assert!(skipped.is_empty(), "{skipped:?}");
+}
+
+/// 相対パスの Target は従来どおり `xl/` からの解決であること。
+#[test]
+fn xlsx_sheet_with_relative_target_is_searched() {
+    let rels = rels_with_target("worksheets/sheet1.xml");
+    let (hits, skipped) = search_xlsx_with_rels(&rels, "xl/worksheets/sheet1.xml");
+    assert_eq!(hits, [S2_HIT_WORD]);
+    assert!(skipped.is_empty(), "{skipped:?}");
+}
+
+/// S-5: `xl/` の外を指す Target は読まず、通知すること。
+#[test]
+fn xlsx_sheet_target_outside_xl_is_rejected_and_reported() {
+    let rels = rels_with_target("../../other/sheet1.xml");
+    let (hits, skipped) = search_xlsx_with_rels(&rels, "other/sheet1.xml");
+    assert!(hits.is_empty(), "xl/ の外は読まないこと: {hits:?}");
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert!(skipped[0].contains("Only"), "{}", skipped[0]);
+}
+
+/// rels が指すシートが ZIP に無ければ、そのシートを通知すること。
+#[test]
+fn xlsx_sheet_missing_from_the_zip_is_reported() {
+    let rels = rels_with_target("worksheets/sheet1.xml");
+    let (hits, skipped) = search_xlsx_with_rels(&rels, "xl/worksheets/other.xml");
+    assert!(hits.is_empty());
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert!(skipped[0].contains("Only"), "{}", skipped[0]);
+}
+
+/// シートの r:id が rels に無ければ、そのシートを通知すること。
+#[test]
+fn xlsx_sheet_without_a_relationship_is_reported() {
+    let rels = rels_with_target("worksheets/sheet1.xml").replace("rId1", "rId9");
+    let (hits, skipped) = search_xlsx_with_rels(&rels, "xl/worksheets/sheet1.xml");
+    assert!(hits.is_empty());
+    assert_eq!(skipped.len(), 1, "{skipped:?}");
+    assert!(skipped[0].contains("Only"), "{}", skipped[0]);
 }
