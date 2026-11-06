@@ -51,7 +51,7 @@ pub(crate) fn show(ui: &mut Ui, state: &mut AppState) {
 fn icon_label(ui: &mut Ui, icon: &str, name: &'static str) -> egui::Response {
     let resp = ui.label(icon).on_hover_text(name);
     let enabled = ui.is_enabled();
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, enabled, name));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, enabled, name));
     resp
 }
 
@@ -153,7 +153,7 @@ fn menu(ui: &mut Ui, state: &mut AppState) {
     let enabled = ui.is_enabled();
     menu.response
         .on_hover_text("メニュー")
-        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, "メニュー"));
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, "メニュー"));
 }
 
 fn pattern_row(ui: &mut Ui, state: &mut AppState) {
@@ -185,7 +185,7 @@ fn pattern_row(ui: &mut Ui, state: &mut AppState) {
             .on_hover_text("正規表現で検索する（オン/オフ）");
         let (on, enabled) = (state.form.use_regex, ui.is_enabled());
         regex_resp.widget_info(|| {
-            egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, enabled, on, "正規表現")
+            egui::WidgetInfo::selected(egui::Role::Button, enabled, on, "正規表現")
         });
         if regex_resp.clicked() {
             state.form.use_regex = !state.form.use_regex;
@@ -243,7 +243,7 @@ fn chip(ui: &mut Ui, label: &'static str, s: &ChipState) -> egui::Response {
         )
         .on_hover_text(format!("{label}: {}", s.summary));
     let enabled = ui.is_enabled();
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     resp
 }
 
@@ -659,14 +659,15 @@ fn advanced_popover(ui: &mut Ui, state: &mut AppState) {
             let max_threads = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(8);
-            ui.label("並列スレッド数").on_hover_text(
+            let threads_label = ui.label("並列スレッド数").on_hover_text(
                 "0 = CPUコア数に自動設定（バックグラウンドモード時はコア数の半分）\nNASでは 2〜4 を推奨",
             );
             ui.horizontal(|ui| {
                 ui.add(
                     egui::Slider::new(&mut state.form.max_search_threads, 0..=max_threads)
                         .clamping(egui::SliderClamping::Always),
-                );
+                )
+                .labelled_by(threads_label.id);
                 ui.label(if state.form.max_search_threads == 0 {
                     "0（自動）".to_string()
                 } else {

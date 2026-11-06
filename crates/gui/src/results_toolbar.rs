@@ -175,7 +175,7 @@ fn running_row(ui: &mut Ui, state: &mut AppState) {
     // `scope_builder` なので、id を足しても配置は変わらない。
     ui.scope_builder(
         egui::UiBuilder::new()
-            .id(egui::Id::new("running_row_right"))
+            .scope_id(egui::Id::unique("running_row_right"))
             .layout(Layout::right_to_left(Align::Center)),
         |ui| {
             if ui.button(cancel_text).clicked() {
@@ -342,10 +342,10 @@ fn done_row(ui: &mut Ui, state: &mut AppState) {
     if skip_n > 0 {
         // id を固定する（幅で形式バッジ・語別表示が出入りすると親の自動 id がずれ、ポップオーバーの
         // 開閉キー `response.id.with("popup")` が別物になって閉じる）。`push_id` は子の自動 id に
-        // 親のカウンタが混ざるので効かない。`UiBuilder::id` の明示 id なら子の自動 id はそれだけで決まる。
+        // 親のカウンタが混ざるので効かない。`UiBuilder::scope_id` の明示 id なら子の自動 id はそれだけで決まる。
         let btn = ui
             .scope_builder(
-                egui::UiBuilder::new().id(egui::Id::new("skipped_button")),
+                egui::UiBuilder::new().scope_id(egui::Id::unique("skipped_button")),
                 |ui| ui.button(skip_text),
             )
             .inner;
@@ -361,7 +361,7 @@ fn done_row(ui: &mut Ui, state: &mut AppState) {
     // 混ざるので効かない。`with_layout` は `UiBuilder::layout` だけの `scope_builder` なので配置は変わらない。
     ui.scope_builder(
         egui::UiBuilder::new()
-            .id(egui::Id::new("done_row_right"))
+            .scope_id(egui::Id::unique("done_row_right"))
             .layout(Layout::right_to_left(Align::Center)),
         |ui| {
             let enabled = ui.is_enabled();
@@ -370,7 +370,7 @@ fn done_row(ui: &mut Ui, state: &mut AppState) {
                 "{rerun_name}\nヒットしたファイルのみを対象に再検索します"
             ));
             resp.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, &rerun_name)
+                egui::WidgetInfo::labeled(egui::Role::Button, enabled, &rerun_name)
             });
             if resp.clicked() {
                 // 結果とキャッシュをこのフレームで空にする。テーブルはこのあとに描かれ、
@@ -396,34 +396,31 @@ fn done_row(ui: &mut Ui, state: &mut AppState) {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 let r = ui.visuals().widgets.inactive.corner_radius;
                 let enabled = ui.is_enabled();
-                let segment =
-                    |ui: &mut Ui, selected: bool, text: &str, round: egui::CornerRadius| {
-                        let resp = ui.add(
-                            egui::Button::selectable(selected, text)
-                                .frame_when_inactive(true)
-                                .corner_radius(round),
+                let segment = |ui: &mut Ui,
+                               selected: bool,
+                               text: &str,
+                               round: egui::CornerRadius| {
+                    let resp = ui.add(
+                        egui::Button::selectable(selected, text)
+                            .frame_when_inactive(true)
+                            .corner_radius(round),
+                    );
+                    // `Button::stroke` で太くすると、枠の分だけボタンが大きくなり、切り替えで幅と高さが揺れる。
+                    // 置いた後に同じ矩形の内側へ描き足す。
+                    if selected {
+                        ui.painter().rect_stroke(
+                            resp.rect,
+                            round,
+                            selected_stroke,
+                            egui::StrokeKind::Inside,
                         );
-                        // `Button::stroke` で太くすると、枠の分だけボタンが大きくなり、切り替えで幅と高さが揺れる。
-                        // 置いた後に同じ矩形の内側へ描き足す。
-                        if selected {
-                            ui.painter().rect_stroke(
-                                resp.rect,
-                                round,
-                                selected_stroke,
-                                egui::StrokeKind::Inside,
-                            );
-                        }
-                        // 押しても解除されない 2 択なので、ラジオボタンとして出す。
-                        resp.widget_info(|| {
-                            egui::WidgetInfo::selected(
-                                egui::WidgetType::RadioButton,
-                                enabled,
-                                selected,
-                                text,
-                            )
-                        });
-                        resp.clicked()
-                    };
+                    }
+                    // 押しても解除されない 2 択なので、ラジオボタンとして出す。
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, selected, text)
+                    });
+                    resp.clicked()
+                };
                 let left = egui::CornerRadius { ne: 0, se: 0, ..r };
                 let right = egui::CornerRadius { nw: 0, sw: 0, ..r };
                 let list = state.view_mode == ViewMode::List;
@@ -457,7 +454,7 @@ fn done_row(ui: &mut Ui, state: &mut AppState) {
             // 欄がフォーカスを失う）。
             let resp = crate::widgets::ime_text_field_with_id(
                 ui,
-                egui::Id::new("result_filter_field"),
+                egui::Id::unique("result_filter_field"),
                 &mut state.result_filename_filter,
                 &mut state.ime_composing,
                 &mut state.ime_committed_this_frame,

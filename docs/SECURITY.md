@@ -5,7 +5,7 @@
 | コード | 場所 | 内容 |
 |--------|------|------|
 | S-1 | `zip_util.rs: normalize_zip_path()` | `..` トラバーサル防止（pop() 前に空チェック） |
-| S-2 | `zip_util.rs: read_zip_entry_result()`（上限注入版 `..._with_limit()`） | ZIP bomb 対策: 展開サイズ 50MB 上限（ヘッダー宣言値と実読み取り量の二重防御。詳細: `ARCHITECTURE.md` DP-PARSER-11） |
+| S-2 | `zip_util.rs: read_zip_entry_result()`（上限注入版 `..._with_limit()`） | ZIP bomb 対策: 展開サイズ 50MB 上限（ヘッダー宣言値と実読み取り量の二重防御。詳細: `ARCHITECTURE.md` DP-PARSER-11）。上限を超えたパートは読まず、スキップ一覧に理由を載せる（`PartFailures`。`ARCHITECTURE.md` DP-PARSER-16） |
 | S-3 | `result.rs: sanitize_csv()` | CSV フォーミュラインジェクション対策（`=+-@`・タブ・CR 先頭にシングルクォート）。`results.csv` の文字列列（ファイルパス・ファイル名・シート/セクション・場所・ヒットした語・該当箇所・完全な値）と `skipped.csv` の両列に適用。ファイル名は第三者が自由に付けられるためパス系の列も対象 |
 | S-4 | `matcher.rs: build_pattern()` / `build_combined_pattern()` | ReDoS 対策: パターン長 1000文字（パターン 1 本ごと）・DFA サイズ 10MB 上限（`file_not_contains` は結合後の 1 本にも適用） |
 | S-5 | `xlsx.rs` / `docx.rs` / `pptx.rs`: rels 解決 | 各形式の期待ディレクトリ（`xl/` / `word/` / `ppt/`）外へのパスを拒否（rels 経由の任意パス読み取り防止） |

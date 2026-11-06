@@ -132,7 +132,7 @@ main.rs
        │         ├─ criteria.rs [SearchCriteria]
        │         ├─ matcher.rs [build_pattern(), highlight()]
        │         ├─ result.rs [MatchResult, save_results_to_folder()]
-       │         ├─ zip_util.rs [read_zip_entry(), read_zip_entry_result(), zip_names(), read_doc_props(), parse_rels(), make_rels_path(), normalize_zip_path()]
+       │         ├─ zip_util.rs [PartFailures, read_zip_entry_result(), zip_names(), read_doc_props(), parse_rels(), make_rels_path(), normalize_zip_path()]
        │         ├─ xml_util.rs [wml_is_on, dml_is_strike, RunFilter, WmlRunState, DmlRunState, make_xml_reader, TextBuffer, XmlParseHandler, run_xml_loop, collect_tag_texts, extract_chart_texts, extract_diagram_texts]
        │         ├─ parser_registry.rs [FileSearcher trait, all_parsers(), dispatch_with_warnings(), dispatch()]
        │         ├─ excel/ [xlsx.rs → xlsx_xml.rs, xls.rs, date_text.rs（xlsx.rs・xls.rs 共通。DP-PARSER-14）]
@@ -161,7 +161,7 @@ main.rs
 
 | クレート | 用途 |
 |---------|------|
-| egui / eframe / egui_extras | 即時モードGUIフレームワーク・ウィンドウランナー（`default-features=false, glow+persistence`）・画像ローダー登録 |
+| egui / eframe / egui_extras | 即時モードGUIフレームワーク・ウィンドウランナー（`default-features=false`。有効化は `clipboard`・`default_fonts`・`glow`・`persistence` と egui の `monochrome_emoji_fonts`。→ DP-UI-9）・画像ローダー登録 |
 | egui_inbox | UI スレッドへの非同期通知チャネル（CSV 保存結果の安全な受渡）。実体は mpsc + repaint 要求のラッパーで自前実装コストは低いが、置き換え動機は egui マイナー版結合の解消のみで緊急性なし（2026-07-23 検討・現状維持） |
 | egui-notify | トースト通知ウィジェット（保存成功・エラー・条件保存結果）。自前実装はアニメーション/スタッキング実装コストが高く、外部クレートに委ねる方が合理的（2026-07-23 検討・現状維持） |
 | egui_table | 仮想スクロールテーブル（rerun-io 製。結果テーブル・全件連続表示）。仮想スクロールの自作は高コストで代替クレートも実質デファクトのため代替なし（2026-07-23 検討・現状維持） |
@@ -170,7 +170,7 @@ main.rs
 | zip | ZIP展開（Office形式はすべてZIPベース） |
 | open | ファイル/URLを外部アプリで開く |
 | quick-xml | XLSX/DOCX/PPTX の XMLストリーム解析（属性値は `normalized_value`）。直接依存は `encoding` feature なし。0.42 で全 API が `&[u8]` から `&str` ベースへ移行したため、タグ名比較は `local_name().as_ref() == "tag"`（文字列リテラル）で書く。0.41 以前の `b"tag"` 形式は使わない。`fastxml`（DOM/XPath/XSD検証ライブラリ）・`anyxml`（SAX/StAX/DOM/XPathを備えるフル仕様準拠パーサー）への置き換えを検討したが、fastxml は内部で `quick-xml ^0.37` をラップしているだけで quick-xml 依存自体は解消されず（直接依存の0.42・間接依存の0.41に続く3世代目の quick-xml が増えるだけ）、anyxml は初版公開が2025年と日が浅い新興クレート（最新の0.15.0も2026-08-31公開。累計DL数が quick-xml の桁違いに少なく実績なし）かつ `anyxml-datetime`/`anyxml-base64` 等 office_grep の用途に不要な子クレート群を引き込むため、いずれも不採用。`libxml`（libxml2 への FFI バインディング）も検討したが、C言語実装のため `.cargo/config.toml` の `crt-static` によるセットアップ不要のシングルバイナリ配布方針と衝突し、ビルドに `vcpkg`/`bindgen`(Clang/LLVM) が新たに必要になる上、safe Rust で得ていたメモリ安全性の保証も弱まるため不採用（2026-09-14 検討） |
-| calamine | .xls (BIFF) 読み取り。0.37 で zip 9系に統一され、zip の重複共存はない（zip 8系は RUSTSEC-2026-0367〜0369 の対象のため、直接依存も 9 に上げた）。quick-xml は直接依存・calamine とも 0.42 で、0.41 が残るのは wayland-scanner（Linux/Wayland 限定チェーンのため Windows ビルドでは未使用）だけ（`cargo tree -i quick-xml@0.41.0 --target all`、2026-10-21 確認）。かつて wayland-scanner 経由で残存していた quick-xml 0.39.4（RUSTSEC-2026-0194/0195 の対象）はツリーから消えており、`deny.toml` の ignore も不要になっている |
+| calamine | .xls (BIFF) 読み取り。0.38 以上が必要（RUSTSEC-2026-0436。短い末尾のディレクトリと DIFAT の鎖の 2 経路が直った）。ただし 0.38 にも次の経路が残る（advisory の対象外。calamine 単体の合成ファイルで確認し、アプリを通しては未実行。利用者向けの説明は `docs/KNOWN_LIMITATIONS.md`）。(1) `Sectors::get_chain` は FAT の鎖の循環を検査しないので、際限なくメモリを確保する。FAT の範囲外を指す鎖や、切り詰めたファイルではパニックする。(2) `Xls` は開く時点で全シートを密な配列にして保持するので、確保量はセル数ではなく、宣言された寸法とセルの間の距離で決まる。FAT の検証では防げない。どちらも、確保の失敗はパニックではなくプロセスの異常終了で、`catch_unwind` でも止まらない。上流の修正待ち（2026-11-06 判断）。0.37 で zip 9系に統一され、zip の重複共存はない（zip 8系は RUSTSEC-2026-0367〜0369 の対象のため、直接依存も 9 に上げた）。quick-xml は直接依存・calamine とも 0.42 で、0.41 が残るのは wayland-scanner（Linux/Wayland 限定チェーンのため Windows ビルドでは未使用）だけ（`cargo tree -i quick-xml@0.41.0 --target all`、2026-10-21 確認）。かつて wayland-scanner 経由で残存していた quick-xml 0.39.4（RUSTSEC-2026-0194/0195 の対象）はツリーから消えており、`deny.toml` の ignore も不要になっている |
 | pdf_oxide | PDF テキスト抽出（テキストベースのみ）。純Rust実装で、CID埋め込み日本語フォント（ToUnicode CMap欠落）も抽出可能。純Rustの代替クレート `oxidize-pdf` はより軽量だが同条件下で抽出時に文字欠落・誤変換が確認されたため不採用（2026-07-23）。同クレートの `search` モジュール（`TextSearcher`）による検索置き換えも検討したが、`extract_spans()` を空白連結したテキストへの `find_iter` にすぎず語の分断は解消しない。加えて `SearchResult` の `start_index`/`end_index` が指す連結後テキストは `pub(crate)`（`SearchPageIndex`）で公開されておらず、文脈付きハイライトと `full_value` を組み立てられないため不採用（2026-08-18）。将来 PDF プレビュー上の矩形ハイライトを実装する場合のみ `bbox`/`span_boxes` 目的で再評価する |
 | regex | 正規表現エンジン（DFA、ReDoSに強い）。後読み対応の `fancy-regex` はバックトラック型で ReDoS 耐性が低く不採用（2026-07-23 再確認） |
 | encoding_rs / chardetng | Shift-JIS/EUC-JP/UTF-16 デコード・エンコーディング自動推定 |
@@ -190,7 +190,7 @@ main.rs
 
 | クレート | バージョン | 所属 | 用途 |
 |---------|-----------|------|------|
-| `egui_kittest` | 0.36.2 | **`office_grep_gui` のみ** | UI テストハーネス。**egui とバージョン完全結合**（0.36.2 ↔ 0.36.2）。feature 未指定で使うこと — `wgpu` / `snapshot` / `eframe` を付けると wgpu 29・image・dify・eframe を引き込む。**`office_grep`（core）の dev-dependencies には絶対に入れない** — 入れると core のテストビルドだけが egui を引き、テストは全部通るのにクレート分割の効果だけが消える |
+| `egui_kittest` | 0.37.0 | **`office_grep_gui` のみ** | UI テストハーネス。**egui とバージョン完全結合**（0.37.0 ↔ 0.37.0）。feature 未指定で使うこと — `wgpu` / `snapshot` / `eframe` を付けると wgpu 29・image・dify・eframe を引き込む。**`office_grep`（core）の dev-dependencies には絶対に入れない** — 入れると core のテストビルドだけが egui を引き、テストは全部通るのにクレート分割の効果だけが消える |
 | `tempfile` | 3 | `office_grep` | 動的生成した一時ファイル・一時ディレクトリのテスト用（`docs/TESTING.md`「tempfile クレート」） |
 | `filetime` | 0.2 | `office_grep` | ファイルの更新日時（mtime）を明示的に設定するテスト用 |
 | `proptest` | 1 | `office_grep` | 性質テスト（`matcher::property_tests`）。`default-features = false, features = ["std"]` で、既定の `fork` / `timeout`（`rusty-fork`）は引き込まない。失敗した入力は `proptest-regressions/` に保存されるので git 管理に含める |
@@ -328,7 +328,8 @@ searcher.rs::search_file()
        → all_parsers() を線形スキャン → FileSearcher::extensions() で一致を探す
        一致した場合: parser.format() == Pdf なら patterns.pdf、それ以外は patterns.general を
                      FileSearcher::search_with_warnings() に渡す（既定は search() を呼んで警告なし。
-                     各パーサーの search_*_file() に委譲。PDF だけ警告を返す。DP-PDF-4・DP-PDF-5）
+                     各パーサーの search_*_file() に委譲。警告を返すのは PDF と ZIP 系の形式。
+                     DP-PDF-4・DP-PDF-5・DP-PARSER-16）
        ※ searcher.rs が使うのは dispatch_with_warnings()。dispatch() は警告を捨てるラッパー
        一致しなかった場合: binary_or_text_fallback()（patterns.general を使う）
          → head_looks_binary()（先頭512バイト。DP-PARSER-12）
@@ -360,12 +361,11 @@ search_xlsx(path)
   → zip::ZipArchive を開く（各パートは zip_util 経由で読む。パーサー側での
     by_name / by_index の直読みは無く、src/ で呼ぶのは zip_util.rs 自身だけ。
     S-2 / DP-PARSER-11）
-    ※ xl/sharedStrings.xml だけは read_zip_entry ではなく read_zip_entry_result を使う。
-      不在（Ok(None)）は「文字列セルなし xlsx」で正常なので空で続行し、存在した
-      うえでの失敗（Err）は共有文字列が欠けて検索ヒットが静かに漏れるため中断する。
-      Option ではこの2つを区別できない（None でスキップするか Err に変換するかは
-      呼び出し側の方針であって read_zip_entry の性質ではない。read_zip_entry を使う
-      xl/workbook.xml も None を Err にしている）
+    ※ 読めなかったパートは PartFailures が記録して警告にし、残りの検索を続ける。
+      xl/sharedStrings.xml・xl/styles.xml・xl/workbook.xml・xl/_rels/workbook.xml.rels だけは
+      read_zip_entry_result を使い、失敗（Err）でファイル全体を中断する。これらが
+      欠けると結果全体を信用できないため（DP-PARSER-16）。sharedStrings の不在
+      （Ok(None)）は「文字列セルなし xlsx」で正常なので空で続行する
   → xl/workbook.xml → シート名リスト取得
       [include_formulas=true のとき] <definedNames> → parse_defined_names() → ItemType::NamedRange
           （sheet_or_section: ローカル名ならその参照先シート名、ブック全体スコープなら "(ブック全体)"、location: 参照範囲文字列）
@@ -540,12 +540,14 @@ ZIP まわりの防御は **2つの独立した関数**が担う。片方は ZIP
 ```
 read_zip_entry_result(archive, name) -> Result<Option<String>, String>  ← ZIP エントリを読む
   → エントリが存在しない                       → Ok(None)
+  → エントリを開けない（ローカルヘッダー破損など） → Err
   → ヘッダー宣言の展開後サイズ > 50MB          → Err (S-2 の1段目)
   → take(50MB + 1) で読み、長さが 50MB 超      → Err (S-2 の2段目＝二重防御。zip 9 では到達しない)
   → 読めた場合のみ Ok(Some(String))（メモリ上）を返す
 
-read_zip_entry(archive, name) -> Option<String>   ← 上の薄いラッパー
-  → 失敗理由を区別しない呼び出し側向け（Err も不在も None に潰す）
+PartFailures::read(archive, name) -> Option<String>   ← 上を呼び、失敗を記録する
+  → 不在と失敗はどちらも None。失敗は into_warnings() でスキップ一覧の警告になる
+    （DP-PARSER-16）
 
 normalize_zip_path(rels_path, target) -> String   ← ZIP 内パス文字列を正規化する
   → ".." は components が空でないときだけ pop する (S-1)
@@ -560,7 +562,7 @@ normalize_zip_path(rels_path, target) -> String   ← ZIP 内パス文字列を�
 
 **シンボリックリンクの検査は無い（設計上の帰結であって漏れではない）。** ZIP エントリを
 ファイルシステムへ展開する処理が存在しないため、リンクを辿る経路自体が無い
-（`read_zip_entry` は `read_to_end` + `String::from_utf8` でメモリに読むだけ。**ZIP エントリ名を出力先パスに
+（`read_zip_entry_result` は `read_to_end` + `String::from_utf8` でメモリに読むだけ。**ZIP エントリ名を出力先パスに
 使ってファイルを作る処理はどこにも無い** ── `result.rs` の CSV 保存も `session.rs` の
 セッション保存も、出力先は利用者が選んだパスである。ここで数えているのは OfficeGrep
 自身のコードによる書き出しだけで、eframe の `persistence` フィーチャ（`Cargo.toml` で
@@ -635,7 +637,7 @@ eframe::App::update() 毎フレーム
 - **チャネル**: `mpsc::channel`。バックグラウンドは `tx.send()` を逐次呼び出し（Rayon 内から並列送信）。
 - **ポーリング**: `update()` 冒頭で `try_recv()` をノンブロッキングに呼ぶ。
 - **中断**: `cancel_flag: Arc<AtomicBool>` を `true` にセット。searcher は `Ordering::Relaxed` でポーリングしてリターン。中断後も取得済みの結果は `results` に保持される。
-- **タイムアウト**: `search_file_with_timeout()` が `run_with_bounded_timeout()`（ワーカースレッド + `recv_timeout`）で実装。タイムアウト時はスレッドを放棄（join しない）。放棄されたスレッドはプロセス全体で共有する `static LEAKED_TIMEOUT_THREAD_COUNT`（`AtomicUsize`）でカウントされ、`MAX_LEAKED_TIMEOUT_THREADS`（既定 64、仮値）に達している間は新規スレッドを生成せず呼び出し元スレッドで同期実行する（結果は失われないが、その呼び出しはタイムアウト保護を受けない）。カウンタの解放は spawn したスレッド内の `Drop` ガードで行うため、スレッドが実際に終了するまで枠は空かない。応答しないファイル I/O・外部クレート（`pdf_oxide`/`calamine`）の異常系が連続しても OS スレッドが際限なく増え続けないためのセーフティネット（詳細: `docs/KNOWN_LIMITATIONS.md`「タイムアウト時にスレッドが残留する可能性がある」）。
+- **タイムアウト**: `search_file_with_timeout()` が `run_with_bounded_timeout()`（ワーカースレッド + `recv_timeout`）で実装。タイムアウト時はスレッドを放棄（join しない）。放棄されたスレッドはプロセス全体で共有する `static LEAKED_TIMEOUT_THREAD_COUNT`（`AtomicUsize`）でカウントされ、`MAX_LEAKED_TIMEOUT_THREADS`（既定 64、仮値）に達している間は放棄可能スレッドを増やさず、使い捨てのスレッドで完了を待つ（結果は失われないが、その呼び出しはタイムアウト保護を受けない）。カウンタの解放は spawn したスレッド内の `Drop` ガードで行うため、スレッドが実際に終了するまで枠は空かない。応答しないファイル I/O・外部クレート（`pdf_oxide`/`calamine`）の異常系が連続しても OS スレッドが際限なく増え続けないためのセーフティネット（詳細: `docs/KNOWN_LIMITATIONS.md`「タイムアウト時にスレッドが残留する可能性がある」）。完了を待つ経路（上限到達時とタイムアウト 0）も `run_on_scoped_thread` で別スレッドにする（呼び出し元の優先度を引き継ぐ）。パニックが rayon へ伝わると検索スレッドごと終わり、残りのファイルが検索されない。`catch_unwind` で同じワーカーを使い続けないのは、パーサーのスレッドローカルが次のファイルに残るため（pdf_oxide の `load_object` は再帰の深さと解決中の参照をパニック時に戻さない）。それ以外の理由で `Done` の前に検索スレッドが終わったときは、`SearchController::poll` が切断を検知してエラーを表示し、検索を終える。
 - **`file_not_contains` の第2パス**: `search_file()` 内で主検索が非空のときのみ実行する。`;` 区切りの N パターンは `matcher::build_combined_pattern()` が `(?:pat1)|(?:pat2)|...` の形で 1 本の正規表現に結合し、`dispatch()` の再呼び出しは N によらず常に 1 回になる（旧実装はパターンごとに `dispatch()` を再呼び出しし、N パターン指定時は主検索+最大N回のパース呼び出しが発生していた）。結合にあたっては次の制約が効く。
   - 各パターンは個別に `matcher::build_pattern()` で検証してから結合するため、無効な正規表現に対するエラーメッセージの帰属（どのパターンが原因かの粒度）は変わらない
   - パターン長上限（`docs/SECURITY.md` S-4、1000文字）は「パターン1本ごと」にのみ適用し、結合後の文字列には再適用しない（N パターンで人為的に超過させないため）
@@ -679,11 +681,11 @@ eframe::App::ui(ui, frame)  [app.rs]  ※ egui 0.34: update→ui に移行
        │      └─ results_toolbar::show()                [results_toolbar.rs]
        │           ├─ 検索中 running_row(): ProgressBar（塗りのみ、テキストは乗せない → DP-UI-4）
        │           │    + Label: 件数（N / M ファイル・K件ヒット）+ 処理中ファイル名（幅に余裕があるときだけ）
-       │           │    + Button: キャンセル (Esc)（右寄せの子 Ui を `UiBuilder::id` で id 固定。前の件数・処理中が出入りするため）
+       │           │    + Button: キャンセル (Esc)（右寄せの子 Ui を `UiBuilder::scope_id` で id 固定。前の件数・処理中が出入りするため）
        │           └─ 完了後 done_row()（左から）: [🔍 N ファイルに限定中｜解除（ドリルダウン中）]
        │                件数 / 「N ファイル · X.X 秒」/ 語別の「⚠ ヒットなし N 語」「✔ 全 N 語ヒット」
        │                （term_hits_note()）/ 形式別内訳バッジ（XLS 84 …。表示のみ）/ 「⚠ スキップ N 件」
-       │                （ボタンは `UiBuilder::id` で id 固定。前の形式バッジ・語別表示が幅で出入りするため。
+       │                （ボタンは `UiBuilder::scope_id` で id 固定。前の形式バッジ・語別表示が幅で出入りするため。
        │                `push_id` は子の自動 id に親のカウンタが混ざるので効かない）
        │                （ポップオーバー: 2タブ（⚠ エラー / 📁 対象外）。`show_skipped_list` は
        │                `ScrollArea::show_rows` + `egui::Grid` で行仮想化 → DP-UI-1。上限 SKIPPED_LIST_MAX_HEIGHT）
@@ -694,7 +696,7 @@ eframe::App::ui(ui, frame)  [app.rs]  ※ egui 0.34: update→ui に移行
        │                ボタンが大きくなり切り替えで揺れるので、置いた後に矩形の内側へ描き足す。外側は右寄せだが、この 1 組だけは
        │                `allocate_ui_with_layout` で左から右に置き、Tab の順を見た目に合わせる。ロールはラジオボタン。
        │                `view_toggle_marks_the_selected_side_without_relying_on_color` / `view_toggle_tab_order_follows_the_visual_order`）/
-       │                「この N ファイルで再検索」。右寄せの子 Ui ごと `UiBuilder::id` で id 固定（左の部品が幅で出入りしても
+       │                「この N ファイルで再検索」。右寄せの子 Ui ごと `UiBuilder::scope_id` で id 固定（左の部品が幅で出入りしても
        │                トグル・再検索のフォーカスが外れないため）。
        │                幅が足りないときの省略は純粋関数 `toolbar_plan`（`ToolbarWidths` は layout_no_wrap の実測）:
        │                形式バッジ → 語別表示 → 絞り込み欄を 110pt に縮める → 再検索をアイコン化の順。
@@ -712,7 +714,7 @@ eframe::App::ui(ui, frame)  [app.rs]  ※ egui 0.34: update→ui に移行
        │    ├─ 未検索/0件は中央にガイダンス表示（U-4）で早期 return
        │    ├─ 描く直前にも refresh_view_order() を呼び、`effective_view()` で表示を決める（DP-SORT-10）
        │    ├─ キー操作（↑↓・PageUp/PageDown・Home/End・Enter・Ctrl+C・Ctrl+E）の処理と `scroll_to_row` の指定（DP-UI-8）
-       │    └─ egui_table::Table（egui_table 0.10 仮想スクロール、ResultsDelegate。見出し行とヒット行は同じ行高 24）
+       │    └─ egui_table::Table（egui_table 0.11 仮想スクロール、ResultsDelegate。見出し行とヒット行は同じ行高 24）
        │         （セル・見出し行の中身は `with_stable_id` で結果の番号から作った明示 id の子 Ui に描く。egui_table の
        │         行・セルの Ui は `id_salt` なので、中の自動 id が表示範囲の先頭からの位置でずれ、Tab で寄せたセルの
        │         フォーカスがスクロールや詳細ペインの出入りで外れるため。同じ理由で、一覧の並べ替えボタンは列から、
@@ -793,7 +795,7 @@ eframe::App::ui(ui, frame)  [app.rs]  ※ egui 0.34: update→ui に移行
 **単位はズーム込みのポイントで、egui のズーム（Ctrl+=）に追従する**（ユーザー決定、2026-09-29）。
 どの倍率でも 700×420 ポイント＝結果テーブルの 1 行目を保証する代わりに、拡大するとウィンドウが
 広がり、倍率を戻しても縮めない（高倍率では画面外にはみ出しうる。承知のうえ）。
-`with_min_inner_size` が OS に渡す下限は生成時の倍率で固定される（egui-winit 0.36.2
+`with_min_inner_size` が OS に渡す下限は生成時の倍率で固定される（egui-winit 0.37.0
 `lib.rs` の `LogicalSize(zoom_factor * size)`）ため、そのままだと倍率 ≠ 1 で OS の下限と補正の
 目標がずれ、端のドラッグを補正が押し返し続ける（レビューで指摘・実画面で再現）。そこで
 `ctx.pixels_per_point()`（＝zoom × DPI の scale_factor）が前回送信時（初回は未送信扱い）と異なる
@@ -1111,10 +1113,10 @@ UI 再設計（2026-10）で、詳細設定をインラインで開閉する仕�
 
 #### DP-PARSER-11: **ZIP エントリの読み出しは `zip_util` に集約し、「不在」と「読み取り失敗」は `read_zip_entry_result()` で区別する**
 
-**結論**: パーサーが `by_name` / `by_index` で ZIP エントリを直接開くことはしない（`src/` でこれらを呼ぶのは `zip_util.rs` 自身だけ）。以下は `zip` クレート経由で読む OOXML / ODF についての話で、`.xls` は calamine の BIFF リーダーが扱う別コンテナ（ZIP ではない）ため対象外。失敗理由を区別しない側は `read_zip_entry()`、「不在なら空で続行・失敗なら中断」を分けたい側は `read_zip_entry_result()`（`Ok(None)` / `Ok(Some)` / `Err`）を使う。S-2 の上限判定は両者の下にある1つの実装だけが持つ。
+**結論**: パーサーが `by_name` / `by_index` で ZIP エントリを直接開くことはしない（`src/` でこれらを呼ぶのは `zip_util.rs` 自身だけ）。以下は `zip` クレート経由で読む OOXML / ODF についての話で、`.xls` は calamine の BIFF リーダーが扱う別コンテナ（ZIP ではない）ため対象外。失敗を警告にして続行する側は `PartFailures::read()`（DP-PARSER-16）、「不在なら空で続行・失敗なら中断」を分けたい側は `read_zip_entry_result()`（`Ok(None)` / `Ok(Some)` / `Err`）を使う。S-2 の上限判定は両者の下にある1つの実装だけが持つ。
 **壊れ方**: `xlsx.rs` は `xl/sharedStrings.xml` だけ `by_name` で直読みしていた。`read_zip_entry()` が `Option<String>` しか返さず「不在」と「読み取り失敗」を区別できなかったためで、使い分けの必要そのものは正当だった。しかし直読みに伴って S-2 の防御も自前で持つことになり、`e.size()`（ヘッダー宣言値）の検査だけで実読み取り量の制限が落ちていた。宣言値は攻撃者が自由に書ける数値で、実際の deflate ストリーム長とは独立している。当時（zip 8.6）の `zip` クレートの deflate 経路は展開後サイズを一切バウンドしなかった。`compression.rs` の `Decompressor::new()` は deflate 分岐で `flate2::bufread::DeflateDecoder` を上限なしで生成し、`uncompressed_size` 引数には `allow(unused)` が付いている。`Crc32Reader` もバイト数を数えず、CRC 検証は全量を展開し終えた EOF 後にしか走らなかった。そのため、サイズを偽った 1 エントリで 50MB 上限を無制限に踏み越えられた。**zip 9 では `ZipArchive` 経由の読み取りが宣言値で打ち切られ（宣言値より大きく展開されるとライブラリが Err を返す）、2 段目は今の経路では到達しない多重防御になった**（2026-10-21、zip 9.0.4 のソースで確認。2 段目を発火させるテストはなく、`s2_forged_*` の 2 件はライブラリ側の Err でも合格する）。S-6（ファイルサイズ上限）は OS メタデータで判定するので、deflate の圧縮率上限 1032:1 を使えば 4MB のファイルが 4GB に展開され、この防御も素通りする。
-**トレードオフ**: 上限超過を「黙って切り詰めて成功扱い」にせず `Err` にした。切り詰めた結果を正常な結果として流すと検索ヒットが静かに漏れる ── これは `xlsx.rs` が直読みしてまで避けようとしていたものそのもの。副作用として `read_zip_entry()` も、宣言値を偽ったエントリに対して「切り詰めた `Some`」ではなく `None` を返すようになる。正常な ZIP では到達しない経路なので well-formed なファイルの挙動は変わらない。実読み取りは `take(50MB + 1)`。ちょうど `50MB` にすると「上限ちょうどの正当なエントリ」と「切り詰められた巨大エントリ」が区別できない。
-**回帰テスト**: `tests/integration/security.rs` の `s2_*`。上限判定そのものは `read_zip_entry_result_with_limit()` に 64 バイトを渡す高速テスト（常時実行）で、xlsx 経路が実際にその防御を通っているかは実寸 50MB のフィクスチャを `search_xlsx_file` に通すテストで見る（常時実行する。`#[ignore]` にしない理由は `docs/TESTING.md` の S-2）。
+**トレードオフ**: 上限超過を「黙って切り詰めて成功扱い」にせず `Err` にした。切り詰めた結果を正常な結果として流すと検索ヒットが静かに漏れる ── これは `xlsx.rs` が直読みしてまで避けようとしていたものそのもの。正常な ZIP では到達しない経路なので well-formed なファイルの挙動は変わらない。実読み取りは `take(50MB + 1)`。ちょうど `50MB` にすると「上限ちょうどの正当なエントリ」と「切り詰められた巨大エントリ」が区別できない。
+**回帰テスト**: `tests/integration/security.rs` の `s2_*`。上限判定そのものは `read_zip_entry_result_with_limit()` に 64 バイトを渡す高速テスト（常時実行）で、xlsx 経路が実際にその防御を通っているかは実寸 50MB のフィクスチャを `search_xlsx_file` に通すテストで見る（常時実行する。`#[ignore]` にしない理由は `docs/TESTING.md` の S-2）。上限を超えたパートの通知のテストは DP-PARSER-16。
 
 #### DP-PARSER-12: **`BINARY_EXTS` は「開かずに済ませる」ための表で、正しさは中身の NUL 判定が担う**（`searcher.rs::BINARY_EXTS` / `searcher.rs::enumerate_target_files` のサイズ判定 / `parser_registry.rs::head_looks_binary` / `binary_or_text_fallback`）
 
@@ -1146,6 +1148,19 @@ ods は `<text:p>` の表示文字列を読むため、この項目の対象外�
 **壊れ方**: 2 つ目以降の一致は、正規化後のテキスト全体に `Regex::find_at` を位置をずらして当てて探す。残りの部分文字列を切り出して `find` すると、`\b` や `^` が切り出し位置を先頭とみなして誤判定する。位置は正規化前後の対応表（`char_map`）で元テキストに戻す。戻さないと、半角カナの濁点のように正規化で文字数が変わるテキストで、印が別の文字にずれる。
 **トレードオフ**: 1 ページを 1 本の文字列として照合する PDF（DP-PDF-1）では、ある結果の抜粋に、別の行として別の結果になっている一致の印も入りうる。全文（詳細ペイン）の印は範囲で切らずに全部付ける別の関数（`mark_all_matches`。DP-UI-7）。2 つ目以降の一致を探す `find_at` は、範囲の中に一致が無いと範囲の端を越えてテキストの末尾まで走査する。テキストを範囲の端で切って探すと末尾の `\b` / `$` の判定が変わるので、正しさを優先した。1 回の呼び出しは元々正規化などでテキスト長に比例するため計算量の次数は変わらないが、PDF のページ単位の照合では一致ごとに 1 回ぶんの走査が増える（未計測）。正規化のまとまり（`㍻` → `平成`、`à` + U+0301。DP-SEARCH-1「正規化の単位」）の途中で一致が終わると、印はまとまりの終わりまで広げる（`matcher::orig_end_of` / `end_map`）。2026-10-20 より前は終端がまとまりの先頭に戻り、印が空（`\x01\x02`）や短くなっていた。前の印がまとまりの終わりまで広がった結果、同じまとまりの中の 2 つ目以降の一致がその印に含まれる場合は、印を付けない（回帰テスト: `matcher::property_tests::highlighted_mark_alone_matches_the_term`、`matcher::tests::highlight_match_extends_the_mark_to_the_end_of_a_normalization_cluster` / `mark_all_matches_extends_marks_to_the_end_of_a_normalization_cluster` / `matches_inside_an_already_marked_cluster_get_no_extra_mark`）。
 **回帰テスト**: `matcher::tests` の `highlight_match_marks_every_match_inside_the_excerpt` / `highlight_match_keeps_the_leading_ellipsis_with_several_marks` / `highlight_match_elides_a_long_later_match_on_its_own` / `highlight_match_does_not_mark_matches_outside_or_across_the_excerpt_end` / `highlight_match_marks_each_keyword_of_a_combined_pattern` / `highlight_match_marks_later_matches_with_original_width_characters` / `highlight_match_maps_later_matches_back_when_normalization_shortens_the_text` / `highlight_match_does_not_mark_zero_width_matches_after_the_first`。
+
+#### DP-PARSER-16: **読めなかったパートは警告としてスキップ一覧に載せ、読めた部分の検索は続ける**（`zip_util.rs::PartFailures`）
+
+**結論**: OOXML / ODF のパートは `PartFailures::read()` で読む。読み取りに失敗したパート（S-2 の上限超過、不正な UTF-8 など）は記録し、そのパートだけを飛ばして検索を続け、最後に `into_warnings()` で警告にする。警告はファイルにつき 1 件で、同じパートは 1 回だけ、先頭 5 パートと残りの件数を示す。経路は DP-PDF-4 の警告と同じで、ヒットの有無にかかわらず出る。
+**例外**: 失敗するとファイル全体の結果を信用できないパートは `read_zip_entry_result()` で読み、ファイル全体を `Err` にする。xlsx の `xl/sharedStrings.xml`・`xl/styles.xml`・`xl/workbook.xml`・`xl/_rels/workbook.xml.rels` と、ODF の `content.xml` が該当する。`xl/styles.xml` が欠けると全セルの日付と取り消し線の判定が効かず、通し番号での誤ヒット、日付での取りこぼし、除外したはずのセルのヒットが出る。ODF の `styles.xml` は用途で分かれる。`skip_strikethrough` のときは同じ理由で `Err`、それ以外は失うのが ODP のマスターの内容だけなので警告にする（odt / ods では内容を失わなくても警告が出る。壊れたファイルでだけ起きるので許容した）。
+**壊れ方**: 以前は `read_zip_entry()` が失敗を `None` に潰し、シート・本文・スライドなどを通知なしで読み飛ばしていた。上限超のシートを含む xlsx は、ヒットする語があっても「ヒット 0 件・スキップ 0 件」で完了した（実測: 52MB のシート、ファイルは約 7MB、8ms。宣言サイズの検査で展開前に弾くので速い）。`xl/workbook.xml` と ODF の `content.xml` は通知されたが、上限超過でも理由が「見つかりません」になっていた。
+**トレードオフ**: ファイル全体を `Err` にすれば変更は小さいが、大きなシートが 1 枚あるだけで他のシートのヒットも失う。PDF の読めないページ（DP-PDF-4）と同じく、読めた部分の結果を残して理由を出す方を選んだ。そのため、結果とスキップ一覧の両方に同じファイルが出ることがある。
+**不在と失敗の区別**: `read_zip_entry_result_with_limit()` が `Ok(None)` にするのは `ZipError::FileNotFound` だけで、ローカルヘッダーの破損などは `Err` にする。`zip_names()` はエントリを開かず中央ディレクトリから列挙する。開いて列挙すると、壊れたエントリが読みに行く前に一覧から消えるため。
+**誤警告の防止**: rels の Target は部分一致で判定しているので、`flowchart.png` や `chart_logo.png` のような画像も読みに行き、以前は黙って `None` になっていた。警告を出すと正常なファイルが載るので、chart・drawing・comment の判定は `.xml` で終わる Target に絞った。`vmlDrawing*.vml` も読まなくなる（抽出するのは DrawingML の要素なので、検索結果は変わらない見込み。実ファイルでは未確認）。
+**シートへの参照**: シートのパスは `normalize_zip_path()` で解決する（S-1 / S-5 と同じ経路）。以前は `xl/` を前置していたので、絶対パスの Target（`/xl/worksheets/sheet1.xml`。openpyxl 3.1.5 が書く形式。`worksheet.py` の `_path`）が `xl/xl/worksheets/sheet1.xml` になり、全シートが無通知で検索されなかった。シートの中身に辿り着けない場合（r:id が rels に無い、Target が `xl/` の外、指すパートが ZIP に無い）は `PartFailures::record()` で通知する。シートは本体なので不在も通知する。外部コーパスの 13 ファイルでは警告は出なかった。
+**再発防止**: `read_zip_entry()` は削除した。失敗を潰す読み取り関数が無いので、新しいパーサーでも `PartFailures` か `Result` を扱うことになる。`read_doc_props()` も `PartFailures` を受け取る。
+**回帰テスト**: `tests/integration/security.rs` の `s2_oversized_*` ほか。宣言サイズだけを上限超にした手組みの ZIP を `start_search` に通し、本物の `MAX_ENTRY_BYTES` で、パーサーからスキップ一覧までを見る（`s2_real_oversized_sheet_is_reported` だけは偽装なしの実寸）。全パートの呼び出し箇所をテストで見てはおらず、`read_zip_entry()` が無いことで守っている。
+**残る限界**: (1) UTF-16 の XML パートは読めず「不正な UTF-8」と表示される（中身が不正なわけではないが、検索できていないのは事実）。(2) pptx のノートの rels を読めないと、ファイル名の番号でスライドを推定するので、`exclude_hidden` のときに非表示スライドのノートがヒットすることがある（警告は出る）。(3) シート以外の不在のパートは通知しない（rels が指すコメントやグラフが ZIP に無い場合など）。(4) シートの Target は ZIP のエントリ名とバイト単位で照合する。URL エンコード（`sheet%201.xml`）や大文字小文字の違いは OPC では同じパートを指しうるが、検索できず警告になる（頻度は未確認）。
 
 ### 非同期処理・スレッド
 
@@ -1185,7 +1200,7 @@ ods は `<text:p>` の表示文字列を読むため、この項目の対象外�
 
 `resolve_extraction_result` はスキャン PDF 判定（`is_scan_pdf`）と部分失敗の優先順位を決める: 成功ページに文字が無く、かつ失敗ページがある場合は「スキャンPDF（テキスト未検出）」ではなく抽出失敗理由を返す（破損ページを画像 PDF と誤診断しない）。失敗ページがあっても成功ページに文字があれば通常どおり検索し、失敗したページ番号を警告としてスキップ一覧（「エラー」タブ）に載せる（2026-10-13。以前は上位へ伝わらなかった）。
 
-**警告の経路**: ページ番号はページごとの抽出のクロージャが記録し（`assemble_pages_text` の戻り値は変えていない）、`partial_failure_warning` が文にする（6 ページ以上は先頭 5 ページと残りの数）。`search_pdf_file_with_warnings` → `FileSearcher::search_with_warnings`（既定の実装は警告なしで、PDF だけが上書きする。ほかのパーサーは変更不要）→ `parser_registry::dispatch_with_warnings` → `searcher::search_file`（`Ok((results, warnings))`）→ `process_files` が結果を送ったあと `send_file_warnings` で `SearchMsg::Skipped` にする。**警告はヒットの有無にかかわらず送る**（探している語が読めなかったページにあるかもしれないので、0 件のときこそ必要）。`file_not_contains` でファイルごと除外したときは警告も出さない。`dispatch`・`search_pdf_file` は警告を捨てる薄いラッパーとして残す（テストと `file_not_contains` の第 2 パス用）。スキップ一覧に載るので、同じファイルが結果と「エラー」タブの両方に出ることがある。
+**警告の経路**: ページ番号はページごとの抽出のクロージャが記録し（`assemble_pages_text` の戻り値は変えていない）、`partial_failure_warning` が文にする（6 ページ以上は先頭 5 ページと残りの数）。`search_pdf_file_with_warnings` → `FileSearcher::search_with_warnings`（既定の実装は警告なしで、PDF と ZIP 系の形式が上書きする。DP-PARSER-16）→ `parser_registry::dispatch_with_warnings` → `searcher::search_file`（`Ok((results, warnings))`）→ `process_files` が結果を送ったあと `send_file_warnings` で `SearchMsg::Skipped` にする。**警告はヒットの有無にかかわらず送る**（探している語が読めなかったページにあるかもしれないので、0 件のときこそ必要）。`file_not_contains` でファイルごと除外したときは警告も出さない。`dispatch`・`search_pdf_file` は警告を捨てる薄いラッパーとして残す（テストと `file_not_contains` の第 2 パス用）。スキップ一覧に載るので、同じファイルが結果と「エラー」タブの両方に出ることがある。
 **未検証の限界**: (1) 通知されるのは pdf_oxide がそのページで `Err` を返したときだけ。内容ストリームが壊れた（不正な FlateDecode）ページと、存在しないオブジェクトを `/Contents` で参照するページを合成して試したところ、どちらも `Err` ではなく空文字列を返した（2026-10-13、pdf_oxide 0.3.77）。このように空として返るページは、文字の無いページと区別できず通知されない。(2) 上の理由で一部のページだけが `Err` になる PDF を作れず、PDF の上書き（`search_with_warnings`）から検索ループまでの配線は端から端までのテストで守っていない。単体テストは `partial_failure_warning_*`（文）と `searcher::tests::file_warnings_are_sent_to_the_skipped_list_with_the_relative_path`（送信）。
 
 #### DP-PDF-5: **「照合するパターン」は `parser_registry::PatternSet` に一本化し、PDF fuzzy 変換は呼び出し側（`compile_patterns`）が行う**（解消済み、2026-09-19）
@@ -1419,7 +1434,7 @@ egui 非依存の純粋関数・変換関数を集約するモジュール。`ca
 
 **トレードオフ**: `theme.rs` の WCAG テストは従来「文字色 × 塗り色」の組しか検証しておらず、「文字色 × トラック背景色」の組が未検証だった（テストの穴）。同じ文字に 2 つの下地（トラック / 塗り）が同時に乗る複合ウィジェットは、単一の不透明文字色では両方に対して AA (4.5:1) を満たせないことがある — 本件のダークでは、トラック側で 4.5:1 を得るには文字が `gray(120)` より明るい必要があり、塗り側で 4.5:1 を得るには `gray(50)` より暗い必要があり、両立不可能だった。色の調整では解けず、テキストを単一の下地（`panel_fill`）だけに乗る位置へ分離する構造的な変更が必要だった。
 
-**回帰テスト**: `theme.rs::tests::progress_bar_fill_distinguishable_from_track`（塗り色とトラック色の非テキストコントラスト、WCAG 1.4.11 の 3:1。色の**値**のみを検証し、`.text()` を使っていないこと自体は保証しない）と、`app.rs::tests::progress_count_label_has_the_plain_label_role_not_progress_indicator`（件数テキストのアクセシブルロールが `Label` であることを固定し、`.text()` への逆行を検出する。egui `progress_bar.rs` は `.text()` 使用時に `WidgetType::ProgressIndicator` を割り当てるためロールで区別できる）の2本。
+**回帰テスト**: `theme.rs::tests::progress_bar_fill_distinguishable_from_track`（塗り色とトラック色の非テキストコントラスト、WCAG 1.4.11 の 3:1。色の**値**のみを検証し、`.text()` を使っていないこと自体は保証しない）と、`app.rs::tests::progress_count_label_has_the_plain_label_role_not_progress_indicator`（件数テキストのアクセシブルロールが `Label` であることを固定し、`.text()` への逆行を検出する。egui `progress_bar.rs` は `.text()` 使用時に `Role::ProgressIndicator` を割り当てるためロールで区別できる）の2本。
 
 #### DP-UI-5: **クリックの意味は「1 クリック＝アプリ内の操作、ダブルクリック＝別のアプリで開く」に揃え、下線とカーソルをそれに合わせる**（`results_view.rs`: `ResultsDelegate::paint_hit_row` / `open_on_row_double_click` / `file_header_ui` / `file_name_link` / `folder_link` / `location_cell`）
 
@@ -1499,3 +1514,24 @@ egui_table は固定列（sticky）の領域でも `row_ui` / `header_cell_ui` �
 
 **ラベル選択の落とし穴**: egui の選択可能ラベルは 1 回のクリックで**幅 0 の選択**を作り（`selection = Some`）、範囲が空なら**ラベル全体**をコピーする（`selected_text` の `copy_everything`）。`has_selection()` は範囲の長さを見ないので、該当箇所の文字をクリックして行を選んだ直後の Ctrl+C は、場所ではなく該当箇所の全文をコピーする（egui の既定どおり。利用者向けの説明は `docs/KNOWN_LIMITATIONS.md`）。キーで選択を動かしたときは `clear_selection()` でラベルの選択を解除し、以後の Ctrl+C を場所にする（残すと、前に選んだ行の該当箇所の全文がコピーされる）。余白・場所のクリックはラベルの選択を解除する（egui の `clicked_something_else`）。`has_selection()` は前フレームの状態を反映するので、選択中のラベルがスクロールで画面外に出た直後の 1 フレームは、Ctrl+C が何もコピーしないことがある。
 
+
+#### DP-UI-9: **eframe / egui の `clipboard` と `monochrome_emoji_fonts` は feature で明示する**
+
+**結論**: `eframe` は `default-features = false` で使うので、egui 0.37 で既定側へ移った機能を明示する。`clipboard`（eframe）が無いと `copy_text` が OS のクリップボードへ届かず、`monochrome_emoji_fonts`（egui）が無いと 📁 🔍 ☰ などが □ になる。
+**壊れ方**: どちらもビルドは通り、本番では黙って機能が落ちる。クリップボードは kittest の範囲外で（テストは `OutputCommand::CopyText` までしか見ない）、`cargo test` が通っても実機のコピーだけが壊れる。egui 0.36 では eframe が `egui-winit/clipboard` を常に有効にしていた。絵文字は `theme.rs` の字形テストと kittest の `MissingGlyphPolicy::Panic` が検出する。
+**トレードオフ**: `system_fonts`（OS の絵文字フォント）も選べるが、見た目が 0.36 から変わるので採らない。同梱の絵文字フォントは 0.36 でも入っていた。
+
+#### DP-UI-10: **`button_padding` と `interact_size.y` は egui 0.36 の値に固定する**
+
+egui 0.37 で既定が `(4, 1)` → `(8, 2)`、`18` → `20` に広がった。列の既定幅（`default_column_widths_fit_their_headers`）とツールバー・チップ行の最小ウィンドウでの収まりはこの寸法を前提に決めてあるので、`theme::configure_fonts_and_text_styles` で元の値に戻す。
+
+TextEdit の内側の余白は、0.36 ではウィジェット内の固定値 `(4, 2)` だったが、0.37 では `button_padding` から取る。固定したままだと欄が 2pt 低くなるので、`widgets.rs` の `TEXT_EDIT_MARGIN` で `(4, 2)` を明示する。回帰テストは `keyboard_page_down_moves_about_one_page_and_scrolls`（表の領域の高さが変わると 1 ページの行数が変わる）。
+
+角丸（`corner_radius`）とダークテーマのボタンと入力欄の文字の色（`weak_bg_fill`・`fg_stroke`）の既定の変更は寸法に影響しないので、固定せず egui の新しい既定に従う。
+
+#### DP-UI-11: **`row_ui` はクリップを表の本体の見える範囲に戻す**
+
+**結論**: egui_table 0.11 は本体のクリップを「見える範囲 ∩ 列幅の合計」に狭めた。`results_view.rs` の行の背景・「N 件」の右寄せ・スクロールバーの除外帯（DP-UI-6）は `ui.clip_rect()` を見える範囲として使うので、`row_ui` の先頭で `ui.set_clip_rect(body_viewport)` して元の意味に戻す。`body_viewport` は `Table::show` の直前に残りの領域から見出し行の高さを引いて求める。
+**壊れ方**: 戻さないと、列幅の合計より右が行として扱われない。行の帯と「N 件」が列の右端で切れ、右側の余白をクリックしても選択やダブルクリックが効かない。
+**トレードオフ**: 戻すのは行の `Ui` だけで、セルはそれを継いでからセルの矩形に縮めるので、セルの外へははみ出さない。0.11 がクリップを狭めた理由である、端を越えたスクロール（ラバーバンド）中の隙間には、行の帯が描かれることがある（Windows のホイールでは起きず、タッチのドラッグだけ）。
+**回帰テスト**: `double_click_on_a_column_border_does_not_open_the_file`、`focused_group_header_file_name_keeps_focus_when_the_folder_name_toggles`。

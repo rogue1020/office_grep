@@ -14,6 +14,16 @@ pub fn search_odp_file(
     criteria: &SearchCriteria,
     pattern: &Regex,
 ) -> Result<Vec<MatchResult>, String> {
+    search_odp_file_with_warnings(path, criteria, pattern).map(|(results, _)| results)
+}
+
+/// [`search_odp_file`] と同じ検索に加え、読めなかったパートの警告を返す
+/// （`ARCHITECTURE.md` DP-PARSER-16）。
+pub fn search_odp_file_with_warnings(
+    path: &Path,
+    criteria: &SearchCriteria,
+    pattern: &Regex,
+) -> Result<(Vec<MatchResult>, Vec<String>), String> {
     super::search_odf_file("ODP", path, criteria, |content, styles, strike| {
         let mut results = parse_odp_xml(content, criteria, pattern, strike);
         // マスタースライド（styles.xml の office:master-styles > draw:master-page）
@@ -403,6 +413,14 @@ impl crate::parser_registry::FileSearcher for OdpParser {
         pattern: &regex::Regex,
     ) -> Result<Vec<crate::result::MatchResult>, String> {
         search_odp_file(path, criteria, pattern)
+    }
+    fn search_with_warnings(
+        &self,
+        path: &std::path::Path,
+        criteria: &crate::criteria::SearchCriteria,
+        pattern: &regex::Regex,
+    ) -> Result<(Vec<crate::result::MatchResult>, Vec<String>), String> {
+        search_odp_file_with_warnings(path, criteria, pattern)
     }
 }
 

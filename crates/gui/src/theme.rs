@@ -53,6 +53,10 @@ pub fn configure_fonts_and_text_styles(ctx: &egui::Context) {
             (Monospace, egui::FontId::monospace(13.0)),
         ]
         .into();
+        // egui 0.37 で既定が (8, 2) / 20 に広がった。列幅と最小ウィンドウの収まりは
+        // この寸法で決めてあるので、0.36 までの値に固定する。
+        style.spacing.button_padding = egui::vec2(4.0, 1.0);
+        style.spacing.interact_size.y = 18.0;
     });
 }
 

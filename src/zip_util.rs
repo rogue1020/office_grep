@@ -13,25 +13,74 @@ pub(crate) fn resolve_ref(e: &BytesRef) -> Option<String> {
 /// S-2: ZIP エントリの最大展開サイズ（50 MB）
 pub const MAX_ENTRY_BYTES: u64 = 50 * 1024 * 1024;
 
-/// ZIP エントリを文字列として読み込む。
-/// エントリが存在しない場合、読み取りに失敗した場合、展開後サイズが上限を
-/// 超える場合はいずれも None を返す（理由を区別したい呼び出し側は
-/// [`read_zip_entry_result`] を使う）。
-pub fn read_zip_entry(zf: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Option<String> {
-    read_zip_entry_result(zf, name).ok().flatten()
+/// 警告に名前を出すパートの数。超えたぶんは件数だけ示す
+const MAX_REPORTED_PART_FAILURES: usize = 5;
+
+/// 読めなかったパートの記録。失敗してもファイルの検索を続けられるパートを
+/// [`PartFailures::read`] で読み、最後に [`PartFailures::into_warnings`] で
+/// スキップ一覧に載せる警告にする（`ARCHITECTURE.md` DP-PARSER-16）。
+///
+/// 失敗を `None` に潰す読み取り関数を置かないのは、S-2 の上限を超えたシートが
+/// 通知なしで読み飛ばされ、ヒットが静かに漏れていたため。
+#[derive(Default)]
+pub struct PartFailures {
+    /// パート名 → 理由。同じパートを複数回読んでも 1 件にまとまり、並びも固定される
+    by_part: std::collections::BTreeMap<String, String>,
 }
 
-/// [`read_zip_entry`] の、失敗理由を区別する版。
+impl PartFailures {
+    /// パートを読む。不在と読み取り失敗はどちらも `None` で、失敗だけを記録する。
+    pub fn read(&mut self, zf: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Option<String> {
+        match read_zip_entry_result(zf, name) {
+            Ok(xml) => xml,
+            Err(reason) => {
+                self.by_part.insert(name.to_string(), reason);
+                None
+            }
+        }
+    }
+
+    /// 読み取り以外で分かった失敗を記録する（パートの参照先が無いなど）。
+    pub fn record(&mut self, key: &str, reason: String) {
+        self.by_part.insert(key.to_string(), reason);
+    }
+
+    /// スキップ一覧に載せる警告にする。失敗がなければ空で、あれば 1 件にまとめる
+    /// （パートを大量に持つ細工されたファイルが、一覧を埋めないようにする）。
+    pub fn into_warnings(self) -> Vec<String> {
+        if self.by_part.is_empty() {
+            return Vec::new();
+        }
+        let rest = self
+            .by_part
+            .len()
+            .saturating_sub(MAX_REPORTED_PART_FAILURES);
+        let mut reasons: Vec<String> = self
+            .by_part
+            .into_values()
+            .take(MAX_REPORTED_PART_FAILURES)
+            .collect();
+        if rest > 0 {
+            reasons.push(format!("ほか {rest} 件"));
+        }
+        vec![format!(
+            "ファイルの一部を読めませんでした（{}）。読めた部分だけを検索しました",
+            reasons.join("、")
+        )]
+    }
+}
+
+/// ZIP エントリを文字列として読み込む。
 ///
 /// - `Ok(None)`  … エントリが存在しない
 /// - `Ok(Some)`  … 読み取り成功
 /// - `Err(msg)`  … 存在したが読めなかった／展開サイズが上限を超えた
 ///
-/// 「不在」と「読み取り失敗」で処理を分けたいパートのために用意している。
-/// 例えば `xl/sharedStrings.xml` は不在なら空で続行してよい（文字列セルの
-/// 無い xlsx では正常）が、存在したうえでの失敗は検索ヒットが静かに漏れる
-/// ため中断させたい。この使い分けのために ZIP を直接開くと S-2 の防御を
-/// 各パーサーが自前で持つことになり、実読み取り量の制限を落とす事故が
+/// 失敗するとファイル全体の結果を信用できないパートに使う。例えば
+/// `xl/sharedStrings.xml` は不在なら空で続行してよい（文字列セルの無い xlsx では
+/// 正常）が、存在したうえでの失敗は中断させたい。それ以外のパートは
+/// [`PartFailures::read`] で読む。この使い分けのために ZIP を直接開くと S-2 の
+/// 防御を各パーサーが自前で持つことになり、実読み取り量の制限を落とす事故が
 /// 起きる（実際に `xlsx.rs` で `take()` が落ちていた。2026-09-09 に解消）。
 pub fn read_zip_entry_result(
     zf: &mut zip::ZipArchive<std::fs::File>,
@@ -51,17 +100,21 @@ pub fn read_zip_entry_result_with_limit(
     name: &str,
     limit: u64,
 ) -> Result<Option<String>, String> {
+    // 不在だけを Ok(None) にする。ローカルヘッダーの破損などを不在と混同すると、
+    // そのパートが通知なしで読み飛ばされる
     let entry = match zf.by_name(name) {
         Ok(e) => e,
-        Err(_) => return Ok(None),
+        Err(zip::result::ZipError::FileNotFound) => return Ok(None),
+        Err(e) => return Err(format!("{} の読み取りに失敗: {}", name, e)),
     };
     // `Read::take` は self を消費するため、宣言値は先に控えておく
     let declared = entry.size();
     // S-2: ZIP bomb 対策 — ヘッダーが宣言する展開後サイズで足切りする
     if declared > limit {
         return Err(format!(
-            "{} がサイズ制限を超えています（ZIP bomb 対策）",
-            name
+            "{} がサイズ制限を超えています（展開後 {}MB まで。ZIP bomb 対策）",
+            name,
+            limit / (1024 * 1024)
         ));
     }
     // S-2: 二重防御 — 宣言値は攻撃者が自由に書ける数値で、実際の deflate
@@ -93,16 +146,17 @@ pub fn read_zip_entry_result_with_limit(
 }
 
 /// ZIP 内の全エントリ名を収集する
-pub fn zip_names(zf: &mut zip::ZipArchive<std::fs::File>) -> Vec<String> {
-    (0..zf.len())
-        .filter_map(|i| {
-            zf.by_index(i).ok().map(|e| {
-                // zip 9 の `name()` は復号できない名前でエラーを返す。その場合も
-                // 生のバイト列を lossy に変換して残し、列挙から落とさない。
-                e.name()
-                    .map(|n| n.into_owned())
-                    .unwrap_or_else(|_| String::from_utf8_lossy(e.name_raw()).into_owned())
-            })
+///
+/// エントリを開かず、中央ディレクトリの情報だけで列挙する。開いて列挙すると、
+/// ローカルヘッダーが壊れたエントリが一覧から消え、読み取りの失敗として通知できない。
+pub fn zip_names(zf: &zip::ZipArchive<std::fs::File>) -> Vec<String> {
+    zf.file_names()
+        .zip(zf.file_names_raw())
+        .map(|(name, raw)| {
+            // zip 9 は復号できない名前でエラーを返す。その場合も生のバイト列を
+            // lossy に変換して残し、列挙から落とさない。
+            name.map(|n| n.into_owned())
+                .unwrap_or_else(|_| String::from_utf8_lossy(raw).into_owned())
         })
         .collect()
 }
@@ -221,7 +275,10 @@ fn parse_app_props(xml: &str) -> Vec<(String, String)> {
 /// docProps/{core,custom,app}.xml をまとめて (フィールド名, 値) のリストにする。
 /// 3パートすべてが省略可能なため、存在するものだけを core → custom → app の順で連結する
 /// （並び順を固定しないと検索結果の行順がファイルごとにぶれる）。
-pub fn read_doc_props(zf: &mut zip::ZipArchive<std::fs::File>) -> Vec<(String, String)> {
+pub fn read_doc_props(
+    zf: &mut zip::ZipArchive<std::fs::File>,
+    failures: &mut PartFailures,
+) -> Vec<(String, String)> {
     type PropParser = fn(&str) -> Vec<(String, String)>;
     const PARTS: &[(&str, PropParser)] = &[
         ("docProps/core.xml", parse_core_props),
@@ -230,7 +287,7 @@ pub fn read_doc_props(zf: &mut zip::ZipArchive<std::fs::File>) -> Vec<(String, S
     ];
     let mut out = Vec::new();
     for (entry, parse) in PARTS {
-        if let Some(xml) = read_zip_entry(zf, entry) {
+        if let Some(xml) = failures.read(zf, entry) {
             out.extend(parse(&xml));
         }
     }

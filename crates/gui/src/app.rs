@@ -1710,7 +1710,7 @@ mod tests {
     /// CRITICAL回帰（詳細: `ARCHITECTURE.md` DP-UI-4）。件数テキストが **アクセシブル
     /// ロール `Label`** のノードとして存在することだけを固定する（描画位置そのものは
     /// 見ていない）。egui `progress_bar.rs` は `.text()` 使用時に
-    /// `WidgetInfo::labeled(WidgetType::ProgressIndicator, ...)` を発行しロールが
+    /// `WidgetInfo::labeled(Role::ProgressIndicator, ...)` を発行しロールが
     /// `ProgressIndicator` に変わるため、`.text()` へ戻すとこのロールでの検索が
     /// `None` になり検出できる。
     #[test]
@@ -2419,6 +2419,7 @@ b: 0 件"
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(-1500.0, 0.0),
             phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
             modifiers: Default::default(),
         });
         h.step();

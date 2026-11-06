@@ -223,6 +223,218 @@ mod tests {
         assert!(result.is_err());
     }
 
+    /// RUSTSEC-2026-0436: ディレクトリのセクタがファイル末尾で途切れた .xls を開いても、
+    /// パニックせずエラーを返す（calamine 0.37 は短い断片を固定位置で読んでパニックした）。
+    #[test]
+    fn search_xls_file_returns_error_on_truncated_directory_sector() {
+        const ENDOFCHAIN: u32 = 0xFFFF_FFFE;
+        const FATSECT: u32 = 0xFFFF_FFFD;
+        const FREESECT: u32 = 0xFFFF_FFFF;
+
+        // ヘッダー（512 バイト）。セクタ 0 が FAT、セクタ 1 がディレクトリ。
+        let mut bytes = vec![0u8; 512];
+        bytes[..8].copy_from_slice(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
+        bytes[26..28].copy_from_slice(&3u16.to_le_bytes()); // メジャーバージョン
+        bytes[28..30].copy_from_slice(&0xFFFEu16.to_le_bytes()); // バイト順
+        bytes[30..32].copy_from_slice(&9u16.to_le_bytes()); // セクタ 512 バイト
+        bytes[32..34].copy_from_slice(&6u16.to_le_bytes()); // ミニセクタ 64 バイト
+        bytes[44..48].copy_from_slice(&1u32.to_le_bytes()); // FAT のセクタ数
+        bytes[48..52].copy_from_slice(&1u32.to_le_bytes()); // ディレクトリの開始セクタ
+        bytes[60..64].copy_from_slice(&ENDOFCHAIN.to_le_bytes()); // ミニ FAT なし
+        bytes[68..72].copy_from_slice(&ENDOFCHAIN.to_le_bytes()); // DIFAT の続きなし
+        bytes[76..80].copy_from_slice(&0u32.to_le_bytes()); // DIFAT[0] = FAT はセクタ 0
+        for slot in bytes[80..512].chunks_mut(4) {
+            slot.copy_from_slice(&FREESECT.to_le_bytes());
+        }
+        // セクタ 0: FAT
+        for entry in [FATSECT, ENDOFCHAIN] {
+            bytes.extend_from_slice(&entry.to_le_bytes());
+        }
+        for _ in 2..128 {
+            bytes.extend_from_slice(&FREESECT.to_le_bytes());
+        }
+        // セクタ 1: ディレクトリ。1 エントリ（128 バイト）に満たず途切れている。
+        bytes.extend_from_slice(&[0u8; 100]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("truncated.xls");
+        std::fs::write(&path, bytes).unwrap();
+
+        let criteria = SearchCriteria {
+            ..Default::default()
+        };
+        let pattern = build_pattern("x", false, false, false).unwrap();
+        // エラーの種類まで見る（バイト列の組み立てを誤って手前で弾かれても通らないように）。
+        let err = super::search_xls_file(&path, &criteria, &pattern)
+            .expect_err("途切れたディレクトリはエラーになる");
+        assert!(err.contains("Empty Root"), "想定外のエラー: {err}");
+    }
+
+    /// CFB のヘッダー（512 バイト）。セクタは 512 バイトで、FAT は 1 セクタ。
+    fn cfb_header(dir_start: u32, difat_start: u32, first_fat: u32) -> Vec<u8> {
+        let mut bytes = vec![0u8; 512];
+        bytes[..8].copy_from_slice(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
+        bytes[26..28].copy_from_slice(&3u16.to_le_bytes()); // メジャーバージョン
+        bytes[28..30].copy_from_slice(&0xFFFEu16.to_le_bytes()); // バイト順
+        bytes[30..32].copy_from_slice(&9u16.to_le_bytes()); // セクタ 512 バイト
+        bytes[32..34].copy_from_slice(&6u16.to_le_bytes()); // ミニセクタ 64 バイト
+        bytes[44..48].copy_from_slice(&1u32.to_le_bytes()); // FAT のセクタ数
+        bytes[48..52].copy_from_slice(&dir_start.to_le_bytes());
+        bytes[60..64].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes()); // ミニ FAT なし
+        bytes[68..72].copy_from_slice(&difat_start.to_le_bytes());
+        for slot in bytes[76..512].chunks_mut(4) {
+            slot.copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // 未使用
+        }
+        bytes[76..80].copy_from_slice(&first_fat.to_le_bytes());
+        bytes
+    }
+
+    /// BIFF のレコード（種類 2 バイト・長さ 2 バイト・本体）。
+    fn biff_record(record_type: u16, data: &[u8]) -> Vec<u8> {
+        let mut record = record_type.to_le_bytes().to_vec();
+        record.extend_from_slice(&u16::try_from(data.len()).unwrap().to_le_bytes());
+        record.extend_from_slice(data);
+        record
+    }
+
+    /// コードページ 932 の BIFF5 ブック。シート名と A1 の LABEL の両方を `text` にする。
+    fn biff5_cp932_stream(text: &[u8]) -> Vec<u8> {
+        const CODEPAGE_932: u16 = 932;
+        let boundsheet = |sheet_pos: u32| {
+            let mut data = sheet_pos.to_le_bytes().to_vec();
+            data.extend_from_slice(&[0, 0, u8::try_from(text.len()).unwrap()]);
+            data.extend_from_slice(text);
+            biff_record(0x0085, &data)
+        };
+        let eof = biff_record(0x000A, &[]);
+
+        let mut stream = biff_record(0x0809, &[0, 5, 5, 0, 0, 0, 0, 0]); // BOF: ブック全体
+        stream.extend(biff_record(0x0042, &CODEPAGE_932.to_le_bytes()));
+        // 4096 バイト未満のストリームはミニストリームに置く決まりで、このファイルには
+        // ミニ FAT が無い。通常のセクタから読ませるため、未知のレコードで長さを稼ぐ。
+        stream.extend(biff_record(0x7777, &[0u8; 4200]));
+        // BOUNDSHEET はシートの BOF の位置を持つので、自分の長さを含めて計算する。
+        let sheet_pos = stream.len() + boundsheet(0).len() + eof.len();
+        stream.extend(boundsheet(u32::try_from(sheet_pos).unwrap()));
+        stream.extend_from_slice(&eof);
+
+        stream.extend(biff_record(0x0809, &[0, 5, 0x10, 0, 0, 0, 0, 0])); // BOF: シート
+        let mut label = vec![0u8; 6]; // 行 0・列 0・書式 0
+        label.extend_from_slice(&u16::try_from(text.len()).unwrap().to_le_bytes());
+        label.extend_from_slice(text);
+        stream.extend(biff_record(0x0204, &label));
+        stream.extend_from_slice(&eof);
+        stream
+    }
+
+    /// `stream` を 1 本だけ持つ CFB ファイル。
+    /// セクタ 0 が FAT、セクタ 1 がディレクトリ、セクタ 2 以降がストリーム。
+    fn cfb_with_one_stream(stream_name: &str, stream: &[u8]) -> Vec<u8> {
+        const ENDOFCHAIN: u32 = 0xFFFF_FFFE;
+        const FATSECT: u32 = 0xFFFF_FFFD;
+        const FREESECT: u32 = 0xFFFF_FFFF;
+
+        // calamine が読む欄（名前・開始セクタ・長さ）だけを書く。
+        let directory_entry = |name: &str, start: u32, len: u32| {
+            let mut entry = vec![0u8; 128];
+            let utf16: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            entry[..utf16.len()].copy_from_slice(&utf16);
+            entry[116..120].copy_from_slice(&start.to_le_bytes());
+            entry[120..124].copy_from_slice(&len.to_le_bytes());
+            entry
+        };
+
+        let stream_sectors = u32::try_from(stream.len().div_ceil(512)).unwrap();
+        assert!(stream_sectors + 2 <= 128, "FAT が 1 セクタに収まらない");
+        let mut bytes = cfb_header(1, ENDOFCHAIN, 0);
+        // セクタ 0: FAT
+        let mut fat = vec![FATSECT, ENDOFCHAIN];
+        fat.extend((1..stream_sectors).map(|i| i + 2)); // セクタ 2 → 3 → … の鎖
+        fat.push(ENDOFCHAIN);
+        fat.resize(128, FREESECT);
+        bytes.extend(fat.iter().flat_map(|entry| entry.to_le_bytes()));
+        // セクタ 1: ディレクトリ
+        bytes.extend(directory_entry("Root Entry", ENDOFCHAIN, 0));
+        bytes.extend(directory_entry(
+            stream_name,
+            2,
+            u32::try_from(stream.len()).unwrap(),
+        ));
+        bytes.resize(1536, 0);
+        // セクタ 2 以降: ストリーム
+        bytes.extend_from_slice(stream);
+        bytes.resize(1536 + stream_sectors as usize * 512, 0);
+        bytes
+    }
+
+    /// BIFF5 の文字列は、マルチバイトのコードページでも正しく復号されてヒットする。
+    /// calamine 0.37 はバイトの間に NUL を挟んで復号するので、`日本abc` はヒットしなかった。
+    /// セルは NUL が入ったままになり、シート名は NUL が除かれても 2 バイト文字が壊れる。
+    #[test]
+    fn search_xls_file_finds_cp932_sheet_name_and_cell_in_biff5_workbook() {
+        // cp932 の「日本abc」
+        const TEXT: &[u8] = &[0x93, 0xFA, 0x96, 0x7B, b'a', b'b', b'c'];
+        let bytes = cfb_with_one_stream("Book", &biff5_cp932_stream(TEXT));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("biff5_cp932.xls");
+        std::fs::write(&path, bytes).unwrap();
+
+        let criteria = SearchCriteria {
+            ..Default::default()
+        };
+        let pattern = build_pattern("日本abc", false, false, false).unwrap();
+        let results = super::search_xls_file(&path, &criteria, &pattern).unwrap();
+
+        let found: Vec<_> = results
+            .iter()
+            .map(|r| {
+                (
+                    r.item_type.clone(),
+                    r.sheet_or_section.as_str(),
+                    r.location.as_str(),
+                    r.full_value.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (ItemType::SheetName, "日本abc", "(シート名)", "日本abc"),
+                (ItemType::Cell, "日本abc", "A1", "日本abc"),
+            ]
+        );
+    }
+
+    /// RUSTSEC-2026-0436: DIFAT の鎖が循環する .xls を開いても、すぐにエラーを返す。
+    ///
+    /// calamine 0.37 は鎖を際限なくたどってメモリを確保し続けるので、このテストを 0.37 で
+    /// 実行してはならない（失敗では済まず、マシンのメモリを使い尽くす）。
+    #[test]
+    fn search_xls_file_returns_error_on_cyclic_difat_chain() {
+        // セクタ 0 が DIFAT の続きで、その末尾の「次のセクタ」が自分自身を指している。
+        // ヘッダーの DIFAT に FAT は無く（FREESECT）、ディレクトリまでは進めない。
+        let mut bytes = cfb_header(1, 0, 0xFFFF_FFFF);
+        bytes.extend_from_slice(&[0xFFu8; 508]);
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cyclic_difat.xls");
+        std::fs::write(&path, bytes).unwrap();
+
+        let criteria = SearchCriteria {
+            ..Default::default()
+        };
+        let pattern = build_pattern("x", false, false, false).unwrap();
+        let err = super::search_xls_file(&path, &criteria, &pattern)
+            .expect_err("循環する DIFAT はエラーになる");
+        // セクタ 0 はファイルの中にあるので、これは範囲外の読み取りではなく鎖の長さの上限で出る。
+        assert!(
+            err.contains("Sector 0 points past end of file"),
+            "想定外のエラー: {err}"
+        );
+    }
+
     #[test]
     fn col_num_to_letter_single() {
         assert_eq!(col_num_to_letter(0), "A");

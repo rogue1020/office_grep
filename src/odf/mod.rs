@@ -14,6 +14,7 @@ use zip::ZipArchive;
 use crate::criteria::SearchCriteria;
 use crate::matcher::{MATCH_CONTEXT_CHARS, highlight_match};
 use crate::result::{ItemType, MatchResult};
+use crate::zip_util::PartFailures;
 use regex::Regex;
 
 pub(super) use crate::xml_util::attr_str;
@@ -27,13 +28,22 @@ pub(super) fn search_odf_file(
     path: &Path,
     criteria: &SearchCriteria,
     parse: impl FnOnce(&str, &str, &HashSet<String>) -> Vec<MatchResult>,
-) -> Result<Vec<MatchResult>, String> {
+) -> Result<(Vec<MatchResult>, Vec<String>), String> {
     let file = std::fs::File::open(path).map_err(|e| format!("{kind} オープンエラー: {e}"))?;
     let mut zf = ZipArchive::new(file).map_err(|e| format!("{kind} ZIP エラー: {e}"))?;
 
-    let content_xml = crate::zip_util::read_zip_entry(&mut zf, "content.xml")
+    // content.xml は本体なので、読み取り失敗はファイル全体の Err にする
+    let content_xml = crate::zip_util::read_zip_entry_result(&mut zf, "content.xml")?
         .ok_or_else(|| format!("{kind} パースエラー: content.xml が見つかりません"))?;
-    let styles_xml = crate::zip_util::read_zip_entry(&mut zf, "styles.xml").unwrap_or_default();
+    let mut failures = PartFailures::default();
+    // 取り消し線を除外するときは全体の解釈に関わるので、読み取り失敗はファイル全体の
+    // Err にする。除外しないときに失うのは ODP のマスターの内容だけなので警告で続ける
+    let styles_xml = if criteria.skip_strikethrough {
+        crate::zip_util::read_zip_entry_result(&mut zf, "styles.xml")?
+    } else {
+        failures.read(&mut zf, "styles.xml")
+    }
+    .unwrap_or_default();
 
     let strike_styles = if criteria.skip_strikethrough {
         collect_strike_styles(&content_xml, &styles_xml)
@@ -53,7 +63,7 @@ pub(super) fn search_odf_file(
         r.file_path = abs_path.clone();
         r.file_name = basename.clone();
     }
-    Ok(results)
+    Ok((results, failures.into_warnings()))
 }
 
 /// 要素の `style-name` 属性値を返す（属性がなければ空文字列）。

@@ -73,7 +73,7 @@ pub(crate) fn show(ui: &mut Ui, state: &mut AppState) {
         let enabled = ui.is_enabled();
         // ロールは Label のまま、名前に文脈を入れる（見出し行の同名の文字と区別する）。
         let name = format!("{DETAIL_FILE_NAME_PREFIX}{fname}");
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, enabled, &name));
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, enabled, &name));
     });
 
     // ボタンはペインの下端に固定する。入れ子の下端パネルは上から下へ描くので、見た目も

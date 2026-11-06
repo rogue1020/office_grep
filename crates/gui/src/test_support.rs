@@ -186,7 +186,7 @@ pub fn click_at(h: &egui_kittest::Harness<'static, AppState>, pos: egui::Pos2) {
     }
 }
 
-/// 指定位置でのダブルクリック（kittest 0.36 の Node に double_click がないため）。
+/// 指定位置でのダブルクリック（kittest 0.37 の Node に double_click がないため）。
 ///
 /// kittest は `Harness::event` で積んだイベントを **1 つにつき 1 フレーム**で処理し、フレームごとに
 /// 時間（`step_dt`）が進むので、`event` を重ねても時間窓（0.3 秒）に収まらずダブルクリックにならない。
