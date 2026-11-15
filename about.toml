@@ -14,6 +14,7 @@ accepted = [
     "Zlib",
     "BSL-1.0",
     "BSD-3-Clause",
+    "BSD-2-Clause",
     "ISC",
     "OFL-1.1",
     "Ubuntu-font-1.0",
