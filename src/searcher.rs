@@ -392,10 +392,7 @@ fn enumerate_target_files(
             {
                 return false;
             }
-            if exclude_pats.iter().any(|p| p.matches(&name)) {
-                return false;
-            }
-            true
+            !exclude_pats.iter().any(|p| p.matches(&name))
         });
     }
 
