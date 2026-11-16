@@ -637,7 +637,7 @@ eframe::App::update() 毎フレーム
 - **チャネル**: `mpsc::channel`。バックグラウンドは `tx.send()` を逐次呼び出し（Rayon 内から並列送信）。
 - **ポーリング**: `update()` 冒頭で `try_recv()` をノンブロッキングに呼ぶ。
 - **中断**: `cancel_flag: Arc<AtomicBool>` を `true` にセット。searcher は `Ordering::Relaxed` でポーリングしてリターン。中断後も取得済みの結果は `results` に保持される。
-- **タイムアウト**: `search_file_with_timeout()` が `run_with_bounded_timeout()`（ワーカースレッド + `recv_timeout`）で実装。タイムアウト時はスレッドを放棄（join しない）。放棄されたスレッドはプロセス全体で共有する `static LEAKED_TIMEOUT_THREAD_COUNT`（`AtomicUsize`）でカウントされ、`MAX_LEAKED_TIMEOUT_THREADS`（既定 64、仮値）に達している間は放棄可能スレッドを増やさず、使い捨てのスレッドで完了を待つ（結果は失われないが、その呼び出しはタイムアウト保護を受けない）。カウンタの解放は spawn したスレッド内の `Drop` ガードで行うため、スレッドが実際に終了するまで枠は空かない。応答しないファイル I/O・外部クレート（`pdf_oxide`/`calamine`）の異常系が連続しても OS スレッドが際限なく増え続けないためのセーフティネット（詳細: `docs/KNOWN_LIMITATIONS.md`「タイムアウト時にスレッドが残留する可能性がある」）。完了を待つ経路（上限到達時とタイムアウト 0）も `run_on_scoped_thread` で別スレッドにする（呼び出し元の優先度を引き継ぐ）。パニックが rayon へ伝わると検索スレッドごと終わり、残りのファイルが検索されない。`catch_unwind` で同じワーカーを使い続けないのは、パーサーのスレッドローカルが次のファイルに残るため（pdf_oxide の `load_object` は再帰の深さと解決中の参照をパニック時に戻さない）。それ以外の理由で `Done` の前に検索スレッドが終わったときは、`SearchController::poll` が切断を検知してエラーを表示し、検索を終える。
+- **タイムアウト**: `search_file_with_timeout()` が `run_with_bounded_timeout()`（ワーカースレッド + `recv_timeout`）で実装。タイムアウト時はスレッドを放棄（join しない）。放棄されたスレッドはプロセス全体で共有する `static LEAKED_TIMEOUT_THREAD_COUNT`（`AtomicUsize`）でカウントされ、`MAX_LEAKED_TIMEOUT_THREADS`（既定 64、仮値）に達している間は放棄可能スレッドを増やさず、使い捨てのスレッドで完了を待つ（結果は失われないが、その呼び出しはタイムアウト保護を受けない）。カウンタの解放は spawn したスレッド内の `Drop` ガード（`std::mem::DropGuard`）で行うため、スレッドが実際に終了するまで枠は空かない。応答しないファイル I/O・外部クレート（`pdf_oxide`/`calamine`）の異常系が連続しても OS スレッドが際限なく増え続けないためのセーフティネット（詳細: `docs/KNOWN_LIMITATIONS.md`「タイムアウト時にスレッドが残留する可能性がある」）。完了を待つ経路（上限到達時とタイムアウト 0）も `run_on_scoped_thread` で別スレッドにする（呼び出し元の優先度を引き継ぐ）。パニックが rayon へ伝わると検索スレッドごと終わり、残りのファイルが検索されない。`catch_unwind` で同じワーカーを使い続けないのは、パーサーのスレッドローカルが次のファイルに残るため（pdf_oxide の `load_object` は再帰の深さと解決中の参照をパニック時に戻さない）。それ以外の理由で `Done` の前に検索スレッドが終わったときは、`SearchController::poll` が切断を検知してエラーを表示し、検索を終える。
 - **`file_not_contains` の第2パス**: `search_file()` 内で主検索が非空のときのみ実行する。`;` 区切りの N パターンは `matcher::build_combined_pattern()` が `(?:pat1)|(?:pat2)|...` の形で 1 本の正規表現に結合し、`dispatch()` の再呼び出しは N によらず常に 1 回になる（旧実装はパターンごとに `dispatch()` を再呼び出しし、N パターン指定時は主検索+最大N回のパース呼び出しが発生していた）。結合にあたっては次の制約が効く。
   - 各パターンは個別に `matcher::build_pattern()` で検証してから結合するため、無効な正規表現に対するエラーメッセージの帰属（どのパターンが原因かの粒度）は変わらない
   - パターン長上限（`docs/SECURITY.md` S-4、1000文字）は「パターン1本ごと」にのみ適用し、結合後の文字列には再適用しない（N パターンで人為的に超過させないため）
@@ -1543,3 +1543,9 @@ TextEdit の内側の余白は、0.36 ではウィジェット内の固定値 `(
 **トレードオフ**: フォントの設定はテーマ共通なので、ダークテーマの日本語も太くなり、Ubuntu-Light より重く見える。
 **太さを変えるとき**: 文字送りは太さで変わりうる（HVAR あり）。wght 100 → 400 で GUI のソースに現れる字の幅は変わらないことを確認済みだが、ベトナム語のラテン文字など文書側の一部の字は変わる。行の高さは変わらない（MVAR なし）。
 **回帰テスト**: `japanese_font_is_drawn_heavier_than_the_thin_default_weight`。
+
+### ビルド・依存管理
+
+#### DP-BUILD-1: **依存クールダウンは 7 日（`.cargo/config.toml` の `registry.global-min-publish-age`）**
+
+公開から 7 日未満の版はリゾルバが選ばない（Cargo 1.100 以降）。乗っ取られたアカウントから悪性の版が公開されても、見つかって取り下げられるまでの間に引き込まないようにする。Cargo.lock にある版はビルドでは保たれるが、`cargo update` は lock を作り直すので、7 日未満の版は古い版に戻る。緊急のセキュリティ修正で新しすぎる版が必要なときは、`CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow` を付けて `cargo update --precise` で入れる。こうして入れた版も、公開から 7 日経つまでに普通の `cargo update` を実行すると黙って古い版に戻るので、その間は `cargo update -p` で対象を絞るか、同じ環境変数を付けて実行する。Dependabot は独自に依存を解決するので、この設定が効くかは未確認（2026-11-16）。

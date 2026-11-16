@@ -188,7 +188,7 @@ fn pattern_row(ui: &mut Ui, state: &mut AppState) {
             egui::WidgetInfo::selected(egui::Role::Button, enabled, on, "正規表現")
         });
         if regex_resp.clicked() {
-            state.form.use_regex = !state.form.use_regex;
+            state.form.use_regex.toggle();
             apply_regex_toggle(&mut state.form);
         }
 

@@ -147,10 +147,7 @@ pub fn start_search(
 ///
 /// `path` が `root` の下にないときは `path` をそのまま文字列にする。
 pub(crate) fn relative_display_path(path: &Path, root: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .into_owned()
+    path.trim_prefix(root).to_string_lossy().into_owned()
 }
 
 /// WalkDir の走査エラー（アクセス拒否・存在しないルート等）をスキップ通知に変換する。
@@ -911,13 +908,9 @@ where
     let (tx, rx) = mpsc::channel::<T>();
     std::thread::spawn(move || {
         // カウンタは処理完了時（パニックによる巻き戻り時も含む）に必ず解放する
-        struct DecrementGuard(&'static std::sync::atomic::AtomicUsize);
-        impl Drop for DecrementGuard {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::Relaxed);
-            }
-        }
-        let _guard = DecrementGuard(counter);
+        let _guard = std::mem::DropGuard::new(counter, |c| {
+            c.fetch_sub(1, Ordering::Relaxed);
+        });
 
         let result = work();
         let _ = tx.send(result);

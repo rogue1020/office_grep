@@ -1,6 +1,11 @@
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
 
+# 依存クールダウン（Cargo 1.100+）: 公開から 7 日未満の版はリゾルバが選ばない。
+# `cargo update` では lock にある 7 日未満の版も古い版に戻る。詳細: ARCHITECTURE.md DP-BUILD-1
+[registry]
+global-min-publish-age = "7 days"
+
 [alias]
 lint     = "clippy --all-targets -- -D warnings"
 coverage = "llvm-cov --workspace --html --ignore-filename-regex=(main|word.doc|powerpoint.ppt)\\.rs"

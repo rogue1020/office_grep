@@ -4,7 +4,7 @@
 
 ### 必要なもの
 
-- **Rust** 1.99 以上 — [rustup.rs](https://rustup.rs/) でインストール
+- **Rust** 1.100 以上 — [rustup.rs](https://rustup.rs/) でインストール
 - **Windows 10 以降**（Windows 専用ツールのため）
 - **Visual Studio Build Tools** — C コンパイラが必要（`winreg` クレートのビルドに使用）
   - [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) からインストール

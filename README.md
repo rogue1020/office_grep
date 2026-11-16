@@ -92,7 +92,7 @@ cargo build --release
 ```
 
 **必要環境:**
-- Rust 1.99 以上
+- Rust 1.100 以上
 - Windows（Windows 10 以降推奨）
 - Visual Studio Build Tools（C コンパイラ、`winreg` クレートのビルドに必要）
 

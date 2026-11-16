@@ -279,7 +279,7 @@ pub(crate) fn show(ui: &mut Ui, state: &mut AppState) {
 
     if let Some(col) = sort_col {
         if state.sort_column == Some(col) {
-            state.sort_ascending = !state.sort_ascending;
+            state.sort_ascending.toggle();
         } else {
             state.sort_column = Some(col);
             state.sort_ascending = true;
@@ -1856,6 +1856,25 @@ mod tests {
         h.get_by_label(LIST_HEADER_FOLDER).click();
         h.run();
         assert_eq!(h.state().sort_column, Some(ResultColumn::Folder));
+    }
+
+    /// 並べ替え中の列をもう一度押すと昇順・降順が入れ替わり、さらに押すと昇順に戻る。
+    #[test]
+    fn clicking_the_sorted_header_again_flips_the_direction() {
+        let mut state = state_with_hits(&[("a.docx", 2)]);
+        state.view_mode = ViewMode::List;
+        let mut h = app_harness(default_window(), state);
+        h.run();
+        h.get_by_label(LIST_HEADER_FOLDER).click();
+        h.run();
+        assert!(h.state().sort_ascending, "1 回目は昇順");
+        h.get_by_label(&format!("{LIST_HEADER_FOLDER} ▲")).click();
+        h.run();
+        assert_eq!(h.state().sort_column, Some(ResultColumn::Folder));
+        assert!(!h.state().sort_ascending, "2 回目で降順");
+        h.get_by_label(&format!("{LIST_HEADER_FOLDER} ▼")).click();
+        h.run();
+        assert!(h.state().sort_ascending, "3 回目で昇順に戻る");
     }
 
     #[test]

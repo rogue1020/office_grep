@@ -2,6 +2,25 @@
 
 ---
 
+## 2026-11-16 Rust 1.100 に上げ、新しい標準 API と依存クールダウンを取り入れた
+
+**更新:** `rust-version` 1.99 → 1.100（README・CONTRIBUTING の必要環境も同じ）。
+
+**書き換え（挙動は変えない）:**
+- `relative_display_path` を `Path::trim_prefix` で書いた（`strip_prefix(..).unwrap_or(path)` と同じ実装）
+- 正規表現ボタンとソート方向の反転を `bool::toggle` で書いた
+- 放棄可能スレッドのカウンタ解放を、自前の Drop 型から `std::mem::DropGuard` にした
+
+**テスト追加:** 並べ替え中の列見出しを押し直すと昇順・降順が入れ替わる（今まで無かった）。
+
+**依存クールダウン:** `.cargo/config.toml` に `registry.global-min-publish-age = "7 days"` を設定した（`ARCHITECTURE.md` DP-BUILD-1）。次の `cargo update` では、Cargo.lock にある 7 日未満の版がダウングレードされる（設定直後の dry-run で 15 クレート）。
+
+**確認済み:** 1.100 でのクリーンビルドの `cargo lint` 警告ゼロ・全テスト通過。新規テストと DropGuard の解放テストは対象を壊して落ちることを確認した。
+
+**未確認:** Dependabot の PR にこのクールダウンが効くか（Dependabot は独自に解決する）。`cargo coverage` の 1.100 での動作。
+
+---
+
 ## 2026-11-06 日本語が極細で描かれ、ライトテーマで読みにくかったのを直した
 
 **修正:** 同梱フォントの太さを指定した（`ARCHITECTURE.md` DP-UI-12）。
