@@ -167,12 +167,13 @@ fn pattern_row(ui: &mut Ui, state: &mut AppState) {
             &mut state.ime_composing,
             &mut state.ime_committed_this_frame,
             text_width,
-            "キーワードまたは正規表現（; で複数指定・OR検索）",
+            "キーワードまたは正規表現（通常は ; で複数指定・OR検索）",
         )
         .labelled_by(label.id)
         .on_hover_text(
-            "; 区切りで複数キーワードを指定すると、いずれかを含む箇所がヒットします（OR検索）。\
-             文字としての ; は \\; でエスケープできます。",
+            "通常モード: ; 区切りで複数キーワードを指定すると、いずれかを含む箇所がヒットします（OR検索）。\
+             文字としての ; は \\; でエスケープできます。\n\
+             正規表現モード: ; は区切りではなく正規表現の文字として扱われます。複数語は | で書きます（例: 請求書|見積書）。",
         );
         if pat_resp.changed() && state.input_error == Some(InputErrorField::Pattern) {
             state.input_error = None;
@@ -447,20 +448,20 @@ fn exclude_popover(ui: &mut Ui, state: &mut AppState) {
         ui,
         state,
         "除外パターン（行）",
-        "; 区切りで複数指定可",
+        "通常は ; 区切りで複数指定可（正規表現モードは | を使う）",
         |f| &mut f.exclude_pattern,
         &d.exclude_pattern,
-        "この語を含む行を結果から除く（; 区切り）",
+        "この語を含む行を結果から除く（通常は ; 区切り。正規表現モードでは ; で区切らず、複数語は | で書く）",
     );
     ui.add_space(6.0);
     labelled_text_field(
         ui,
         state,
         "ファイル除外パターン",
-        "; 区切りで複数指定可",
+        "通常は ; 区切りで複数指定可（正規表現モードは | を使う）",
         |f| &mut f.file_not_contains,
         &d.file_not_contains,
-        "この語を含むファイルを結果から除く（ファイル全体が対象）",
+        "この語を含むファイルを結果から除く（ファイル全体が対象。通常は ; 区切り、正規表現モードでは | を使う）",
     );
 }
 

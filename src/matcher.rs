@@ -195,19 +195,23 @@ pub fn build_pattern(
 ///   `\;`（バックスラッシュ+セミコロンの2文字並びのみ特殊扱い。`\\` 等の一般的な
 ///   エスケープ規則は導入しない）は区切りとして扱わず、それ以外の `;` だけで分割する。
 ///   各パートは `trim()` し、空パートは除去する。
-/// - 分割後の各語について、`use_regex=false`（非正規表現モード）では `\;` を `;` に
-///   アンエスケープしてから返す（`build_pattern` が内部で `regex::escape` するため、
-///   ここで `;` を素の文字に戻しておけばリテラル検索できる）。`use_regex=true`
-///   （正規表現モード）では無変換のまま返す（regex クレートは `\;` を元々
-///   「リテラルの `;`」として解釈するため、変換不要）。
+/// - 分割後の各語について `\;` を `;` にアンエスケープしてから返す
+///   （`build_pattern` が内部で `regex::escape` するため、ここで `;` を素の文字に
+///   戻しておけばリテラル検索できる）。
+/// - `use_regex=true`（正規表現モード）では分割せず、`raw` を無加工（trim なし）で
+///   1語として返す。`;` は正規表現の一部としてそのまま regex クレートに渡る
+///   （`ARCHITECTURE.md` DP-SEARCH-1）。
 ///
-/// 全パートが空（例: 入力 `;` や ` ; `）の場合は空の `Vec` を返す。呼び出し側で
-/// エラー扱いにすること。
+/// 非正規表現モードで全パートが空（例: 入力 `;` や ` ; `）の場合は空の `Vec` を返す。
+/// 呼び出し側でエラー扱いにすること。
 pub fn split_search_terms(raw: &str, use_regex: bool) -> Vec<String> {
+    if use_regex {
+        return vec![raw.to_string()];
+    }
     if !raw.contains(';') {
         return vec![raw.to_string()];
     }
-    split_and_normalize_terms(raw, use_regex)
+    split_and_normalize_terms(raw)
 }
 
 /// 除外パターン欄・ファイル除外パターン欄用の分割。
@@ -215,22 +219,31 @@ pub fn split_search_terms(raw: &str, use_regex: bool) -> Vec<String> {
 /// 検索パターン欄（`split_search_terms`）と違い、この2欄には「前後スペースを
 /// 無加工で保持する」契約が無く、`;` が無くても常に trim・空パート除去を行う
 /// （従来の `raw.split(';').map(str::trim).filter(...)` と同じ挙動）。
-/// `\;` エスケープ規則は検索パターン欄と共有する（`split_and_normalize_terms`、
-/// DP-SEARCH-1）。空文字列 `raw` に対しては空の `Vec` を返す
+/// 非正規表現モードでは `\;` エスケープ規則を検索パターン欄と共有する
+/// （`split_and_normalize_terms`、DP-SEARCH-1）。正規表現モード（`use_regex=true`）では
+/// 分割せず、trim した全体を1語として返す（trim 後が空なら空の `Vec`）。
+/// 空文字列 `raw` に対しては空の `Vec` を返す
 /// （「フィルタなし」を意味する。`split_search_terms` のように `raw` をそのまま
 /// 1語として返すと、既定値の空文字列が「空文字列にマッチする語」に化けてしまう）。
 pub fn split_filter_terms(raw: &str, use_regex: bool) -> Vec<String> {
-    split_and_normalize_terms(raw, use_regex)
+    if use_regex {
+        let t = raw.trim();
+        return if t.is_empty() {
+            Vec::new()
+        } else {
+            vec![t.to_string()]
+        };
+    }
+    split_and_normalize_terms(raw)
 }
 
-/// `split_search_terms` / `split_filter_terms` 共通の分割本体。
+/// `split_search_terms` / `split_filter_terms`（非正規表現モード）共通の分割本体。
 ///
 /// "エスケープされていない `;`"（直前が `\` でない `;`）だけで分割し、各パートを
-/// trim・空パート除去したうえで、非正規表現モードでは `\;` を `;` にアンエスケープする
+/// trim・空パート除去したうえで `\;` を `;` にアンエスケープする
 /// （`build_pattern` が内部で `regex::escape` するため、ここで `;` を素の文字に
-/// 戻しておけばリテラル検索できる）。正規表現モードでは無変換のまま返す
-/// （regex クレートは `\;` を元々「リテラルの `;`」として解釈するため、変換不要）。
-fn split_and_normalize_terms(raw: &str, use_regex: bool) -> Vec<String> {
+/// 戻しておけばリテラル検索できる）。正規表現モードはこの関数に到達しない。
+fn split_and_normalize_terms(raw: &str) -> Vec<String> {
     let bytes = raw.as_bytes();
     let mut parts: Vec<&str> = Vec::new();
     let mut start = 0usize;
@@ -246,13 +259,7 @@ fn split_and_normalize_terms(raw: &str, use_regex: bool) -> Vec<String> {
         .into_iter()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| {
-            if use_regex {
-                s.to_string()
-            } else {
-                s.replace("\\;", ";")
-            }
-        })
+        .map(|s| s.replace("\\;", ";"))
         .collect()
 }
 
@@ -1408,11 +1415,25 @@ mod tests {
         assert_eq!(split_search_terms(r"a\;b;c", false), vec!["a;b", "c"]);
     }
 
-    /// 正規表現モードでは `\;` を変換せずそのまま渡す
-    /// （regex クレートが `\;` を「リテラルの `;`」として解釈するため）。
+    /// 正規表現モードでは分割せず、入力をそのまま1語として返す（DP-SEARCH-1）。
     #[test]
-    fn split_search_terms_escaped_semicolon_left_as_is_in_regex_mode() {
-        assert_eq!(split_search_terms(r"a\;b;c", true), vec![r"a\;b", "c"]);
+    fn split_search_terms_regex_mode_does_not_split_on_semicolon() {
+        assert_eq!(split_search_terms(r"\s*;", true), vec![r"\s*;"]);
+        assert_eq!(split_search_terms(r"a\;b;c", true), vec![r"a\;b;c"]);
+        assert_eq!(split_search_terms(";", true), vec![";"]);
+    }
+
+    #[test]
+    fn split_search_terms_regex_mode_keeps_surrounding_spaces() {
+        assert_eq!(split_search_terms(" a;b ", true), vec![" a;b "]);
+    }
+
+    #[test]
+    fn split_filter_terms_regex_mode_trims_but_does_not_split() {
+        assert_eq!(split_filter_terms(" a;b ", true), vec!["a;b"]);
+        let empty: Vec<String> = Vec::new();
+        assert_eq!(split_filter_terms("   ", true), empty);
+        assert_eq!(split_filter_terms("", true), empty);
     }
 
     /// `\;` 単体は「`;` を含む」とみなして分割経路に入り、非正規表現モードでは
@@ -1422,8 +1443,9 @@ mod tests {
         assert_eq!(split_search_terms(r"\;", false), vec![";"]);
     }
 
-    /// `\;` を正規表現モードで無変換のまま渡してよいことの根拠
-    /// （regex クレートが `\;` を「リテラルの `;`」として解釈することの一次確認）。
+    /// 正規表現モードでは式全体がそのまま regex に渡る（`;` で分割しない）ので、
+    /// 利用者が書いた `\;` がリテラルの `;` として解釈されることの根拠
+    /// （regex クレートの挙動の一次確認）。
     #[test]
     fn regex_crate_treats_backslash_semicolon_as_literal_semicolon() {
         let re = regex::Regex::new(r"\;").unwrap();
@@ -1453,7 +1475,6 @@ mod tests {
     #[test]
     fn split_filter_terms_splits_and_unescapes_like_split_search_terms() {
         assert_eq!(split_filter_terms(r"a\;b;c", false), vec!["a;b", "c"]);
-        assert_eq!(split_filter_terms(r"a\;b;c", true), vec![r"a\;b", "c"]);
     }
 
     // ─── build_combined_fuzzy_pdf_pattern ───

@@ -388,15 +388,12 @@ fn term_hits_is_empty_for_single_term() {
     assert!(ctrl.summary().term_hits.is_empty());
 }
 
-/// `use_regex: true` でも `x\;y` を含む複数語の `term_hits` が数えられる。語文字列は
-/// 正規表現モードでは生のまま（`x\;y`）で、`start()` が `use_regex` を searcher と同じ値で
-/// `split_search_terms` に渡していることの回帰テスト。
+/// `use_regex: true` では入力全体（`x\;y; zzz`）が1語の正規表現になり、分割されない
+/// （DP-SEARCH-1）。1語なので `term_hits` は空で、ヒットは式全体にマッチした行だけ。
+/// `start()` が `use_regex` を searcher と同じ値で `split_search_terms` に渡していることの回帰テスト。
 #[test]
-fn term_hits_counts_terms_with_escaped_semicolon_in_regex_mode() {
-    let ctrl = run_text_search_with("x;y here\napple\n", r"x\;y; zzz", true);
+fn term_hits_regex_mode_treats_whole_input_as_single_term() {
+    let ctrl = run_text_search_with("x;y; zzz here\nx;y here\napple\n", r"x\;y; zzz", true);
     assert_eq!(ctrl.result_count(), 1);
-    assert_eq!(
-        ctrl.summary().term_hits,
-        vec![(r"x\;y".to_string(), 1), ("zzz".to_string(), 0)]
-    );
+    assert!(ctrl.summary().term_hits.is_empty());
 }

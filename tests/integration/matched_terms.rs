@@ -106,3 +106,103 @@ fn pdf_fuzzy_whitespace_matched_terms_uses_fuzzy_pattern_not_general() {
         results[0]
     );
 }
+
+fn regex_criteria(dir: &std::path::Path, content: &str) -> SearchCriteria {
+    std::fs::write(dir.join("test.txt"), content).unwrap();
+    SearchCriteria {
+        folder_path: dir.to_path_buf(),
+        target_text: true,
+        use_regex: true,
+        search_timeout_secs: 5,
+        ..Default::default()
+    }
+}
+
+/// 正規表現モードで `;` 単独はリテラルの `;` を検索する（語0個エラーにならない）。
+#[test]
+fn regex_mode_semicolon_alone_searches_literal_semicolon() {
+    let dir = tempfile::tempdir().unwrap();
+    let criteria = SearchCriteria {
+        search_pattern: ";".to_string(),
+        ..regex_criteria(dir.path(), "a;b\nplain\n")
+    };
+    let (results, errors) = run_search(criteria);
+    assert!(errors.is_empty(), "errors: {:?}", errors);
+    assert_eq!(results.len(), 1, "results: {:?}", results);
+    assert_eq!(results[0].full_value, "a;b", "{:?}", results[0]);
+}
+
+/// 正規表現モードでは `;` を含むパターンが1本の正規表現として扱われる。
+#[test]
+fn regex_mode_pattern_with_semicolon_is_single_regex() {
+    let dir = tempfile::tempdir().unwrap();
+    let criteria = SearchCriteria {
+        search_pattern: r"\s*;".to_string(),
+        ..regex_criteria(dir.path(), "x ;y\nx\ny\n")
+    };
+    let (results, errors) = run_search(criteria);
+    assert!(errors.is_empty(), "errors: {:?}", errors);
+    assert_eq!(results.len(), 1, "results: {:?}", results);
+    assert_eq!(results[0].full_value, "x ;y", "{:?}", results[0]);
+    assert_eq!(results[0].matched_terms, vec![r"\s*;"]);
+}
+
+/// 選択（`|`）は1つの正規表現のまま。matched_terms は1語。
+#[test]
+fn regex_mode_alternation_is_single_matched_term() {
+    let dir = tempfile::tempdir().unwrap();
+    let criteria = SearchCriteria {
+        search_pattern: "foo|bar".to_string(),
+        ..regex_criteria(dir.path(), "foo\nbar\n")
+    };
+    let (results, errors) = run_search(criteria);
+    assert!(errors.is_empty(), "errors: {:?}", errors);
+    assert_eq!(results.len(), 2, "results: {:?}", results);
+    for r in &results {
+        assert_eq!(r.matched_terms, vec!["foo|bar"], "{:?}", r);
+    }
+}
+
+/// 除外パターンに `;` を含めても分割されず、`a;b` というリテラルだけを除外する。
+#[test]
+fn regex_mode_exclude_pattern_with_semicolon_excludes_only_literal() {
+    let dir = tempfile::tempdir().unwrap();
+    let criteria = SearchCriteria {
+        search_pattern: "k".to_string(),
+        exclude_pattern: "a;b".to_string(),
+        ..regex_criteria(dir.path(), "k a;b\nk a\nk b\n")
+    };
+    let (results, errors) = run_search(criteria);
+    assert!(errors.is_empty(), "errors: {:?}", errors);
+    let mut values: Vec<&str> = results.iter().map(|r| r.full_value.as_str()).collect();
+    values.sort();
+    assert_eq!(values, vec!["k a", "k b"]);
+}
+
+/// 空白のみの除外パターンは「フィルタなし」。
+#[test]
+fn regex_mode_whitespace_only_exclude_is_no_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    let criteria = SearchCriteria {
+        search_pattern: "k".to_string(),
+        exclude_pattern: "   ".to_string(),
+        ..regex_criteria(dir.path(), "k   1\nk 2\n")
+    };
+    let (results, errors) = run_search(criteria);
+    assert!(errors.is_empty(), "errors: {:?}", errors);
+    assert_eq!(results.len(), 2, "results: {:?}", results);
+}
+
+/// 非正規表現モードでは従来どおり `;` で分割される。
+#[test]
+fn non_regex_mode_still_splits_on_semicolon() {
+    let dir = tempfile::tempdir().unwrap();
+    let criteria = SearchCriteria {
+        use_regex: false,
+        search_pattern: "a;b".to_string(),
+        ..regex_criteria(dir.path(), "a\nb\nc\n")
+    };
+    let (results, errors) = run_search(criteria);
+    assert!(errors.is_empty(), "errors: {:?}", errors);
+    assert_eq!(results.len(), 2, "results: {:?}", results);
+}

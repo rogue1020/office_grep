@@ -473,9 +473,10 @@ fn compile_patterns(
     criteria: &SearchCriteria,
     sender: &mpsc::Sender<SearchMsg>,
 ) -> Option<CompiledPatterns> {
-    // A2（複数キーワード一括検索）: 検索パターン欄に書かれた `;` 区切りの語に分割する。
-    // `;` を含まなければ生文字列そのものが1語（前後スペースも保持）、`\;` は区切りに
-    // しない（`matcher::split_search_terms` に集約。除外パターン・ファイル除外パターンの
+    // A2（複数キーワード一括検索）: 検索パターン欄に書かれた `;` 区切りの語に分割する
+    // （非正規表現モードのみ。正規表現モードは入力全体が1語）。`;` を含まなければ
+    // 生文字列そのものが1語（前後スペースも保持）、`\;` は区切りにしない
+    // （`matcher::split_search_terms` に集約。除外パターン・ファイル除外パターンの
     // 3欄で同じ分割規則を共有する。DP-SEARCH-1）。
     let terms = split_search_terms(&criteria.search_pattern, criteria.use_regex);
     if terms.is_empty() {
@@ -1614,8 +1615,8 @@ mod tests {
         assert_eq!(results[0].matched_terms, vec!["x;y"]);
     }
 
-    /// 正規表現モードでは `\;` を無変換のまま渡す（regex クレートが `\;` を
-    /// 「リテラルの `;`」として解釈するため）。非正規表現モードと同じ行がヒットし、
+    /// 正規表現モードでは `;` で分割せず入力全体を1語として渡す。regex クレートが
+    /// `\;` を「リテラルの `;`」として解釈するため、非正規表現モードと同じ行がヒットし、
     /// 表示（`matched_terms`）は生の語 `x\;y`（バックスラッシュ付き）のまま。
     #[test]
     fn search_pattern_escaped_semicolon_matches_literal_semicolon_use_regex() {
