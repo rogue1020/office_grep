@@ -55,7 +55,6 @@ rfd         = "0.18"
 
 # --- dev ---
 tempfile      = "3"
-filetime      = "0.2"
 flate2        = "1"
 # 既定 feature の fork / timeout（rusty-fork）は使わないので外す
 proptest      = { version = "1", default-features = false, features = ["std"] }
@@ -115,7 +114,6 @@ winreg = { workspace = true }
 # crates/gui 側の dev-dependencies にある。
 [dev-dependencies]
 tempfile = { workspace = true }
-filetime = { workspace = true }
 flate2 = { workspace = true }
 proptest = { workspace = true }
 

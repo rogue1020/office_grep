@@ -2,6 +2,18 @@
 
 ---
 
+## 2026-11-24 依存を更新し、chrono の unmaintained advisory を許容リストに入れた
+
+**更新:** `cargo update` で semver 互換の 9 件を上げた（brotli 9.1.3・brotli-decompressor 6.3.2・zip 9.6.1・jiff 0.2.46・uuid 1.29.3・rand 0.10.4・pollster 1.0.2 など）。同時に上がった filetime 0.2.30 は下記のとおり削除した。7 日クールダウン（`ARCHITECTURE.md` DP-BUILD-1）で、公開から 7 日未満の版（zip 9.8.2 など）は入っていない。
+
+**依存削除:** dev-dependency の `filetime` を外した。0.2.30 で `set_file_mtime` が非推奨になり `cargo lint` が落ちたため、テストで更新日時を設定するヘルパーを標準の `File::set_times` に置き換えた。
+
+**advisory の許容:** chrono が unmaintained になった（RUSTSEC-2026-0543、推奨移行先は jiff / time）。pdf_oxide が chrono を必須依存として持つので、自前の使用箇所を移しても依存ツリーから消えない。`deny.toml` の `ignore` に入れて上流（pdf_oxide の Issue #3129）を待つ（経緯は `ARCHITECTURE.md`「外部依存クレート一覧」の chrono 行）。
+
+**確認済み:** 全テスト通過、`cargo lint`・`cargo fmt --check`・`cargo deny check` 通過。置き換えたヘルパーは、更新日時を変えないように壊すと `modified_after_excludes_old_files` が落ちることを確認した。
+
+---
+
 ## 2026-11-21 正規表現モードでは `;` で区切らないようにした
 
 **修正:** 正規表現モードで検索パターン・除外パターン・ファイル除外パターンの3欄を `;` で分割していたため、`;` を含む正規表現（`\s*;` など）はそのままでは使えず、`;` を `\;` に書き換える必要があった。正規表現モードでは入力全体を1つの正規表現として扱う（複数語は `|`）。非正規表現モードの `;` 区切りと `\;` は変わらない（`ARCHITECTURE.md` DP-SEARCH-1）。

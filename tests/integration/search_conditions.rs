@@ -856,7 +856,11 @@ fn exclude_folder_empty_pattern_skips_nothing() {
 /// ファイルの更新日時を過去に設定するヘルパー
 fn set_file_mtime(path: &std::path::Path, days_ago: u64) {
     let past = SystemTime::now() - Duration::from_secs(days_ago * 86400);
-    filetime::set_file_mtime(path, filetime::FileTime::from_system_time(past)).unwrap();
+    // Windows では属性の書き込みに書き込み権限付きのハンドルが要る。
+    // そのため書き込み可能な通常ファイル専用（ディレクトリ・読み取り専用ファイルには使えない）
+    let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    file.set_times(std::fs::FileTimes::new().set_modified(past))
+        .unwrap();
 }
 
 #[test]

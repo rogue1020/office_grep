@@ -179,20 +179,19 @@ main.rs
 | rayon | データ並列処理（other_files の par_iter） |
 | csv | CSV 出力（フォーミュラインジェクション対策含む、S-3） |
 | serde / serde_json | セッション JSON シリアライズ |
-| chrono | タイムスタンプ（CSV出力ファイル名等）・日付範囲フィルタ（`modified_after`/`modified_before`）の `NaiveDate` 解析。`time` クレートへの置き換えを検討したが、`zip` 経由で依存ツリーに既に存在する点以外に明確な利点がなく、`calamine` も `chrono` feature を指定しているため置き換えれば calamine 側の構成変更も要る上、日付解析・ローカルタイムゾーン変換のコード書き換えコストにも見合わないため現状維持（2026-09-14 検討） |
+| chrono | タイムスタンプ（CSV出力ファイル名等）・日付範囲フィルタ（`modified_after`/`modified_before`）の `NaiveDate` 解析。`time` クレートへの置き換えを検討したが、`zip` 経由で依存ツリーに既に存在する点以外に明確な利点がなく、`calamine` も `chrono` feature を指定しているため置き換えれば calamine 側の構成変更も要る上、日付解析・ローカルタイムゾーン変換のコード書き換えコストにも見合わないため現状維持（2026-09-14 検討）。2026-09-14 付で chrono が unmaintained（RUSTSEC-2026-0543、推奨移行先は `jiff`/`time`）になったが、`pdf_oxide` が chrono を必須依存として持つため自前分を移行しても依存ツリーから消えず、`deny.toml` で ignore して上流待ちとした（2026-11-24）。移行時に最もコストが高いのは `src/excel/date_text.rs`（calamine の `ExcelDateTime::as_datetime()` が chrono feature 限定で、1900 年うるう年バグ・1904 年基準の換算を委ねている） |
 | winreg（Windows専用） | レジストリからExcel/PowerPointパス取得。使用箇所は1関数のみで移行コストは低い。将来 `.doc` COM 対応時に有効化予定の `windows` クレートと同一エコシステムの `windows-registry`（Microsoft公式メンテ）への統一は検討価値があるが優先度低のため未実施（2026-07-23） |
 
 **エコシステム結合の注意点**: `egui-notify` / `egui_table` / `egui_inbox` はいずれも `egui` の特定マイナーバージョンへ個別に固定する傾向がある。`egui` を単体でマイナー更新すると周辺クレートの依存要求と衝突し得るため、更新前に `cargo tree -i <crate>` または crates.io の `/dependencies` API で周辺クレートの対応バージョンを確認してから一括更新する。
 
 ### dev-dependencies
 
-上表は実行時依存のみを列挙する方針のため、開発時専用の依存は別表にする（`tempfile` / `filetime` も同じ理由で上表には出てこない）。
+上表は実行時依存のみを列挙する方針のため、開発時専用の依存は別表にする（`tempfile` も同じ理由で上表には出てこない）。
 
 | クレート | バージョン | 所属 | 用途 |
 |---------|-----------|------|------|
 | `egui_kittest` | 0.37.0 | **`office_grep_gui` のみ** | UI テストハーネス。**egui とバージョン完全結合**（0.37.0 ↔ 0.37.0）。feature 未指定で使うこと — `wgpu` / `snapshot` / `eframe` を付けると wgpu 29・image・dify・eframe を引き込む。**`office_grep`（core）の dev-dependencies には絶対に入れない** — 入れると core のテストビルドだけが egui を引き、テストは全部通るのにクレート分割の効果だけが消える |
 | `tempfile` | 3 | `office_grep` | 動的生成した一時ファイル・一時ディレクトリのテスト用（`docs/TESTING.md`「tempfile クレート」） |
-| `filetime` | 0.2 | `office_grep` | ファイルの更新日時（mtime）を明示的に設定するテスト用 |
 | `proptest` | 1 | `office_grep` | 性質テスト（`matcher::property_tests`）。`default-features = false, features = ["std"]` で、既定の `fork` / `timeout`（`rusty-fork`）は引き込まない。失敗した入力は `proptest-regressions/` に保存されるので git 管理に含める |
 
 上表（実行時依存）のうち GUI 層に属するのは egui / eframe / egui_extras / egui-notify /
