@@ -2,6 +2,16 @@
 
 ---
 
+## 2026-11-26 Dependabot のクールダウンを Cargo と同じ 7 日にした
+
+**設定:** `.github/dependabot.yml` の cargo と github-actions の両方に `cooldown.default-days: 7` を足した。`.cargo/config.toml` の `global-min-publish-age` は Dependabot には効いておらず、2026-11-26 JST に公開 5〜6 日の版（walkdir 2.5.1・zip 9.8.1）の PR が開いていた。そうした PR をマージしても、次の `cargo update` で古い版に戻る（`ARCHITECTURE.md` DP-BUILD-1）。2026-11-16 の項の「未確認」はこれで決着した。
+
+**確認済み:** YAML として読み込めること。公式の options reference で cargo・github-actions とも `default-days` に対応していること（security updates には効かない）。
+
+**未確認:** push 後の Dependabot の実行で cooldown が効くか、開いたままの PR（#21〜#23）がどう扱われるか。
+
+---
+
 ## 2026-11-24 依存を更新し、chrono の unmaintained advisory を許容リストに入れた
 
 **更新:** `cargo update` で semver 互換の 9 件を上げた（brotli 9.1.3・brotli-decompressor 6.3.2・zip 9.6.1・jiff 0.2.46・uuid 1.29.3・rand 0.10.4・pollster 1.0.2 など）。同時に上がった filetime 0.2.30 は下記のとおり削除した。7 日クールダウン（`ARCHITECTURE.md` DP-BUILD-1）で、公開から 7 日未満の版（zip 9.8.2 など）は入っていない。

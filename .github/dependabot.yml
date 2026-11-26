@@ -8,6 +8,11 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # .cargo/config.toml の global-min-publish-age（7 日）と揃える。揃えないと、
+    # リゾルバが選ばない公開 7 日未満の版を PR が lock に入れ、次の `cargo update`
+    # で古い版に戻ってしまう（ARCHITECTURE.md DP-BUILD-1）。
+    cooldown:
+      default-days: 7
     groups:
       # egui エコシステムはバージョン結合が強い（egui-notify などが特定の
       # マイナー版に固定される）ので、1 つの PR にまとめて一緒に上げる。
@@ -28,3 +33,6 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    # Cargo 側と同じ 7 日。公開直後のリリースが乗っ取られていた場合に巻き込まれにくくする。
+    cooldown:
+      default-days: 7
