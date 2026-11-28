@@ -2,6 +2,16 @@
 
 ---
 
+## 2026-11-28 ミューテーション検査の手順に、ステージ済み差分の扱いを足した
+
+**ドキュメント:** `docs/TESTING.md`「ミューテーション検査」の「使い方」に2点を足した。レビュー依頼の前にステージ済みの変更を対象にする `git diff --cached` の例と、diff を取った後にソースを変えると `--in-diff` が「diff の内容とソースが一致しない」で止まるので、テストを足した後の再実行は `-f` / `-F` で対応前の missed をすべて含む範囲に絞る、という知見。後者はこれまで 2026-08-28 の CHANGELOG エントリにしか記録がなかった。コードは変えていない。
+
+**確認済み:** `git show bbd3236 > d.diff` から `cargo mutants --list --in-diff d.diff` が exit 0 で `src/matcher.rs` の 10 候補を列挙すること。同じ diff に含まれる GUI クレートのファイルが候補に出ないのは、`--workspace` を付けない既定ではルートパッケージだけを走査するため（`--no-config` でも同じ結果）で、`.cargo/mutants.toml` の除外設定によるものではない。
+
+**未確認:** `--in-diff` が止まる挙動は今回再現していない（出典は 2026-08-28 の記録）。
+
+---
+
 ## 2026-11-26 Dependabot のクールダウンを Cargo と同じ 7 日にした
 
 **設定:** `.github/dependabot.yml` の cargo と github-actions の両方に `cooldown.default-days: 7` を足した。`.cargo/config.toml` の `global-min-publish-age` は Dependabot には効いておらず、2026-11-26 JST に公開 5〜6 日の版（walkdir 2.5.1・zip 9.8.1）の PR が開いていた。そうした PR をマージしても、次の `cargo update` で古い版に戻る（`ARCHITECTURE.md` DP-BUILD-1）。2026-11-16 の項の「未確認」はこれで決着した。

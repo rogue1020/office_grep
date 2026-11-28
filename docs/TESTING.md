@@ -302,6 +302,7 @@ egui_table はビューポートに入る行だけを構築するので、行の
 
 ```bash
 git diff > /tmp/d.diff          # 未コミットの変更を対象にする場合
+git diff --cached > /tmp/d.diff # ステージ済みの変更を対象にする場合（レビュー依頼の前）
 git show HEAD > /tmp/d.diff     # 直前のコミットを対象にする場合
 
 # 候補の列挙（ビルドしないので 1 秒）
@@ -313,6 +314,10 @@ cargo mutants --in-diff /tmp/d.diff -f src/zip_util.rs
 
 設定は `.cargo/mutants.toml`（GUI クレートと COM スタブを除外）。
 生成物 `mutants.out/` は gitignore 済み。
+
+**diff を取った後にソースを変えると、`--in-diff` は「diff の内容とソースが一致しない」で止まる。**
+missed を潰すテストを足した後の再実行は `--in-diff` を外し、`-f`（ファイル）と `-F`（関数名の正規表現）で
+対応前の missed をすべて含む範囲に絞る（2026-08-28 の実例は `CHANGELOG.md`「ミューテーション検査で名指しされたテストの不足を解消」）。
 
 **missed を潰すテストは `src/` 内の `#[cfg(test)] mod tests` に置くこと。**
 `.cargo/mutants.toml` の `additional_cargo_test_args = ["--lib"]` により判定は
