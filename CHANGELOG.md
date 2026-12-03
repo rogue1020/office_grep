@@ -2,6 +2,16 @@
 
 ---
 
+## 2026-12-03 Dependabot の 3 件を取り込み、互換更新をまとめて上げた
+
+**更新:** Dependabot の PR #23（walkdir 2.5.1）・#28（zip 9.8.2）・#27（`release.yml` の `taiki-e/install-action` を v2.90.10 の SHA に固定）を取り込んだ。あわせて、公開から 7 日を過ぎた semver 互換の更新を `cargo update -p` で上げた（zstd 0.14.5 / zstd-sys 2.2.0 で同梱の libzstd が 1.5.7 → 1.6.0、env_logger 0.11.12 経由で jiff 0.2 → 1.0.3、toml・zerocopy・pin-project・smallvec など。Dependabot の 2 件を含めて版が変わったのは計 27 件）。
+
+**`cargo update` を素で実行できない:** pin-project-lite 0.2.7〜0.2.18 がすべて yank され（マクロの構文検査の不備の修正。RustSec の advisory はない）、tracing の要求 `^0.2.9` を満たす版が公開から 7 日未満の 0.2.19 しかないため、リゾルバが失敗する（`ARCHITECTURE.md` DP-BUILD-1）。lock の 0.2.17 は yank 済みでもビルドには使える。0.2.19 が 7 日を過ぎる 2026-12-09 までは `cargo update -p` で対象を絞る。
+
+**対応していない:** calamine 0.38 に RUSTSEC-2026-0628（細工した `.xls`・`.xlsb`・`.ods` でパニックや際限のない確保、high）が出た。修正版の 0.39.0 は非互換の更新で、公開から 7 日未満（2026-11-29 公開）。本プロジェクトで calamine を通るのは `.xls` だけ。このため `cargo deny check advisories` は失敗する。
+
+---
+
 ## 2026-11-28 ミューテーション検査の手順に、ステージ済み差分の扱いを足した
 
 **ドキュメント:** `docs/TESTING.md`「ミューテーション検査」の「使い方」に2点を足した。レビュー依頼の前にステージ済みの変更を対象にする `git diff --cached` の例と、diff を取った後にソースを変えると `--in-diff` が「diff の内容とソースが一致しない」で止まるので、テストを足した後の再実行は `-f` / `-F` で対応前の missed をすべて含む範囲に絞る、という知見。後者はこれまで 2026-08-28 の CHANGELOG エントリにしか記録がなかった。コードは変えていない。
