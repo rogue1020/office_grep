@@ -100,3 +100,4 @@ mod security;
 mod session_migration;
 mod text_encoding;
 mod width_normalize;
+mod xml_truncation;

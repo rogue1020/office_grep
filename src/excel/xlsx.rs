@@ -719,6 +719,14 @@ mod truncation_tests {
                 &plain,
             ),
             (
+                // 実際の Excel は workbookPr を sheets の前に書く。date1904 の require が
+                // 先に返らないので、シート一覧の require だけを固定できる
+                "xl/workbook.xml",
+                r#"<workbook xmlns="x"><workbookPr/><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/>"#,
+                "workbook(workbookPr あり)",
+                &plain,
+            ),
+            (
                 "xl/_rels/workbook.xml.rels",
                 r#"<Relationships xmlns="x"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/>"#,
                 "workbook rels",

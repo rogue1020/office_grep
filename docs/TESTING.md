@@ -19,6 +19,7 @@ tests/
     ├── office_integration.rs    # OOXML（docx/xlsx/pptx）横断の統合テスト
     ├── odf_integration.rs       # ODF（odt/ods/odp）横断の統合テスト
     ├── extraction_coverage.rs   # H&F・ノート・マスター等の抽出カバレッジ
+    ├── xml_truncation.rs        # 途中で壊れた XML の警告・ファイル単位の失敗（6 形式、DP-XML-9）
     ├── search_conditions.rs     # 検索条件・大文字小文字・フィルタ・キャンセル・無効globパターン
     ├── search_progress_cancel.rs
     │                            # 進捗通知（Progress/CurrentFile）・キャンセル時に処理へ入らないこと
