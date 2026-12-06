@@ -648,14 +648,20 @@ impl XmlParseHandler for CollectAttrValuesHandler<'_> {
 /// 図形の代替テキスト（xlsx `xdr:cNvPr` / docx `wp:docPr` / pptx `p:cNvPr` の `descr` 属性）、
 /// pptx セクション名 `<p:section name="...">`。
 /// 空文字列の属性値は結果から除外する。
-pub(crate) fn collect_attr_values(xml: &str, tag_names: &[&str], attr_name: &str) -> Vec<String> {
+///
+/// 打ち切りは `Err(Truncated)` で返し、`partial` に打ち切りまでに集めた分を持つ。
+pub(crate) fn collect_attr_values(
+    xml: &str,
+    tag_names: &[&str],
+    attr_name: &str,
+) -> Result<Vec<String>, Truncated<Vec<String>>> {
     let mut handler = CollectAttrValuesHandler {
         tag_names,
         attr_name,
         results: Vec::new(),
     };
-    run_xml_loop(xml, &mut handler);
-    handler.results
+    let r = run_xml_loop(xml, &mut handler);
+    finish(r, handler.results)
 }
 
 struct CollectTagTextsHandler<'a> {
@@ -691,15 +697,18 @@ impl XmlParseHandler for CollectTagTextsHandler<'_> {
 /// XML から指定ローカル名タグの text 内容を収集する。
 ///
 /// OOXML 共通のヘルパー。xlsx / docx / pptx が使う。
-pub(crate) fn collect_tag_texts(xml: &str, local_name: &str) -> Vec<String> {
+pub(crate) fn collect_tag_texts(
+    xml: &str,
+    local_name: &str,
+) -> Result<Vec<String>, Truncated<Vec<String>>> {
     let mut handler = CollectTagTextsHandler {
         tag: local_name,
         inside: false,
         buf: TextBuffer::default(),
         texts: Vec::new(),
     };
-    run_xml_loop(xml, &mut handler);
-    handler.texts
+    let r = run_xml_loop(xml, &mut handler);
+    finish(r, handler.texts)
 }
 
 /// グラフ XML からテキストを抽出する
@@ -707,19 +716,16 @@ pub(crate) fn collect_tag_texts(xml: &str, local_name: &str) -> Vec<String> {
 /// - 値テキスト (c:v): 系列名・カテゴリラベル（数値は除外）
 ///
 /// xlsx / docx / pptx が共通で使う（Excel 固有ではない）。
-pub(crate) fn extract_chart_texts(xml: &str) -> Vec<String> {
-    let mut texts: Vec<String> = collect_tag_texts(xml, "t")
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect();
-
-    let values: Vec<String> = collect_tag_texts(xml, "v")
-        .into_iter()
-        .filter(|s| !s.is_empty() && s.parse::<f64>().is_err())
-        .collect();
-
-    texts.extend(values);
-    texts
+pub(crate) fn extract_chart_texts(xml: &str) -> Result<Vec<String>, Truncated<Vec<String>>> {
+    let texts = map_partial(collect_tag_texts(xml, "t"), |v| {
+        v.into_iter().filter(|s| !s.is_empty()).collect()
+    });
+    let values = map_partial(collect_tag_texts(xml, "v"), |v| {
+        v.into_iter()
+            .filter(|s| !s.is_empty() && s.parse::<f64>().is_err())
+            .collect()
+    });
+    concat_partial(texts, values)
 }
 
 /// SmartArt データモデル XML（diagrams/data*.xml）からテキストを抽出する
@@ -728,19 +734,110 @@ pub(crate) fn extract_chart_texts(xml: &str) -> Vec<String> {
 ///   呼び出し側で対象外にすること（実ファイルで <a:t> 件数の完全一致を確認済み）
 ///
 /// docx / pptx が使う（xlsx は SmartArt 非対応）。
-pub(crate) fn extract_diagram_texts(xml: &str) -> Vec<String> {
-    collect_tag_texts(xml, "t")
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect()
+pub(crate) fn extract_diagram_texts(xml: &str) -> Result<Vec<String>, Truncated<Vec<String>>> {
+    map_partial(collect_tag_texts(xml, "t"), |v| {
+        v.into_iter().filter(|s| !s.is_empty()).collect()
+    })
+}
+
+/// XML が最後まで正しく読めなかった原因（打ち切りの検知）。
+///
+/// quick-xml は、要素の途中で切れた入力や閉じタグの欠落を `Err` にせず `Eof` で返す。
+/// そのため「`Err` が返った」または「`Eof` の時点で要素が閉じていない」の両方を打ち切りとする。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum XmlTruncated {
+    /// quick-xml が `Err` を返した（`&` のエスケープ漏れ、終了タグの不一致など）。
+    /// `pos` は `buffer_position()`
+    Malformed { pos: u64, message: String },
+    /// `Eof` の時点で要素が閉じていない。`open` は未閉の深さ
+    UnexpectedEof { open: usize },
+}
+
+impl std::fmt::Display for XmlTruncated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            XmlTruncated::Malformed { pos, message } => {
+                write!(f, "{pos} バイト目で XML の構文エラー: {message}")
+            }
+            XmlTruncated::UnexpectedEof { open } => {
+                write!(f, "{open} 個の要素が閉じられないまま終わっています")
+            }
+        }
+    }
+}
+
+/// 部分結果つきの失敗。`partial` は打ち切りまでに読めた分。
+#[must_use]
+#[derive(Debug)]
+pub struct Truncated<T> {
+    pub partial: T,
+    pub cause: XmlTruncated,
+}
+
+/// `run_xml_loop` の結果とハンドラーの収集結果を `Result<T, Truncated<T>>` にまとめる。
+pub(crate) fn finish<T>(r: Result<(), XmlTruncated>, partial: T) -> Result<T, Truncated<T>> {
+    match r {
+        Ok(()) => Ok(partial),
+        Err(cause) => Err(Truncated { partial, cause }),
+    }
+}
+
+/// `Ok` の値・`Err` の `partial` のどちらにも `f` を適用する（`cause` はそのまま）。
+pub(crate) fn map_partial<T, U>(
+    r: Result<T, Truncated<T>>,
+    f: impl FnOnce(T) -> U,
+) -> Result<U, Truncated<U>> {
+    match r {
+        Ok(v) => Ok(f(v)),
+        Err(t) => Err(Truncated {
+            partial: f(t.partial),
+            cause: t.cause,
+        }),
+    }
+}
+
+/// 2 つの結果を、どちらも最後まで見たうえで連結する。どちらかが `Err` なら、
+/// 先に `Err` だった側の `cause` を採り、両方の部分結果を連結して `Err` にする
+/// （前の `Err` で、後ろの結果を捨てない）。
+pub(crate) fn concat_partial<T>(
+    first: Result<Vec<T>, Truncated<Vec<T>>>,
+    second: Result<Vec<T>, Truncated<Vec<T>>>,
+) -> Result<Vec<T>, Truncated<Vec<T>>> {
+    let (mut items, cause) = match first {
+        Ok(v) => (v, None),
+        Err(t) => (t.partial, Some(t.cause)),
+    };
+    let cause = match second {
+        Ok(v) => {
+            items.extend(v);
+            cause
+        }
+        Err(t) => {
+            items.extend(t.partial);
+            cause.or(Some(t.cause))
+        }
+    };
+    match cause {
+        None => Ok(items),
+        Some(cause) => Err(Truncated {
+            partial: items,
+            cause,
+        }),
+    }
 }
 
 /// 統一XMLイベントループ（属性対応版）。`XmlParseHandler` の実装を受け取ってXMLを処理する。
 ///
 /// `on_general_ref` は `zip_util::resolve_ref()` でデコードした文字列として渡す。
 /// `trim_text(false)` で初期化するため、テキストノードの先頭/末尾空白は保持される。
-pub(crate) fn run_xml_loop(xml: &str, handler: &mut impl XmlParseHandler) {
-    run_xml_loop_with(xml, handler, false);
+///
+/// 打ち切りは `Err` で返す（[`XmlTruncated`]）。それまでのイベントは通常どおり
+/// ハンドラーに渡っているので、呼び出し側は部分結果を残せる。
+pub(crate) fn run_xml_loop(
+    xml: &str,
+    handler: &mut impl XmlParseHandler,
+) -> Result<(), XmlTruncated> {
+    run_xml_loop_with(xml, handler, false)
 }
 
 /// `run_xml_loop` の `trim_text` を指定できる版。
@@ -748,22 +845,47 @@ pub(crate) fn run_xml_loop(xml: &str, handler: &mut impl XmlParseHandler) {
 /// `trim_text = true` は各 `Text` イベントの前後の空白を個別に落とす。実体参照（`GeneralRef`）で
 /// 分割されたテキストは、参照の前後で空白が落ちる（`A &amp; B` は `A` と `B`）。
 /// 手書きループから移行した関数が従来の `trim_text(true)` の出力を保つために使う。
-pub(crate) fn run_xml_loop_with(xml: &str, handler: &mut impl XmlParseHandler, trim_text: bool) {
+pub(crate) fn run_xml_loop_with(
+    xml: &str,
+    handler: &mut impl XmlParseHandler,
+    trim_text: bool,
+) -> Result<(), XmlTruncated> {
     use quick_xml::events::Event;
     let mut reader = make_xml_reader(xml);
     reader.config_mut().trim_text(trim_text);
+    // 開いている要素の深さ。`Empty` は Start/End の対にならないので変えない
+    let mut depth: usize = 0;
     loop {
         match reader.read_event() {
-            Ok(Event::Start(e)) => handler.on_start(&e),
+            Ok(Event::Start(e)) => {
+                depth += 1;
+                handler.on_start(&e);
+            }
             Ok(Event::Empty(e)) => handler.on_empty(&e),
             Ok(Event::Text(e)) => handler.on_text(&e),
-            Ok(Event::End(e)) => handler.on_end(&e),
+            Ok(Event::End(e)) => {
+                // quick-xml は対の無い End を `Err` にするので 0 未満は通常来ないが、防御として止める
+                depth = depth.saturating_sub(1);
+                handler.on_end(&e);
+            }
             Ok(Event::GeneralRef(e)) => {
                 if let Some(s) = crate::zip_util::resolve_ref(&e) {
                     handler.on_general_ref(&s);
                 }
             }
-            Ok(Event::Eof) | Err(_) => break,
+            Ok(Event::Eof) => {
+                return if depth == 0 {
+                    Ok(())
+                } else {
+                    Err(XmlTruncated::UnexpectedEof { open: depth })
+                };
+            }
+            Err(e) => {
+                return Err(XmlTruncated::Malformed {
+                    pos: reader.buffer_position(),
+                    message: e.to_string(),
+                });
+            }
             _ => {}
         }
     }
@@ -854,7 +976,7 @@ mod text_buffer_tests {
     fn run_xml_loop_fires_start_text_end() {
         let xml = "<root><item>hello</item></root>";
         let mut h = EventCollector { events: Vec::new() };
-        run_xml_loop(xml, &mut h);
+        run_xml_loop(xml, &mut h).unwrap();
         assert_eq!(
             h.events,
             vec![
@@ -878,7 +1000,7 @@ mod text_buffer_tests {
     fn run_xml_loop_fires_empty_element_without_end() {
         let xml = "<root><br/></root>";
         let mut h = EventCollector { events: Vec::new() };
-        run_xml_loop(xml, &mut h);
+        run_xml_loop(xml, &mut h).unwrap();
         assert_eq!(h.events, vec!["start:root", "empty:br", "end:root"]);
     }
 
@@ -887,7 +1009,7 @@ mod text_buffer_tests {
         // local_name() は名前空間プレフィックスを除去する
         let xml = r#"<w:document xmlns:w="http://example.com"><w:p>text</w:p></w:document>"#;
         let mut h = EventCollector { events: Vec::new() };
-        run_xml_loop(xml, &mut h);
+        run_xml_loop(xml, &mut h).unwrap();
         // "start:document" が含まれること（w: プレフィックスが除去されている）
         assert!(
             h.events.contains(&"start:document".to_string()),
@@ -901,7 +1023,7 @@ mod text_buffer_tests {
     #[test]
     fn collect_attr_values_single_tag() {
         let xml = r#"<table xmlns="ns" name="Sheet1Table"><tableColumns/></table>"#;
-        let result = collect_attr_values(xml, &["table"], "name");
+        let result = collect_attr_values(xml, &["table"], "name").unwrap();
         assert_eq!(result, vec!["Sheet1Table".to_string()]);
     }
 
@@ -912,7 +1034,7 @@ mod text_buffer_tests {
             <cNvPr descr="B"/>
             <other descr="ignored"/>
         </root>"#;
-        let result = collect_attr_values(xml, &["docPr", "cNvPr"], "descr");
+        let result = collect_attr_values(xml, &["docPr", "cNvPr"], "descr").unwrap();
         assert_eq!(result, vec!["A".to_string(), "B".to_string()]);
     }
 
@@ -923,7 +1045,7 @@ mod text_buffer_tests {
             <slicer name=""/>
             <slicer name="Slicer_Region"/>
         </root>"#;
-        let result = collect_attr_values(xml, &["slicer"], "name");
+        let result = collect_attr_values(xml, &["slicer"], "name").unwrap();
         assert_eq!(result, vec!["Slicer_Region".to_string()]);
     }
 
@@ -937,7 +1059,7 @@ mod text_buffer_tests {
           <c:v>123.45</c:v>
           <c:v>カテゴリA</c:v>
         </c:chart>"#;
-        let texts = extract_chart_texts(xml);
+        let texts = extract_chart_texts(xml).unwrap();
         assert!(texts.contains(&"グラフタイトル".to_string()));
         assert!(texts.contains(&"カテゴリA".to_string()));
         assert!(!texts.iter().any(|t| t == "123.45"), "数値は除外される");
@@ -953,7 +1075,7 @@ mod text_buffer_tests {
             <dgm:pt><dgm:t><a:p><a:r><a:t>仕様B</a:t></a:r></a:p></dgm:t></dgm:pt>
           </dgm:ptLst>
         </dgm:dataModel>"#;
-        let texts = extract_diagram_texts(xml);
+        let texts = extract_diagram_texts(xml).unwrap();
         assert_eq!(texts, vec!["仕様A".to_string(), "仕様B".to_string()]);
     }
 
@@ -963,7 +1085,7 @@ mod text_buffer_tests {
           <a:t></a:t>
           <a:t>値</a:t>
         </root>"#;
-        let texts = extract_diagram_texts(xml);
+        let texts = extract_diagram_texts(xml).unwrap();
         assert_eq!(texts, vec!["値".to_string()]);
     }
 
@@ -972,7 +1094,7 @@ mod text_buffer_tests {
     #[test]
     fn basic_collection() {
         let xml = r#"<root><t>hello</t><t>world</t></root>"#;
-        let result = collect_tag_texts(xml, "t");
+        let result = collect_tag_texts(xml, "t").unwrap();
         assert_eq!(result, vec!["hello", "world"]);
     }
 
@@ -980,7 +1102,7 @@ mod text_buffer_tests {
     fn self_closing_does_not_leak_text() {
         // <t/> の後に続くテキストが誤収集されないこと
         let xml = r#"<root><t/>orphan</root>"#;
-        let result = collect_tag_texts(xml, "t");
+        let result = collect_tag_texts(xml, "t").unwrap();
         assert!(
             result.is_empty(),
             "自己閉じ <t/> の後のテキストは収集してはならない"
@@ -991,7 +1113,183 @@ mod text_buffer_tests {
     fn entity_ref_concatenated() {
         // &amp; はエンティティ参照として分離されても1エントリにまとまること
         let xml = r#"<root><t>Sales &amp; Marketing</t></root>"#;
-        let result = collect_tag_texts(xml, "t");
+        let result = collect_tag_texts(xml, "t").unwrap();
         assert_eq!(result, vec!["Sales & Marketing"]);
+    }
+}
+
+#[cfg(test)]
+mod truncation_tests {
+    use super::*;
+    use quick_xml::events::{BytesEnd, BytesStart};
+
+    /// 受け取ったイベントを記録するだけのハンドラー
+    #[derive(Default)]
+    struct Recorder {
+        events: Vec<String>,
+    }
+
+    impl XmlParseHandler for Recorder {
+        fn on_start(&mut self, e: &BytesStart<'_>) {
+            self.events
+                .push(format!("start:{}", e.local_name().as_ref().len()));
+        }
+        fn on_empty(&mut self, _e: &BytesStart<'_>) {
+            self.events.push("empty".to_string());
+        }
+        fn on_text(&mut self, text: &str) {
+            self.events.push(format!("text:{text}"));
+        }
+        fn on_end(&mut self, _e: &BytesEnd<'_>) {
+            self.events.push("end".to_string());
+        }
+    }
+
+    enum Expect {
+        Ok,
+        Eof(usize),
+        Malformed,
+    }
+
+    fn check(name: &str, xml: &str, trim: bool, expect: &Expect) {
+        let mut h = Recorder::default();
+        let got = run_xml_loop_with(xml, &mut h, trim);
+        match (expect, got) {
+            (Expect::Ok, Ok(())) => {}
+            (Expect::Eof(n), Err(XmlTruncated::UnexpectedEof { open })) => {
+                assert_eq!(open, *n, "{name} (trim={trim}): 未閉の深さ");
+            }
+            (Expect::Malformed, Err(XmlTruncated::Malformed { pos, message })) => {
+                assert!(pos <= xml.len() as u64, "{name}: pos={pos}");
+                assert!(!message.is_empty(), "{name}: message が空");
+            }
+            (_, got) => panic!("{name} (trim={trim}): 想定外の結果 {got:?}"),
+        }
+    }
+
+    #[test]
+    fn run_xml_loop_reports_truncation_by_case() {
+        let cases: Vec<(&str, &str, Expect)> = vec![
+            ("整形式", "<r><a>x</a><b>tail</b></r>", Expect::Ok),
+            ("空入力", "", Expect::Ok),
+            ("閉じタグ欠落", "<r><a>x</a><b>tail</b>", Expect::Eof(1)),
+            ("要素の途中で切れる", "<r><a>x</a><b>ta", Expect::Eof(2)),
+            ("終了タグ不一致", "<r><a>x</b>", Expect::Malformed),
+            ("& の漏れ", "<r><a>x & y</a>", Expect::Malformed),
+            ("Empty は深さを変えない", "<r><a/><b/></r>", Expect::Ok),
+            ("Empty だけ残して閉じない", "<r><a/>", Expect::Eof(1)),
+            ("End が先行", "</a><b>x</b>", Expect::Malformed),
+            ("対の無い End", "<r></r></r>", Expect::Malformed),
+        ];
+        for (name, xml, expect) in &cases {
+            check(name, xml, false, expect);
+            check(name, xml, true, expect);
+        }
+    }
+
+    #[test]
+    fn run_xml_loop_delivers_events_before_truncation() {
+        let mut h = Recorder::default();
+        let r = run_xml_loop("<r><a>x</a><b>ta", &mut h);
+        assert_eq!(r, Err(XmlTruncated::UnexpectedEof { open: 2 }));
+        assert_eq!(
+            h.events,
+            vec!["start:1", "start:1", "text:x", "end", "start:1", "text:ta"]
+        );
+    }
+
+    #[test]
+    fn run_xml_loop_delivers_events_before_malformed() {
+        let mut h = Recorder::default();
+        let r = run_xml_loop("<r><a>x</b>", &mut h);
+        assert!(matches!(r, Err(XmlTruncated::Malformed { .. })), "{r:?}");
+        assert_eq!(h.events, vec!["start:1", "start:1", "text:x"]);
+    }
+
+    #[test]
+    fn finish_wraps_partial_with_cause() {
+        assert_eq!(finish(Ok(()), 5).unwrap(), 5);
+        let cause = XmlTruncated::UnexpectedEof { open: 3 };
+        let t = finish(Err(cause.clone()), 5).unwrap_err();
+        assert_eq!(t.partial, 5);
+        assert_eq!(t.cause, cause);
+    }
+
+    fn eof(open: usize) -> XmlTruncated {
+        XmlTruncated::UnexpectedEof { open }
+    }
+
+    fn err(partial: Vec<&str>, open: usize) -> Result<Vec<String>, Truncated<Vec<String>>> {
+        Err(Truncated {
+            partial: partial.into_iter().map(String::from).collect(),
+            cause: eof(open),
+        })
+    }
+
+    fn ok(v: Vec<&str>) -> Result<Vec<String>, Truncated<Vec<String>>> {
+        Ok(v.into_iter().map(String::from).collect())
+    }
+
+    #[test]
+    fn collect_tag_texts_and_attr_values_keep_partial_on_truncation() {
+        let t = collect_tag_texts("<r><t>a</t><t>b</t>", "t").unwrap_err();
+        assert_eq!(t.partial, vec!["a", "b"]);
+        assert_eq!(t.cause, eof(1));
+
+        let t = collect_attr_values(r#"<r><p n="x"/><p n="y"/>"#, &["p"], "n").unwrap_err();
+        assert_eq!(t.partial, vec!["x", "y"]);
+        assert_eq!(t.cause, eof(1));
+    }
+
+    #[test]
+    fn extract_chart_texts_reads_both_collectors_even_when_truncated() {
+        // `t` と `v` の両方を最後まで読み、部分結果を連結する（前者の Err で後者を捨てない）
+        let t = extract_chart_texts("<c><t>title</t><v>cat</v><v>12</v>").unwrap_err();
+        assert_eq!(t.partial, vec!["title", "cat"]);
+        assert_eq!(t.cause, eof(1));
+    }
+
+    #[test]
+    fn extract_diagram_texts_keeps_partial_on_truncation() {
+        let t = extract_diagram_texts("<d><t>x</t><t></t><t>y</t>").unwrap_err();
+        assert_eq!(t.partial, vec!["x", "y"]);
+    }
+
+    #[test]
+    fn concat_partial_keeps_both_sides_and_the_first_cause() {
+        assert_eq!(
+            concat_partial(ok(vec!["a"]), ok(vec!["b"])).unwrap(),
+            vec!["a", "b"]
+        );
+        let t = concat_partial(err(vec!["a"], 1), ok(vec!["b"])).unwrap_err();
+        assert_eq!((t.partial, t.cause), (vec!["a".into(), "b".into()], eof(1)));
+        let t = concat_partial(ok(vec!["a"]), err(vec!["b"], 2)).unwrap_err();
+        assert_eq!((t.partial, t.cause), (vec!["a".into(), "b".into()], eof(2)));
+        let t = concat_partial(err(vec!["a"], 1), err(vec!["b"], 2)).unwrap_err();
+        assert_eq!((t.partial, t.cause), (vec!["a".into(), "b".into()], eof(1)));
+    }
+
+    #[test]
+    fn map_partial_maps_ok_and_partial() {
+        let len = |v: Vec<String>| v.len();
+        assert_eq!(map_partial(ok(vec!["a", "b"]), len).unwrap(), 2);
+        let t = map_partial(err(vec!["a"], 3), len).unwrap_err();
+        assert_eq!((t.partial, t.cause), (1, eof(3)));
+    }
+
+    #[test]
+    fn xml_truncated_display_is_japanese() {
+        assert_eq!(
+            XmlTruncated::UnexpectedEof { open: 2 }.to_string(),
+            "2 個の要素が閉じられないまま終わっています"
+        );
+        assert_eq!(
+            XmlTruncated::Malformed {
+                pos: 12,
+                message: "boom".to_string()
+            }
+            .to_string(),
+            "12 バイト目で XML の構文エラー: boom"
+        );
     }
 }

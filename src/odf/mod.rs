@@ -13,8 +13,8 @@ use zip::ZipArchive;
 use crate::criteria::SearchCriteria;
 use crate::matcher::{MATCH_CONTEXT_CHARS, highlight_match};
 use crate::result::{ItemType, MatchResult};
-use crate::xml_util::{XmlParseHandler, run_xml_loop_with};
-use crate::zip_util::PartFailures;
+use crate::xml_util::{Truncated, XmlParseHandler, XmlTruncated, finish, run_xml_loop_with};
+use crate::zip_util::{PartFailures, require};
 use regex::Regex;
 
 pub(super) use crate::xml_util::attr_str;
@@ -22,12 +22,19 @@ pub(super) use crate::xml_util::attr_str;
 /// ODF 3形式（odt / ods / odp）に共通するエントリ処理。
 /// content.xml（必須）と styles.xml（任意）を読み、取り消し線スタイル名を集めてから
 /// `parse` に渡す。`kind` は "ODT" 等のエラーメッセージ用ラベル。
+/// `parse` は `content.xml` の結果を返す（打ち切りならファイル全体の `Err`）。
+/// `styles.xml` を読む形式（ODP のマスター）は、渡される `failures` に `absorb` する。
 /// 結果の `file_name` は searcher.rs がルートからの相対パスへ上書きする（DP-PARSER-4）。
 pub(super) fn search_odf_file(
     kind: &str,
     path: &Path,
     criteria: &SearchCriteria,
-    parse: impl FnOnce(&str, &str, &HashSet<String>) -> Vec<MatchResult>,
+    parse: impl FnOnce(
+        &str,
+        &str,
+        &HashSet<String>,
+        &mut PartFailures,
+    ) -> Result<Vec<MatchResult>, Truncated<Vec<MatchResult>>>,
 ) -> Result<(Vec<MatchResult>, Vec<String>), String> {
     let file = std::fs::File::open(path).map_err(|e| format!("{kind} オープンエラー: {e}"))?;
     let mut zf = ZipArchive::new(file).map_err(|e| format!("{kind} ZIP エラー: {e}"))?;
@@ -45,13 +52,23 @@ pub(super) fn search_odf_file(
     }
     .unwrap_or_default();
 
+    // 取り消し線の判定に使う文書が打ち切られていたら、どの文書かを示して Err にする
     let strike_styles = if criteria.skip_strikethrough {
-        collect_strike_styles(&content_xml, &styles_xml)
+        let mut set = require("content.xml", collect_strike_styles(&content_xml, ""))?;
+        set.extend(require(
+            "styles.xml",
+            collect_strike_styles("", &styles_xml),
+        )?);
+        set
     } else {
         HashSet::new()
     };
 
-    let mut results = parse(&content_xml, &styles_xml, &strike_styles);
+    // content.xml は本体なので、打ち切りはファイル全体の Err にする
+    let mut results = require(
+        "content.xml",
+        parse(&content_xml, &styles_xml, &strike_styles, &mut failures),
+    )?;
 
     let abs_path = path.to_string_lossy().to_string();
     let basename = path
@@ -120,9 +137,16 @@ pub(super) fn col_to_label(col: usize) -> String {
     result.chars().rev().collect()
 }
 
-/// content.xml と styles.xml から取り消し線スタイル名セットを収集する
-pub(super) fn collect_strike_styles(content_xml: &str, styles_xml: &str) -> HashSet<String> {
+/// content.xml と styles.xml から取り消し線スタイル名セットを収集する。
+///
+/// 両方の文書を最後まで読み、打ち切りがあれば先に打ち切られた側の原因を返す
+/// （`partial` は両方から集めた分）。
+pub(super) fn collect_strike_styles(
+    content_xml: &str,
+    styles_xml: &str,
+) -> Result<HashSet<String>, Truncated<HashSet<String>>> {
     let mut set = HashSet::new();
+    let mut cause: Option<XmlTruncated> = None;
     for xml in &[content_xml, styles_xml] {
         if xml.is_empty() {
             continue;
@@ -132,9 +156,11 @@ pub(super) fn collect_strike_styles(content_xml: &str, styles_xml: &str) -> Hash
             cur_name: None,
             set: &mut set,
         };
-        run_xml_loop_with(xml, &mut handler, true);
+        if let Err(c) = run_xml_loop_with(xml, &mut handler, true) {
+            cause.get_or_insert(c);
+        }
     }
-    set
+    finish(cause.map_or(Ok(()), Err), set)
 }
 
 /// `collect_strike_styles` 用ハンドラー。開始タグと空要素は同じ処理にする。
@@ -213,7 +239,7 @@ mod tests {
             </style:style>
           </office:automatic-styles>
         </office:document-content>"#;
-        let styles = collect_strike_styles(xml, "");
+        let styles = collect_strike_styles(xml, "").unwrap();
         assert!(styles.contains("T1"), "T1 は取り消し線スタイルのはず");
         assert!(
             !styles.contains("T2"),
@@ -257,11 +283,11 @@ mod xml_loop_migration_characterization {
               </style:style>\n\
             </office:document-styles>";
         assert_eq!(
-            collect_strike_styles(content, styles),
+            collect_strike_styles(content, styles).unwrap(),
             set(&["T1", "A & B", "S1"])
         );
         assert_eq!(
-            collect_strike_styles(content, ""),
+            collect_strike_styles(content, "").unwrap(),
             set(&["T1", "A & B"]),
             "styles.xml が空でも content.xml の分は集める"
         );
@@ -275,7 +301,7 @@ mod xml_loop_migration_characterization {
               <style:style style:name=\"Lone\"/>\
               <style:text-properties text:strike-through-style=\"solid\"/>\
             </r>";
-        assert_eq!(collect_strike_styles(leaky, ""), set(&["Lone"]));
+        assert_eq!(collect_strike_styles(leaky, "").unwrap(), set(&["Lone"]));
 
         // cur_name は文書をまたいで持ち越さない（content.xml の末尾の `Lone` が
         // styles.xml の style 外の text-properties に帰属しない）
@@ -283,6 +309,174 @@ mod xml_loop_migration_characterization {
         let styles = "<r xmlns:style=\"s\" xmlns:text=\"t\">\
               <style:text-properties text:strike-through-style=\"solid\"/>\
             </r>";
-        assert_eq!(collect_strike_styles(content, styles), set(&[]));
+        assert_eq!(collect_strike_styles(content, styles).unwrap(), set(&[]));
+    }
+}
+
+/// `search_odf_file` 経由で、`content.xml`・`styles.xml` の打ち切りの扱いを固定する
+/// （`ARCHITECTURE.md` DP-PARSER-16）。
+#[cfg(test)]
+mod truncation_tests {
+    use super::*;
+    use std::io::Write;
+    use zip::write::{SimpleFileOptions, ZipWriter};
+
+    const NS: &str = r#"xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0""#;
+
+    /// 形式ごとの、整形式の `content.xml` と、終了タグを落として切った版
+    fn content(kind: &str, cut: bool) -> String {
+        let (open, body, close) = match kind {
+            "odt" => (
+                "<office:body><office:text>",
+                "<text:p>alphatext</text:p>",
+                "</office:text></office:body>",
+            ),
+            "ods" => (
+                "<office:body><office:spreadsheet><table:table table:name=\"S1\">",
+                "<table:table-row><table:table-cell><text:p>alphatext</text:p></table:table-cell></table:table-row>",
+                "</table:table></office:spreadsheet></office:body>",
+            ),
+            "odp" => (
+                "<office:body><office:presentation><draw:page>",
+                "<draw:text-box><text:p>alphatext</text:p></draw:text-box>",
+                "</draw:page></office:presentation></office:body>",
+            ),
+            _ => unreachable!(),
+        };
+        let tail = if cut {
+            ""
+        } else {
+            "</office:document-content>"
+        };
+        let close = if cut { "" } else { close };
+        format!("<office:document-content {NS}>{open}{body}{close}{tail}")
+    }
+
+    /// マスターを 1 つ持つ、整形式の `styles.xml`
+    fn styles(cut: bool) -> String {
+        let tail = if cut {
+            ""
+        } else {
+            "</office:master-styles></office:document-styles>"
+        };
+        format!(
+            "<office:document-styles {NS}><office:master-styles><draw:master-page><draw:text-box><text:p>MasterText</text:p></draw:text-box></draw:master-page>{tail}"
+        )
+    }
+
+    fn run(
+        kind: &str,
+        content_xml: &str,
+        styles_xml: Option<&str>,
+        criteria: &SearchCriteria,
+    ) -> Result<(Vec<MatchResult>, Vec<String>), String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("t.{kind}"));
+        let mut zip = ZipWriter::new(std::fs::File::create(&path).unwrap());
+        let mut parts = vec![("content.xml", content_xml)];
+        if let Some(s) = styles_xml {
+            parts.push(("styles.xml", s));
+        }
+        for (name, body) in parts {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        let pattern = Regex::new("alphatext|MasterText").unwrap();
+        match kind {
+            "odt" => odt::search_odt_file_with_warnings(&path, criteria, &pattern),
+            "ods" => ods::search_ods_file_with_warnings(&path, criteria, &pattern),
+            "odp" => odp::search_odp_file_with_warnings(&path, criteria, &pattern),
+            _ => unreachable!(),
+        }
+    }
+
+    fn strike() -> SearchCriteria {
+        SearchCriteria {
+            skip_strikethrough: true,
+            ..Default::default()
+        }
+    }
+
+    fn texts(results: &[MatchResult]) -> Vec<&str> {
+        results.iter().map(|r| r.full_value.as_str()).collect()
+    }
+
+    #[test]
+    fn well_formed_content_and_styles_have_no_warnings() {
+        for kind in ["odt", "ods", "odp"] {
+            for criteria in [SearchCriteria::default(), strike()] {
+                let (results, warnings) =
+                    run(kind, &content(kind, false), Some(&styles(false)), &criteria).unwrap();
+                assert!(
+                    texts(&results).contains(&"alphatext"),
+                    "{kind}: {results:?}"
+                );
+                assert!(warnings.is_empty(), "{kind}: {warnings:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn truncated_content_xml_fails_the_whole_file() {
+        for kind in ["odt", "ods", "odp"] {
+            for criteria in [SearchCriteria::default(), strike()] {
+                let err =
+                    run(kind, &content(kind, true), Some(&styles(false)), &criteria).unwrap_err();
+                assert!(
+                    err.contains("content.xml") && err.contains("壊れています"),
+                    "{kind}: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn truncated_styles_xml_fails_the_whole_file_only_when_skipping_strikethrough() {
+        for kind in ["odt", "ods", "odp"] {
+            let err = run(kind, &content(kind, false), Some(&styles(true)), &strike()).unwrap_err();
+            assert!(
+                err.contains("styles.xml") && err.contains("壊れています"),
+                "{kind}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn truncated_styles_xml_is_not_parsed_by_odt_and_ods_without_skipping_strikethrough() {
+        // odt・ods は、取り消し線を除外しないときは styles.xml を解析しない。
+        // 壊れていても、検索で失うものは無いので、通知もしない（DP-XML-9 の残る限界）
+        for kind in ["odt", "ods"] {
+            let (results, warnings) = run(
+                kind,
+                &content(kind, false),
+                Some(&styles(true)),
+                &SearchCriteria::default(),
+            )
+            .unwrap();
+            assert!(!results.is_empty(), "{kind}: 結果が空");
+            assert!(warnings.is_empty(), "{kind}: {warnings:?}");
+        }
+    }
+
+    #[test]
+    fn truncated_odp_master_warns_and_keeps_the_file() {
+        let (results, warnings) = run(
+            "odp",
+            &content("odp", false),
+            Some(&styles(true)),
+            &SearchCriteria::default(),
+        )
+        .unwrap();
+        let got = texts(&results);
+        assert!(
+            got.contains(&"alphatext") && got.contains(&"MasterText"),
+            "{got:?}"
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("styles.xml") && warnings[0].contains("XML が途中で壊れています"),
+            "{warnings:?}"
+        );
     }
 }

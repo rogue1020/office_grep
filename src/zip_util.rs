@@ -2,7 +2,7 @@ use quick_xml::XmlVersion;
 use quick_xml::events::{BytesEnd, BytesRef, BytesStart};
 use std::io::Read;
 
-use crate::xml_util::{XmlParseHandler, run_xml_loop, run_xml_loop_with};
+use crate::xml_util::{Truncated, XmlParseHandler, finish, run_xml_loop, run_xml_loop_with};
 
 /// quick-xml 0.39 では `&entity;` が `Event::GeneralRef` として分離される。
 /// 定義済みエンティティ名（`lt`, `gt`, `amp`, `quot`, `apos`）を解決して文字列を返す。
@@ -46,6 +46,23 @@ impl PartFailures {
         self.by_part.insert(key.to_string(), reason);
     }
 
+    /// XML が途中で壊れていたパートの部分結果を受け取り、理由を記録する。
+    ///
+    /// `Ok` はそのまま返す。`Err` は理由を `by_part` に残して `partial`（打ち切りまでに
+    /// 読めた分）を返すので、呼び出し側は読めた部分だけで検索を続けられる。
+    pub(crate) fn absorb<T>(&mut self, part: &str, r: Result<T, Truncated<T>>) -> T {
+        match r {
+            Ok(v) => v,
+            Err(t) => {
+                self.by_part.insert(
+                    part.to_string(),
+                    format!("{part}: XML が途中で壊れています（{}）", t.cause),
+                );
+                t.partial
+            }
+        }
+    }
+
     /// スキップ一覧に載せる警告にする。失敗がなければ空で、あれば 1 件にまとめる
     /// （パートを大量に持つ細工されたファイルが、一覧を埋めないようにする）。
     pub fn into_warnings(self) -> Vec<String> {
@@ -69,6 +86,13 @@ impl PartFailures {
             reasons.join("、")
         )]
     }
+}
+
+/// 重要パート（壊れていたらファイル全体を信用できない）の XML 打ち切りを `Err(String)` にする。
+///
+/// 文体は [`read_zip_entry_result`] の `Err` と揃える。部分結果は捨てる。
+pub(crate) fn require<T>(part: &str, r: Result<T, Truncated<T>>) -> Result<T, String> {
+    r.map_err(|t| format!("{part} が壊れています（{}）", t.cause))
 }
 
 /// ZIP エントリを文字列として読み込む。
@@ -165,7 +189,9 @@ pub fn zip_names(zf: &zip::ZipArchive<std::fs::File>) -> Vec<String> {
 /// タグ名 → 表示ラベルの対応表に従って XML をパースし、(ラベル, 値) のリストを返す。
 /// core.xml / app.xml のように「決まった要素のテキストをそのまま拾う」パート専用。
 /// custom.xml は name 属性がキーになるため `parse_custom_props` が別実装を持つ。
-fn parse_labeled_props(xml: &str, labels: &[(&str, &str)]) -> Vec<(String, String)> {
+///
+/// 打ち切りは `Err(Truncated)` で返し、`partial` に打ち切りまでに読めた分を持つ。
+fn parse_labeled_props(xml: &str, labels: &[(&str, &str)]) -> Result<Props, Truncated<Props>> {
     let mut handler = LabeledPropsHandler {
         labels,
         current_label: None,
@@ -173,10 +199,12 @@ fn parse_labeled_props(xml: &str, labels: &[(&str, &str)]) -> Vec<(String, Strin
         run: String::new(),
         results: Vec::new(),
     };
-    run_xml_loop(xml, &mut handler);
-    handler.results
+    let r = run_xml_loop(xml, &mut handler);
+    finish(r, handler.results)
 }
 
+/// docProps の (フィールド名, 値) ペアのリスト（打ち切りの部分結果もこの型）。
+type Props = Vec<(String, String)>;
 /// `parse_labeled_props` 用ハンドラー。
 struct LabeledPropsHandler<'a> {
     labels: &'a [(&'a str, &'a str)],
@@ -239,7 +267,7 @@ impl XmlParseHandler for LabeledPropsHandler<'_> {
 }
 
 /// docProps/core.xml をパースして (フィールド名, 値) ペアのリストを返す
-fn parse_core_props(xml: &str) -> Vec<(String, String)> {
+fn parse_core_props(xml: &str) -> Result<Props, Truncated<Props>> {
     parse_labeled_props(
         xml,
         &[
@@ -254,15 +282,15 @@ fn parse_core_props(xml: &str) -> Vec<(String, String)> {
 
 /// docProps/custom.xml をパースして (プロパティ名, 値) ペアのリストを返す
 /// property 要素の name 属性をキー、子要素（vt:lpwstr 等、型は問わない）のテキストを値として返す
-fn parse_custom_props(xml: &str) -> Vec<(String, String)> {
+fn parse_custom_props(xml: &str) -> Result<Props, Truncated<Props>> {
     let mut handler = CustomPropsHandler {
         current_name: None,
         buf: String::new(),
         run: String::new(),
         results: Vec::new(),
     };
-    run_xml_loop(xml, &mut handler);
-    handler.results
+    let r = run_xml_loop(xml, &mut handler);
+    finish(r, handler.results)
 }
 
 /// `parse_custom_props` 用ハンドラー。
@@ -323,7 +351,7 @@ impl XmlParseHandler for CustomPropsHandler {
 
 /// docProps/app.xml をパースして (フィールド名, 値) ペアのリストを返す
 /// 取得対象: Company（会社名）/ Manager（管理者）。他の統計フィールドはテキスト検索価値がないため対象外
-fn parse_app_props(xml: &str) -> Vec<(String, String)> {
+fn parse_app_props(xml: &str) -> Result<Props, Truncated<Props>> {
     parse_labeled_props(xml, &[("Company", "会社名"), ("Manager", "管理者")])
 }
 
@@ -334,7 +362,7 @@ pub fn read_doc_props(
     zf: &mut zip::ZipArchive<std::fs::File>,
     failures: &mut PartFailures,
 ) -> Vec<(String, String)> {
-    type PropParser = fn(&str) -> Vec<(String, String)>;
+    type PropParser = fn(&str) -> Result<Props, Truncated<Props>>;
     const PARTS: &[(&str, PropParser)] = &[
         ("docProps/core.xml", parse_core_props),
         ("docProps/custom.xml", parse_custom_props),
@@ -343,7 +371,7 @@ pub fn read_doc_props(
     let mut out = Vec::new();
     for (entry, parse) in PARTS {
         if let Some(xml) = failures.read(zf, entry) {
-            out.extend(parse(&xml));
+            out.extend(failures.absorb(entry, parse(&xml)));
         }
     }
     out
@@ -351,11 +379,16 @@ pub fn read_doc_props(
 
 /// rels XML をパースして (id, target) の HashMap を返す
 /// xlsx/docx/pptx の各 .rels ファイルに共通して使用する
-pub fn parse_rels(xml: &str) -> std::collections::HashMap<String, String> {
+///
+/// 打ち切りは `Err(Truncated)` で返し、`partial` に打ち切りまでに読めた分を持つ。
+pub fn parse_rels(xml: &str) -> Result<Rels, Truncated<Rels>> {
     let mut handler = RelsHandler::default();
-    run_xml_loop_with(xml, &mut handler, true);
-    handler.map
+    let r = run_xml_loop_with(xml, &mut handler, true);
+    finish(r, handler.map)
 }
+
+/// rels の (Id → Target) の対応。
+pub type Rels = std::collections::HashMap<String, String>;
 
 /// `parse_rels` 用ハンドラー。
 #[derive(Default)]
@@ -566,7 +599,7 @@ mod tests {
           <cp:keywords>キーワード1</cp:keywords>
           <dc:description>テスト説明</dc:description>
         </cp:coreProperties>"#;
-        let props = parse_core_props(xml);
+        let props = parse_core_props(xml).unwrap();
         assert_eq!(props.len(), 5);
         assert_eq!(
             props[0],
@@ -591,7 +624,7 @@ mod tests {
                                      xmlns:dc="http://purl.org/dc/elements/1.1/">
           <dc:title>Only Title</dc:title>
         </coreProperties>"#;
-        let props = parse_core_props(xml);
+        let props = parse_core_props(xml).unwrap();
         assert_eq!(props.len(), 1);
         assert_eq!(props[0].0, "タイトル");
     }
@@ -602,7 +635,7 @@ mod tests {
         let xml = r#"<coreProperties xmlns:dc="http://purl.org/dc/elements/1.1/">
           <dc:title>  </dc:title>
         </coreProperties>"#;
-        let props = parse_core_props(xml);
+        let props = parse_core_props(xml).unwrap();
         assert_eq!(props.len(), 0, "空白のみの値はスキップされる");
     }
 
@@ -615,7 +648,7 @@ mod tests {
           <Relationship Id="rId1" Target="worksheets/sheet1.xml"/>
           <Relationship Id="rId2" Target="worksheets/sheet2.xml"/>
         </Relationships>"#;
-        let map = parse_rels(xml);
+        let map = parse_rels(xml).unwrap();
         assert_eq!(map.len(), 2);
         assert_eq!(map["rId1"], "worksheets/sheet1.xml");
         assert_eq!(map["rId2"], "worksheets/sheet2.xml");
@@ -624,7 +657,7 @@ mod tests {
     #[test]
     fn parse_rels_empty() {
         let xml = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#;
-        let map = parse_rels(xml);
+        let map = parse_rels(xml).unwrap();
         assert!(map.is_empty());
     }
 
@@ -637,7 +670,7 @@ mod tests {
           <Relationship Id="rId1" Target="worksheets/sheet1.xml"/>
           <Other Id="rId9" Target="should/not/appear.xml"/>
         </Relationships>"#;
-        let map = parse_rels(xml);
+        let map = parse_rels(xml).unwrap();
         assert_eq!(map.len(), 1, "Relationship 以外の要素は収集しない");
         assert_eq!(map["rId1"], "worksheets/sheet1.xml");
     }
@@ -651,7 +684,7 @@ mod tests {
         <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
           <Relationship Id="rId1" Target="http://a.example/?x=1&amp;y=2"/>
         </Relationships>"#;
-        let map = parse_rels(xml);
+        let map = parse_rels(xml).unwrap();
         // &amp; → & が解除されて返ること
         assert_eq!(
             map.get("rId1").map(|s| s.as_str()),
@@ -675,7 +708,7 @@ mod tests {
             <vt:i4>3</vt:i4>
           </property>
         </Properties>"#;
-        let props = parse_custom_props(xml);
+        let props = parse_custom_props(xml).unwrap();
         assert_eq!(props.len(), 2);
         assert_eq!(
             props[0],
@@ -698,7 +731,7 @@ mod tests {
             </vt:vector>
           </property>
         </Properties>"#;
-        let props = parse_custom_props(xml);
+        let props = parse_custom_props(xml).unwrap();
         // 区切り文字なしで連結されるのは現挙動の固定であり、意図した仕様ではない
         assert_eq!(
             props,
@@ -712,7 +745,7 @@ mod tests {
         let xml = r#"<Properties xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">
           <property fmtid="{...}" pid="2"><vt:lpwstr>名前なし</vt:lpwstr></property>
         </Properties>"#;
-        let props = parse_custom_props(xml);
+        let props = parse_custom_props(xml).unwrap();
         assert!(
             props.is_empty(),
             "name 属性が無い property はスキップされる"
@@ -724,7 +757,7 @@ mod tests {
         let xml = r#"<Properties xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">
           <property fmtid="{...}" pid="2" name="空欄"><vt:lpwstr>  </vt:lpwstr></property>
         </Properties>"#;
-        let props = parse_custom_props(xml);
+        let props = parse_custom_props(xml).unwrap();
         assert!(props.is_empty(), "空白のみの値はスキップされる");
     }
 
@@ -739,7 +772,7 @@ mod tests {
           <Manager>山田太郎</Manager>
           <Pages>1</Pages>
         </Properties>"#;
-        let props = parse_app_props(xml);
+        let props = parse_app_props(xml).unwrap();
         assert_eq!(props.len(), 2, "Company/Manager 以外は対象外");
         assert_eq!(
             props[0],
@@ -754,7 +787,7 @@ mod tests {
           <Company></Company>
           <Manager>担当者A</Manager>
         </Properties>"#;
-        let props = parse_app_props(xml);
+        let props = parse_app_props(xml).unwrap();
         assert_eq!(props.len(), 1);
         assert_eq!(props[0].0, "管理者");
     }
@@ -764,7 +797,7 @@ mod tests {
         let xml = r#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">
           <Application>Microsoft Office Excel</Application>
         </Properties>"#;
-        let props = parse_app_props(xml);
+        let props = parse_app_props(xml).unwrap();
         assert!(props.is_empty());
     }
 }
@@ -797,7 +830,8 @@ mod xml_loop_migration_characterization {
                 ("creator", "作成者"),
                 ("description", "説明"),
             ],
-        );
+        )
+        .unwrap();
         assert_eq!(
             got,
             vec![pair("タイトル", "Hello   World"), pair("作成者", "Alice")]
@@ -811,7 +845,7 @@ mod xml_loop_migration_characterization {
         let xml = "<cp:coreProperties xmlns:cp=\"x\" xmlns:dc=\"y\">\
               <dc:description/><dc:language>ja</dc:language>\
             </cp:coreProperties>";
-        let got = parse_labeled_props(xml, &[("description", "説明")]);
+        let got = parse_labeled_props(xml, &[("description", "説明")]).unwrap();
         assert_eq!(got, Vec::<(String, String)>::new());
     }
 
@@ -819,7 +853,7 @@ mod xml_loop_migration_characterization {
     fn labeled_props_any_end_tag_closes_the_label() {
         // 入れ子の子要素の終了タグでラベルが閉じる。以降のテキストは捨てられる（現状の固定）
         let xml = "<r><title><b>x</b>y</title></r>";
-        let got = parse_labeled_props(xml, &[("title", "T")]);
+        let got = parse_labeled_props(xml, &[("title", "T")]).unwrap();
         assert_eq!(got, vec![pair("T", "x")]);
     }
 
@@ -827,14 +861,14 @@ mod xml_loop_migration_characterization {
     fn labeled_props_keeps_entity_references_and_surrounding_spaces() {
         // 実体参照は文字に直り、参照の前後の空白は保たれる（端の空白だけが落ちる）。
         let xml = "<r><title>A &amp; B</title><creator>R&amp;D</creator></r>";
-        let got = parse_labeled_props(xml, &[("title", "T"), ("creator", "C")]);
+        let got = parse_labeled_props(xml, &[("title", "T"), ("creator", "C")]).unwrap();
         assert_eq!(got, vec![pair("T", "A & B"), pair("C", "R&D")]);
     }
 
     #[test]
     fn labeled_props_resolves_all_five_predefined_entities() {
         let xml = "<r><title>&lt; &gt; &quot; &apos; &amp;</title></r>";
-        let got = parse_labeled_props(xml, &[("title", "T")]);
+        let got = parse_labeled_props(xml, &[("title", "T")]).unwrap();
         assert_eq!(got, vec![pair("T", "< > \" ' &")]);
     }
 
@@ -850,7 +884,7 @@ mod xml_loop_migration_characterization {
               <property pid=\"6\" name=\"A &amp; B\"><vt:lpwstr>v</vt:lpwstr></property>\n\
               <property pid=\"7\" name=\"Multi\"><vt:lpwstr>a</vt:lpwstr><vt:i4>5</vt:i4></property>\n\
             </Properties>";
-        let got = parse_custom_props(xml);
+        let got = parse_custom_props(xml).unwrap();
         assert_eq!(
             got,
             vec![
@@ -866,7 +900,7 @@ mod xml_loop_migration_characterization {
         // 実体参照は文字に直り、参照の前後の空白は保たれる（端の空白だけが落ちる）。
         let xml = "<Properties><property name=\"Mixed\"><vt:lpwstr>A &amp; B</vt:lpwstr></property>\
                    <property name=\"Co\"><vt:lpwstr>R&amp;D</vt:lpwstr></property></Properties>";
-        let got = parse_custom_props(xml);
+        let got = parse_custom_props(xml).unwrap();
         assert_eq!(got, vec![pair("Mixed", "A & B"), pair("Co", "R&D")]);
     }
 
@@ -874,7 +908,7 @@ mod xml_loop_migration_characterization {
     fn custom_props_still_concatenates_child_elements_without_separator() {
         // 旧実装（`trim_text(true)`）の振る舞いの固定: 子要素の間の空白（改行・インデント）は落ち、"ab" になる。
         let xml = "<Properties><property name=\"n\"><vt:vector><vt:lpwstr>a</vt:lpwstr>\n  <vt:lpwstr>b</vt:lpwstr></vt:vector></property></Properties>";
-        let got = parse_custom_props(xml);
+        let got = parse_custom_props(xml).unwrap();
         assert_eq!(got, vec![pair("n", "ab")]);
     }
 
@@ -883,14 +917,14 @@ mod xml_loop_migration_characterization {
         // 空要素は要素境界。前後のテキストのまとまりが個別に両端トリムされ、"xy" になる
         // （旧実装の `trim_text(true)` と同じ）。
         let xml = "<r><title>x <br/> y</title></r>";
-        let got = parse_labeled_props(xml, &[("title", "T")]);
+        let got = parse_labeled_props(xml, &[("title", "T")]).unwrap();
         assert_eq!(got, vec![pair("T", "xy")]);
     }
 
     #[test]
     fn custom_props_trims_each_run_around_empty_element() {
         let xml = "<Properties><property name=\"n\">x <br/> y</property></Properties>";
-        let got = parse_custom_props(xml);
+        let got = parse_custom_props(xml).unwrap();
         assert_eq!(got, vec![pair("n", "xy")]);
     }
 
@@ -898,7 +932,7 @@ mod xml_loop_migration_characterization {
     fn labeled_props_trims_text_before_a_start_tag() {
         // 開始タグも要素境界。直前のテキスト "x " の末尾が落ち、"xy" になる（旧実装と同じ）。
         let xml = "<r><title>x <b>y</b></title></r>";
-        let got = parse_labeled_props(xml, &[("title", "T")]);
+        let got = parse_labeled_props(xml, &[("title", "T")]).unwrap();
         assert_eq!(got, vec![pair("T", "xy")]);
     }
 
@@ -906,7 +940,7 @@ mod xml_loop_migration_characterization {
     fn custom_props_trims_text_before_a_start_tag() {
         let xml =
             "<Properties><property name=\"n\">x <vt:lpwstr>y</vt:lpwstr></property></Properties>";
-        let got = parse_custom_props(xml);
+        let got = parse_custom_props(xml).unwrap();
         assert_eq!(got, vec![pair("n", "xy")]);
     }
 
@@ -914,14 +948,14 @@ mod xml_loop_migration_characterization {
     fn custom_props_keeps_ideographic_space_between_child_elements() {
         // 要素境界のトリムは ASCII の空白だけ。全角空白（U+3000）は落とさない（旧実装と同じ）。
         let xml = "<Properties><property name=\"n\"><vt:vector><vt:lpstr>営業部\u{3000}</vt:lpstr><vt:lpstr>開発部</vt:lpstr></vt:vector></property></Properties>";
-        let got = parse_custom_props(xml);
+        let got = parse_custom_props(xml).unwrap();
         assert_eq!(got, vec![pair("n", "営業部\u{3000}開発部")]);
     }
 
     #[test]
     fn labeled_props_ideographic_space_is_not_trimmed_at_element_boundaries() {
         let xml = "<r><title>x\u{3000}<br/>\u{3000}y</title></r>";
-        let got = parse_labeled_props(xml, &[("title", "T")]);
+        let got = parse_labeled_props(xml, &[("title", "T")]).unwrap();
         assert_eq!(got, vec![pair("T", "x\u{3000}\u{3000}y")]);
     }
 
@@ -929,14 +963,14 @@ mod xml_loop_migration_characterization {
     fn labeled_props_final_value_is_unicode_trimmed() {
         // 端の全角空白は、`on_end` の最終値の `trim()`（Unicode）が落とす。
         let xml = "<r><title>\u{3000}x\u{3000}</title></r>";
-        let got = parse_labeled_props(xml, &[("title", "T")]);
+        let got = parse_labeled_props(xml, &[("title", "T")]).unwrap();
         assert_eq!(got, vec![pair("T", "x")]);
     }
 
     #[test]
     fn custom_props_final_value_is_unicode_trimmed() {
         let xml = "<Properties><property name=\"n\">\u{3000}x\u{3000}</property></Properties>";
-        let got = parse_custom_props(xml);
+        let got = parse_custom_props(xml).unwrap();
         assert_eq!(got, vec![pair("n", "x")]);
     }
 
@@ -945,14 +979,14 @@ mod xml_loop_migration_characterization {
         // 旧実装（`AB`）との既知の差。コメント・PI・CDATA のイベントは `run_xml_loop` が捨てるので
         // 要素境界にならず、前後のテキストが 1 つのまとまりとして扱われ、中の空白が残る。
         let xml = "<r><title>A <!--c--> B</title></r>";
-        let got = parse_labeled_props(xml, &[("title", "T")]);
+        let got = parse_labeled_props(xml, &[("title", "T")]).unwrap();
         assert_eq!(got, vec![pair("T", "A  B")]);
     }
 
     #[test]
     fn custom_props_resolves_all_five_predefined_entities() {
         let xml = "<Properties><property name=\"E\"><vt:lpwstr>&lt; &gt; &quot; &apos; &amp;</vt:lpwstr></property></Properties>";
-        let got = parse_custom_props(xml);
+        let got = parse_custom_props(xml).unwrap();
         assert_eq!(got, vec![pair("E", "< > \" ' &")]);
     }
 
@@ -966,10 +1000,228 @@ mod xml_loop_migration_characterization {
               <Other Id=\"zz\" Target=\"ignored.xml\"/>\n\
               <Relationship Id=\"rId1\" Target=\"dup.xml\"/>\n\
             </Relationships>";
-        let got = parse_rels(xml);
+        let got = parse_rels(xml).unwrap();
         assert_eq!(got.len(), 3);
         assert_eq!(got["rId1"], "dup.xml"); // 同じ Id は後勝ち
         assert_eq!(got["rId2"], "b&c.xml"); // 属性値の実体参照は解決される
         assert_eq!(got["rId3"], ""); // Target 無しは空文字列
+    }
+}
+
+#[cfg(test)]
+mod truncation_failure_tests {
+    use super::*;
+    use crate::xml_util::{Truncated, XmlTruncated};
+
+    fn eof(open: usize) -> XmlTruncated {
+        XmlTruncated::UnexpectedEof { open }
+    }
+
+    fn truncated(partial: Vec<u32>, cause: XmlTruncated) -> Result<Vec<u32>, Truncated<Vec<u32>>> {
+        Err(Truncated { partial, cause })
+    }
+
+    #[test]
+    fn absorb_passes_ok_through_without_recording() {
+        let mut failures = PartFailures::default();
+        let got = failures.absorb("word/document.xml", Ok(vec![1, 2]));
+        assert_eq!(got, vec![1, 2]);
+        assert!(failures.into_warnings().is_empty());
+    }
+
+    #[test]
+    fn absorb_err_records_reason_and_returns_partial() {
+        let mut failures = PartFailures::default();
+        let got = failures.absorb("word/document.xml", truncated(vec![7, 8], eof(2)));
+        assert_eq!(got, vec![7, 8]);
+        assert_eq!(
+            failures.into_warnings(),
+            vec![
+                "ファイルの一部を読めませんでした（word/document.xml: XML が途中で壊れています（2 個の要素が閉じられないまま終わっています））。読めた部分だけを検索しました"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn absorb_malformed_reason_includes_position_and_message() {
+        let mut failures = PartFailures::default();
+        let cause = XmlTruncated::Malformed {
+            pos: 12,
+            message: "boom".to_string(),
+        };
+        let _ = failures.absorb("xl/worksheets/sheet1.xml", truncated(vec![], cause));
+        let warnings = failures.into_warnings();
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].contains(
+                "xl/worksheets/sheet1.xml: XML が途中で壊れています（12 バイト目で XML の構文エラー: boom）"
+            ),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn absorb_same_part_twice_is_one_entry() {
+        let mut failures = PartFailures::default();
+        let _ = failures.absorb("a.xml", truncated(vec![], eof(1)));
+        let _ = failures.absorb("a.xml", truncated(vec![], eof(1)));
+        let warnings = failures.into_warnings();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].matches("a.xml").count(), 1, "{warnings:?}");
+    }
+
+    #[test]
+    fn absorb_records_distinct_parts_in_name_order() {
+        let mut failures = PartFailures::default();
+        let _ = failures.absorb("b.xml", truncated(vec![], eof(1)));
+        let _ = failures.absorb("a.xml", truncated(vec![], eof(1)));
+        let warnings = failures.into_warnings();
+        assert_eq!(warnings.len(), 1);
+        let a = warnings[0].find("a.xml").expect("a.xml");
+        let b = warnings[0].find("b.xml").expect("b.xml");
+        assert!(a < b, "{warnings:?}");
+    }
+
+    #[test]
+    fn require_passes_ok_through() {
+        assert_eq!(require("xl/styles.xml", Ok(vec![1u32])), Ok(vec![1]));
+    }
+
+    #[test]
+    fn require_err_is_a_string_with_part_and_cause() {
+        let r = require("xl/styles.xml", truncated(vec![1], eof(2)));
+        assert_eq!(
+            r,
+            Err(
+                "xl/styles.xml が壊れています（2 個の要素が閉じられないまま終わっています）"
+                    .to_string()
+            )
+        );
+    }
+}
+
+#[cfg(test)]
+mod doc_props_truncation_tests {
+    use super::*;
+    use std::io::Write;
+    use zip::write::{SimpleFileOptions, ZipWriter};
+
+    const CORE: &str = r#"<cp:coreProperties xmlns:cp="c" xmlns:dc="d"><dc:title>TitleOK</dc:title><dc:creator>Alice</dc:creator></cp:coreProperties>"#;
+    /// `CORE` から終了タグを落とした、途中で切れた core.xml（`title` は閉じている）
+    const CORE_CUT: &str = r#"<cp:coreProperties xmlns:cp="c" xmlns:dc="d"><dc:title>TitleOK</dc:title><dc:creator>Alice</dc:creator>"#;
+    const APP: &str =
+        r#"<Properties xmlns="e"><Company>CompanyOK</Company><Manager>Bob</Manager></Properties>"#;
+    const APP_CUT: &str =
+        r#"<Properties xmlns="e"><Company>CompanyOK</Company><Manager>Bob</Manager>"#;
+    const CUSTOM: &str = r#"<Properties xmlns="p"><property name="Dept"><lpwstr>SalesOK</lpwstr></property></Properties>"#;
+    const CUSTOM_CUT: &str =
+        r#"<Properties xmlns="p"><property name="Dept"><lpwstr>SalesOK</lpwstr></property>"#;
+
+    fn run(parts: &[(&str, &str)]) -> (Vec<(String, String)>, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.zip");
+        let mut zip = ZipWriter::new(std::fs::File::create(&path).unwrap());
+        for (name, body) in parts {
+            zip.start_file(*name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        let mut zf = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let mut failures = PartFailures::default();
+        let props = read_doc_props(&mut zf, &mut failures);
+        (props, failures.into_warnings())
+    }
+
+    fn pair(label: &str, value: &str) -> (String, String) {
+        (label.to_string(), value.to_string())
+    }
+
+    #[test]
+    fn well_formed_doc_props_have_no_warnings() {
+        let (props, warnings) = run(&[
+            ("docProps/core.xml", CORE),
+            ("docProps/custom.xml", CUSTOM),
+            ("docProps/app.xml", APP),
+        ]);
+        assert_eq!(
+            props,
+            vec![
+                pair("タイトル", "TitleOK"),
+                pair("作成者", "Alice"),
+                pair("Dept", "SalesOK"),
+                pair("会社名", "CompanyOK"),
+                pair("管理者", "Bob"),
+            ]
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn truncated_core_xml_warns_and_keeps_the_values_before_the_cut() {
+        let (props, warnings) = run(&[("docProps/core.xml", CORE_CUT)]);
+        assert_eq!(
+            props,
+            vec![pair("タイトル", "TitleOK"), pair("作成者", "Alice")]
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("docProps/core.xml")
+                && warnings[0].contains("XML が途中で壊れています"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn truncated_app_xml_warns_and_keeps_the_values_before_the_cut() {
+        let (props, warnings) = run(&[("docProps/app.xml", APP_CUT)]);
+        assert_eq!(
+            props,
+            vec![pair("会社名", "CompanyOK"), pair("管理者", "Bob")]
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("docProps/app.xml")
+                && warnings[0].contains("XML が途中で壊れています"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn truncated_custom_xml_warns_and_keeps_the_values_before_the_cut() {
+        let (props, warnings) = run(&[("docProps/custom.xml", CUSTOM_CUT)]);
+        assert_eq!(props, vec![pair("Dept", "SalesOK")]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("docProps/custom.xml")
+                && warnings[0].contains("XML が途中で壊れています"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn parse_rels_well_formed_is_ok() {
+        let xml = r#"<Relationships xmlns="x"><Relationship Id="rId1" Target="a.xml"/><Relationship Id="rId2" Target="b.xml"/></Relationships>"#;
+        let map = parse_rels(xml).unwrap();
+        assert_eq!(map.len(), 2);
+        assert_eq!(map["rId1"], "a.xml");
+        assert_eq!(map["rId2"], "b.xml");
+    }
+
+    #[test]
+    fn parse_rels_truncated_keeps_the_entries_before_the_cut() {
+        let xml = r#"<Relationships xmlns="x"><Relationship Id="rId1" Target="a.xml"/><Relationship Id="rId2" Target="b.xml"/>"#;
+        let t = parse_rels(xml).unwrap_err();
+        assert_eq!(t.partial.len(), 2, "{:?}", t.partial);
+        assert_eq!(t.partial["rId1"], "a.xml");
+        assert_eq!(t.partial["rId2"], "b.xml");
+        assert!(
+            matches!(
+                t.cause,
+                crate::xml_util::XmlTruncated::UnexpectedEof { open: 1 }
+            ),
+            "{:?}",
+            t.cause
+        );
     }
 }

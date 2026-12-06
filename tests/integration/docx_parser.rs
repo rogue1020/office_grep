@@ -20,7 +20,7 @@ fn paragraphs_plain_text() {
         <w:p><w:r><w:t>Hello</w:t></w:r></w:p>
         <w:p><w:r><w:t>World</w:t></w:r></w:p>
     </root>"#;
-    let result = extract_paragraphs(xml, RunFilter::default());
+    let result = extract_paragraphs(xml, RunFilter::default()).unwrap();
     assert_eq!(result, vec!["Hello", "World"]);
 }
 
@@ -33,7 +33,7 @@ fn paragraphs_multiple_runs_concatenated() {
             <w:r><w:t>Bar</w:t></w:r>
         </w:p>
     </root>"#;
-    let result = extract_paragraphs(xml, RunFilter::default());
+    let result = extract_paragraphs(xml, RunFilter::default()).unwrap();
     assert_eq!(result, vec!["FooBar"]);
 }
 
@@ -49,7 +49,7 @@ fn paragraphs_skip_strikethrough_removes_struck_run() {
             <w:r><w:t>visible</w:t></w:r>
         </w:p>
     </root>"#;
-    let result = extract_paragraphs(xml, skip_strike());
+    let result = extract_paragraphs(xml, skip_strike()).unwrap();
     assert_eq!(result, vec!["visible"]);
 }
 
@@ -65,7 +65,7 @@ fn paragraphs_skip_strikethrough_false_keeps_struck_run() {
             <w:r><w:t>visible</w:t></w:r>
         </w:p>
     </root>"#;
-    let result = extract_paragraphs(xml, RunFilter::default());
+    let result = extract_paragraphs(xml, RunFilter::default()).unwrap();
     assert_eq!(result, vec!["struckvisible"]);
 }
 
@@ -80,7 +80,7 @@ fn paragraphs_strike_explicit_off_keeps_text() {
             </w:r>
         </w:p>
     </root>"#;
-    let result = extract_paragraphs(xml, skip_strike());
+    let result = extract_paragraphs(xml, skip_strike()).unwrap();
     assert_eq!(result, vec!["not struck"]);
 }
 
@@ -95,7 +95,7 @@ fn paragraphs_all_struck_returns_empty() {
             </w:r>
         </w:p>
     </root>"#;
-    let result = extract_paragraphs(xml, skip_strike());
+    let result = extract_paragraphs(xml, skip_strike()).unwrap();
     assert!(result.is_empty());
 }
 
@@ -109,7 +109,7 @@ fn paragraphs_excludes_table_cell_text() {
         </w:tbl>
         <w:p><w:r><w:t>normal paragraph</w:t></w:r></w:p>
     </root>"#;
-    let result = extract_paragraphs(xml, RunFilter::default());
+    let result = extract_paragraphs(xml, RunFilter::default()).unwrap();
     assert_eq!(result, vec!["normal paragraph".to_string()]);
 }
 
@@ -122,8 +122,8 @@ fn paragraphs_and_table_cells_have_no_overlap() {
             <w:tr><w:tc><w:p><w:r><w:t>uniquecellvalue</w:t></w:r></w:p></w:tc></w:tr>
         </w:tbl>
     </root>"#;
-    let paras = extract_paragraphs(xml, RunFilter::default());
-    let cells = extract_table_cells(xml, RunFilter::default());
+    let paras = extract_paragraphs(xml, RunFilter::default()).unwrap();
+    let cells = extract_table_cells(xml, RunFilter::default()).unwrap();
     assert!(
         !paras.iter().any(|p| p.contains("uniquecellvalue")),
         "テーブル内容が段落側にも現れてはならない: {:?}",
@@ -145,7 +145,7 @@ fn paragraphs_nested_table_is_fully_excluded() {
             </w:tc></w:tr>
         </w:tbl>
     </root>"#;
-    let result = extract_paragraphs(xml, RunFilter::default());
+    let result = extract_paragraphs(xml, RunFilter::default()).unwrap();
     assert!(
         result.is_empty(),
         "ネストした表の内容も除外される: {:?}",
@@ -161,7 +161,7 @@ fn paragraphs_movefrom_text_still_captured() {
     let xml = r#"<root>
         <w:p><w:moveFrom><w:r><w:t>moved sentence</w:t></w:r></w:moveFrom></w:p>
     </root>"#;
-    let result = extract_paragraphs(xml, RunFilter::default());
+    let result = extract_paragraphs(xml, RunFilter::default()).unwrap();
     assert_eq!(result, vec!["moved sentence".to_string()]);
 }
 
@@ -181,7 +181,7 @@ fn table_cells_basic() {
             </w:tr>
         </w:tbl>
     </root>"#;
-    let result = extract_table_cells(xml, RunFilter::default());
+    let result = extract_table_cells(xml, RunFilter::default()).unwrap();
     // (table_idx, row_idx, col_idx, text)
     assert_eq!(result.len(), 4);
     assert_eq!(result[0], (0, 0, 0, "A1".to_string()));
@@ -207,7 +207,7 @@ fn table_cells_skip_strikethrough() {
             </w:tr>
         </w:tbl>
     </root>"#;
-    let result = extract_table_cells(xml, skip_strike());
+    let result = extract_table_cells(xml, skip_strike()).unwrap();
     assert_eq!(result.len(), 1);
     assert_eq!(result[0].3, "kept");
 }
@@ -230,7 +230,7 @@ fn table_cells_fully_struck_cell_excluded() {
             </w:tr>
         </w:tbl>
     </root>"#;
-    let result = extract_table_cells(xml, skip_strike());
+    let result = extract_table_cells(xml, skip_strike()).unwrap();
     assert_eq!(result.len(), 1);
     assert_eq!(result[0].3, "visible");
 }
@@ -250,7 +250,7 @@ fn table_cells_nested_table_preserves_outer_cell_text_before_and_after() {
             </w:tc></w:tr>
         </w:tbl>
     </root>"#;
-    let result = extract_table_cells(xml, RunFilter::default());
+    let result = extract_table_cells(xml, RunFilter::default()).unwrap();
     assert_eq!(
         result.len(),
         2,

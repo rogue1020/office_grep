@@ -4,8 +4,9 @@ use quick_xml::events::{BytesEnd, BytesStart, Event};
 use std::collections::HashSet;
 
 use crate::xml_util::{
-    RunFilter, TextBuffer, WmlRunState, XmlParseHandler, collect_tag_texts, dml_is_strike,
-    run_xml_loop, run_xml_loop_with, wml_is_on,
+    RunFilter, TextBuffer, Truncated, WmlRunState, XmlParseHandler, XmlTruncated,
+    collect_tag_texts, dml_is_strike, finish, map_partial, run_xml_loop, run_xml_loop_with,
+    wml_is_on,
 };
 
 struct ExtractHfTextHandler<'a> {
@@ -36,18 +37,22 @@ impl XmlParseHandler for ExtractHfTextHandler<'_> {
 }
 
 /// ヘッダー/フッター XML タグから文字列を取得
-pub fn extract_hf_text(xml: &str, tag: &str) -> Option<String> {
+pub(crate) fn extract_hf_text(
+    xml: &str,
+    tag: &str,
+) -> Result<Option<String>, Truncated<Option<String>>> {
     let mut handler = ExtractHfTextHandler {
         tag,
         inside: false,
         buf: String::new(),
     };
-    run_xml_loop(xml, &mut handler);
-    if handler.buf.is_empty() {
+    let r = run_xml_loop(xml, &mut handler);
+    let text = if handler.buf.is_empty() {
         None
     } else {
         Some(handler.buf)
-    }
+    };
+    finish(r, text)
 }
 
 /// 表示形式の書式文字列（`numFmt` の `formatCode`）が日付・時刻を表すか。
@@ -89,24 +94,45 @@ pub fn is_date_format_code(code: &str) -> bool {
 }
 
 /// workbook.xml の `workbookPr/@date1904`（日付のシリアル値が 1904 年基準か）。
-pub fn parse_date1904(xml: &str) -> bool {
+///
+/// `workbookPr` を見つけたらその場で返す（以降が切れていても `Ok`）。見つからないまま
+/// `Err` か、深さ ≠ 0 の `Eof` で終わったら `Err`（`partial` は `false`）。
+pub(crate) fn parse_date1904(xml: &str) -> Result<bool, Truncated<bool>> {
     let mut reader = Reader::from_str(xml);
-    loop {
+    let mut depth: usize = 0;
+    let cause = loop {
         match reader.read_event() {
             Ok(Event::Start(e)) | Ok(Event::Empty(e))
                 if e.local_name().as_ref() == "workbookPr" =>
             {
                 // xsd:boolean なので "1" と "true" が真
-                return e
+                return Ok(e
                     .attributes()
                     .flatten()
                     .find(|a| a.key.local_name().as_ref() == "date1904")
-                    .is_some_and(|a| matches!(attr_str(&a).as_str(), "1" | "true"));
+                    .is_some_and(|a| matches!(attr_str(&a).as_str(), "1" | "true")));
             }
-            Ok(Event::Eof) | Err(_) => return false,
+            Ok(Event::Start(_)) => depth += 1,
+            Ok(Event::End(_)) => depth = depth.saturating_sub(1),
+            Ok(Event::Eof) => {
+                if depth == 0 {
+                    return Ok(false);
+                }
+                break XmlTruncated::UnexpectedEof { open: depth };
+            }
+            Err(e) => {
+                break XmlTruncated::Malformed {
+                    pos: reader.buffer_position(),
+                    message: e.to_string(),
+                };
+            }
             _ => {}
         }
-    }
+    };
+    Err(Truncated {
+        partial: false,
+        cause,
+    })
 }
 
 /// `parse_date_xf_indices` 用ハンドラー。
@@ -179,15 +205,15 @@ impl XmlParseHandler for DateXfHandler {
 /// のうち日付・時刻は、全言語共通の 14〜22・45・47 と、ja-JP / zh-TW / zh-CN / ko-KR の
 /// 27〜36・50〜58（いずれの言語でも日付・時刻）。46 `[h]:mm:ss` は経過時間なので含めない。
 /// `numFmt` で書式文字列が明示された番号は、組み込みの意味より明示を優先する。
-pub fn parse_date_xf_indices(xml: &str) -> HashSet<u32> {
+pub(crate) fn parse_date_xf_indices(xml: &str) -> Result<HashSet<u32>, Truncated<HashSet<u32>>> {
     let mut handler = DateXfHandler::default();
-    run_xml_loop_with(xml, &mut handler, true);
+    let r = run_xml_loop_with(xml, &mut handler, true);
     let DateXfHandler {
         explicit,
         xf_formats,
         ..
     } = handler;
-    xf_formats
+    let indices = xf_formats
         .into_iter()
         .enumerate()
         .filter(|&(_, id)| {
@@ -197,7 +223,8 @@ pub fn parse_date_xf_indices(xml: &str) -> HashSet<u32> {
             ))
         })
         .map(|(i, _)| i as u32)
-        .collect()
+        .collect();
+    finish(r, indices)
 }
 
 /// ヘッダー/フッターの区画（ISO/IEC 29500-1 evenHeader の `&L` / `&C` / `&R`）
@@ -400,7 +427,10 @@ impl XmlParseHandler for ParseSharedStringsHandler {
 /// sharedStrings.xml を解析して文字列テーブルを返す
 /// skip_strikethrough=true のとき <strike/> を持つ run のテキストを除外する
 /// ふりがな（`<rPh>`）配下のテキストは除外する（理由: 上の解説ブロック）
-pub fn parse_shared_strings(xml: &str, skip_strikethrough: bool) -> Vec<String> {
+pub(crate) fn parse_shared_strings(
+    xml: &str,
+    skip_strikethrough: bool,
+) -> Result<Vec<String>, Truncated<Vec<String>>> {
     let filter = RunFilter {
         skip_strikethrough,
         exclude_hidden: false,
@@ -413,16 +443,19 @@ pub fn parse_shared_strings(xml: &str, skip_strikethrough: bool) -> Vec<String> 
         current: String::new(),
         in_rph: false,
     };
-    run_xml_loop(xml, &mut handler);
-    handler.strings
+    let r = run_xml_loop(xml, &mut handler);
+    finish(r, handler.strings)
 }
 
 /// workbook.xml からシート名と rId のマッピングを返す
-pub fn parse_workbook_sheets(xml: &str) -> Vec<(String, String, String)> {
+#[allow(clippy::type_complexity)] // T を 2 回書く Result<T, Truncated<T>>。別名にすると cargo-mutants が戻り値を Result と認識できない（DP-XML-9）
+pub(crate) fn parse_workbook_sheets(
+    xml: &str,
+) -> Result<Vec<(String, String, String)>, Truncated<Vec<(String, String, String)>>> {
     // returns vec of (sheet_name, r:id, state)
     let mut handler = WorkbookSheetsHandler { sheets: Vec::new() };
-    run_xml_loop_with(xml, &mut handler, true);
-    handler.sheets
+    let r = run_xml_loop_with(xml, &mut handler, true);
+    finish(r, handler.sheets)
 }
 
 /// `parse_workbook_sheets` 用ハンドラー。
@@ -794,6 +827,7 @@ fn parse_sheet_cells(
         skip_strikethrough,
         &HashSet::new(),
     )
+    .unwrap()
     .into_iter()
     .map(|c| (c.cell_ref, c.cell_type, c.text))
     .collect()
@@ -820,14 +854,14 @@ pub struct SheetCell {
 /// `skip_strikethrough` を `exclude_hidden` と隣接させず後ろに置くのは意図的:
 /// 間に `&HashSet<u32>` が挟まるため、2つの bool を取り違えるとコンパイルエラーになる。
 /// bare bool を受けて内部で `RunFilter` を組むのは `parse_shared_strings` と同じ形。
-pub fn parse_sheet_cells_with_dates(
+pub(crate) fn parse_sheet_cells_with_dates(
     xml: &str,
     shared_strings: &[String],
     exclude_hidden: bool,
     strike_xf_indices: &HashSet<u32>,
     skip_strikethrough: bool,
     date_xf_indices: &HashSet<u32>,
-) -> Vec<SheetCell> {
+) -> Result<Vec<SheetCell>, Truncated<Vec<SheetCell>>> {
     // hidden row/col filtering は row/col の hidden 属性で行う
     // exclude_hidden は非表示行/列の話で run 単位の隠し文字ではないため RunFilter には渡さない
     let filter = RunFilter {
@@ -847,8 +881,8 @@ pub fn parse_sheet_cells_with_dates(
         is_buf: String::new(),
         in_rph: false,
     };
-    run_xml_loop(xml, &mut handler);
-    handler.results
+    let r = run_xml_loop(xml, &mut handler);
+    finish(r, handler.results)
 }
 
 fn attr_str(a: &quick_xml::events::attributes::Attribute<'_>) -> String {
@@ -932,19 +966,20 @@ impl XmlParseHandler for ParseCellFormulasHandler<'_> {
 /// 戻り値: Vec<(cell_ref, formula_text)>
 /// exclude_hidden=true のとき非表示行・列をスキップする
 /// strike_xf_indices に含まれるスタイルのセルをスキップする
-pub fn parse_cell_formulas(
+#[allow(clippy::type_complexity)] // T を 2 回書く Result<T, Truncated<T>>。別名にすると cargo-mutants が戻り値を Result と認識できない（DP-XML-9）
+pub(crate) fn parse_cell_formulas(
     xml: &str,
     exclude_hidden: bool,
     strike_xf_indices: &HashSet<u32>,
-) -> Vec<(String, String)> {
+) -> Result<Vec<(String, String)>, Truncated<Vec<(String, String)>>> {
     let mut handler = ParseCellFormulasHandler {
         ctx: CellContext::new(exclude_hidden, strike_xf_indices),
         results: Vec::new(),
         in_f: false,
         formula_buf: String::new(),
     };
-    run_xml_loop(xml, &mut handler);
-    handler.results
+    let r = run_xml_loop(xml, &mut handler);
+    finish(r, handler.results)
 }
 
 // 状態遷移:
@@ -1028,7 +1063,10 @@ impl XmlParseHandler for ParseConditionalFormatsHandler {
 /// シート XML から条件付き書式ルールの数式テキストを抽出する
 /// 戻り値: Vec<(sqref, formula_text)>
 /// 1 cfRule = 1 件。<formula> 複数（between 等）は ", " で連結する。
-pub fn parse_conditional_formats(xml: &str) -> Vec<(String, String)> {
+#[allow(clippy::type_complexity)] // T を 2 回書く Result<T, Truncated<T>>。別名にすると cargo-mutants が戻り値を Result と認識できない（DP-XML-9）
+pub(crate) fn parse_conditional_formats(
+    xml: &str,
+) -> Result<Vec<(String, String)>, Truncated<Vec<(String, String)>>> {
     let mut handler = ParseConditionalFormatsHandler {
         results: Vec::new(),
         current_sqref: String::new(),
@@ -1038,8 +1076,8 @@ pub fn parse_conditional_formats(xml: &str) -> Vec<(String, String)> {
         formula_parts: Vec::new(),
         formula_buf: TextBuffer::default(),
     };
-    run_xml_loop(xml, &mut handler);
-    handler.results
+    let r = run_xml_loop(xml, &mut handler);
+    finish(r, handler.results)
 }
 
 // 状態遷移:
@@ -1115,7 +1153,10 @@ impl XmlParseHandler for ParseCommentsXmlHandler {
 /// 依存し信頼できない値のため、`location` 列に混ぜると意味が壊れる。将来スレッドコメント
 /// の返信テキストに対応する場合、互換プレースホルダーの作成者は `tc={uid}` 形式（MS-XLSX
 /// 仕様）になるため、そのときは判別キーとして再検討の余地がある。
-pub fn parse_comments_xml(xml: &str) -> Vec<(String, String)> {
+#[allow(clippy::type_complexity)] // T を 2 回書く Result<T, Truncated<T>>。別名にすると cargo-mutants が戻り値を Result と認識できない（DP-XML-9）
+pub(crate) fn parse_comments_xml(
+    xml: &str,
+) -> Result<Vec<(String, String)>, Truncated<Vec<(String, String)>>> {
     let mut handler = ParseCommentsXmlHandler {
         results: Vec::new(),
         in_comment: false,
@@ -1124,8 +1165,8 @@ pub fn parse_comments_xml(xml: &str) -> Vec<(String, String)> {
         text_buf: String::new(),
         comment_texts: Vec::new(),
     };
-    run_xml_loop(xml, &mut handler);
-    handler.results
+    let r = run_xml_loop(xml, &mut handler);
+    finish(r, handler.results)
 }
 
 /// `extract_drawing_texts` 用ハンドラー（skip_strikethrough=true のとき使用）
@@ -1184,12 +1225,14 @@ impl XmlParseHandler for ExtractDrawingTextsHandler {
 
 /// drawing XML から図形テキストを抽出する (DrawingML <a:r>/<a:t>)
 /// skip_strikethrough=true のとき <a:rPr strike="sngStrike/dblStrike"> を持つ run を除外する
-pub fn extract_drawing_texts(xml: &str, skip_strikethrough: bool) -> Vec<String> {
+pub(crate) fn extract_drawing_texts(
+    xml: &str,
+    skip_strikethrough: bool,
+) -> Result<Vec<String>, Truncated<Vec<String>>> {
     if !skip_strikethrough {
-        return collect_tag_texts(xml, "t")
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect();
+        return map_partial(collect_tag_texts(xml, "t"), |v| {
+            v.into_iter().filter(|s| !s.is_empty()).collect()
+        });
     }
     let mut handler = ExtractDrawingTextsHandler {
         results: Vec::new(),
@@ -1198,16 +1241,16 @@ pub fn extract_drawing_texts(xml: &str, skip_strikethrough: bool) -> Vec<String>
         in_t: false,
         t_buf: TextBuffer::default(),
     };
-    run_xml_loop(xml, &mut handler);
-    handler.results
+    let r = run_xml_loop(xml, &mut handler);
+    finish(r, handler.results)
 }
 
 /// styles.xml を解析して取り消し線フォントを持つ cellXfs インデックス集合を返す
 /// セルの `s` 属性値をこの集合と照合することでセルスタイル strikethrough を判定できる
-pub fn parse_strike_xf_indices(xml: &str) -> HashSet<u32> {
+pub(crate) fn parse_strike_xf_indices(xml: &str) -> Result<HashSet<u32>, Truncated<HashSet<u32>>> {
     let mut handler = StrikeXfHandler::default();
-    run_xml_loop_with(xml, &mut handler, true);
-    handler.strike_xfs
+    let r = run_xml_loop_with(xml, &mut handler, true);
+    finish(r, handler.strike_xfs)
 }
 
 /// `parse_strike_xf_indices` 用ハンドラー。開始タグと空要素は同じ処理にする。
@@ -1353,7 +1396,10 @@ impl XmlParseHandler for ParseDefinedNamesHandler {
 /// 戻り値: Vec<(refers_to, name, local_sheet_id)>。
 /// name（ユーザーが付けた識別子）が検索対象コンテンツ、refers_to は location 表示用。
 /// localSheetId があればシート限定の名前（シート名への解決は呼び出し側の責務）。
-pub fn parse_defined_names(xml: &str) -> Vec<(String, String, Option<u32>)> {
+#[allow(clippy::type_complexity)] // T を 2 回書く Result<T, Truncated<T>>。別名にすると cargo-mutants が戻り値を Result と認識できない（DP-XML-9）
+pub(crate) fn parse_defined_names(
+    xml: &str,
+) -> Result<Vec<(String, String, Option<u32>)>, Truncated<Vec<(String, String, Option<u32>)>>> {
     let mut handler = ParseDefinedNamesHandler {
         results: Vec::new(),
         current_name: String::new(),
@@ -1361,8 +1407,8 @@ pub fn parse_defined_names(xml: &str) -> Vec<(String, String, Option<u32>)> {
         in_defined_name: false,
         name_buf: TextBuffer::default(),
     };
-    run_xml_loop(xml, &mut handler);
-    handler.results
+    let r = run_xml_loop(xml, &mut handler);
+    finish(r, handler.results)
 }
 
 /// `parse_data_validations` 用ハンドラー
@@ -1426,7 +1472,10 @@ impl XmlParseHandler for ParseDataValidationsHandler {
 /// 戻り値: Vec<(sqref, formula_text)>。1 dataValidation = 1 件。
 /// formula1・formula2 の両方がある場合（between 等）は ", " で連結する
 /// （`parse_conditional_formats` と同じ規約）。
-pub fn parse_data_validations(xml: &str) -> Vec<(String, String)> {
+#[allow(clippy::type_complexity)] // T を 2 回書く Result<T, Truncated<T>>。別名にすると cargo-mutants が戻り値を Result と認識できない（DP-XML-9）
+pub(crate) fn parse_data_validations(
+    xml: &str,
+) -> Result<Vec<(String, String)>, Truncated<Vec<(String, String)>>> {
     let mut handler = ParseDataValidationsHandler {
         results: Vec::new(),
         current_sqref: String::new(),
@@ -1435,20 +1484,21 @@ pub fn parse_data_validations(xml: &str) -> Vec<(String, String)> {
         formula_parts: Vec::new(),
         formula_buf: TextBuffer::default(),
     };
-    run_xml_loop(xml, &mut handler);
-    handler.results
+    let r = run_xml_loop(xml, &mut handler);
+    finish(r, handler.results)
 }
 
 /// `xl/tables/tableN.xml` のルート要素からテーブル名（`name` 属性）を取得する
-pub fn parse_table_name(xml: &str) -> Option<String> {
-    crate::xml_util::collect_attr_values(xml, &["table"], "name")
-        .into_iter()
-        .next()
+pub(crate) fn parse_table_name(xml: &str) -> Result<Option<String>, Truncated<Option<String>>> {
+    map_partial(
+        crate::xml_util::collect_attr_values(xml, &["table"], "name"),
+        |v| v.into_iter().next(),
+    )
 }
 
 /// `xl/slicers/slicerN.xml` の `slicer` 要素から名前（`name` 属性）を収集する。
 /// 1ファイルに複数 slicer が含まれる場合に備え全件を返す。
-pub fn parse_slicer_names(xml: &str) -> Vec<String> {
+pub(crate) fn parse_slicer_names(xml: &str) -> Result<Vec<String>, Truncated<Vec<String>>> {
     crate::xml_util::collect_attr_values(xml, &["slicer"], "name")
 }
 
@@ -1486,7 +1536,7 @@ mod tests {
           <si><t>Hello</t></si>
           <si><t>World</t></si>
         </sst>"#;
-        let ss = parse_shared_strings(xml, false);
+        let ss = parse_shared_strings(xml, false).unwrap();
         assert_eq!(ss.len(), 2);
         assert_eq!(ss[0], "Hello");
         assert_eq!(ss[1], "World");
@@ -1501,7 +1551,7 @@ mod tests {
             <r><t>Bbb</t></r>
           </si>
         </sst>"#;
-        let ss = parse_shared_strings(xml, false);
+        let ss = parse_shared_strings(xml, false).unwrap();
         assert_eq!(ss.len(), 1);
         assert_eq!(ss[0], "AaaBbb");
     }
@@ -1515,7 +1565,7 @@ mod tests {
             <r><t>visible</t></r>
           </si>
         </sst>"#;
-        let ss = parse_shared_strings(xml, true);
+        let ss = parse_shared_strings(xml, true).unwrap();
         assert_eq!(ss.len(), 1);
         assert_eq!(ss[0], "visible");
     }
@@ -1528,7 +1578,7 @@ mod tests {
             <r><rPr><strike val="false"/></rPr><t>kept</t></r>
           </si>
         </sst>"#;
-        let ss = parse_shared_strings(xml, true);
+        let ss = parse_shared_strings(xml, true).unwrap();
         assert_eq!(ss.len(), 1);
         assert_eq!(ss[0], "kept");
     }
@@ -1550,7 +1600,7 @@ mod tests {
             <phoneticPr fontId="1"/>
           </si>
         </sst>"#;
-        let ss = parse_shared_strings(xml, false);
+        let ss = parse_shared_strings(xml, false).unwrap();
         assert_eq!(
             ss,
             vec!["経費".to_string()],
@@ -1570,7 +1620,7 @@ mod tests {
             <phoneticPr fontId="1"/>
           </si>
         </sst>"#;
-        let ss = parse_shared_strings(xml, false);
+        let ss = parse_shared_strings(xml, false).unwrap();
         assert_eq!(
             ss,
             vec!["経費精算".to_string()],
@@ -1595,7 +1645,7 @@ mod tests {
           </si>
           <si><t>合計</t></si>
         </sst>"#;
-        let ss = parse_shared_strings(xml, false);
+        let ss = parse_shared_strings(xml, false).unwrap();
         assert_eq!(
             ss,
             vec!["経費".to_string(), "合計".to_string()],
@@ -1617,7 +1667,7 @@ mod tests {
             <xf fontId="1"/>
           </cellXfs>
         </styleSheet>"#;
-        let indices = parse_strike_xf_indices(xml);
+        let indices = parse_strike_xf_indices(xml).unwrap();
         assert!(
             !indices.contains(&0),
             "非 strike フォントの xf は含まれない"
@@ -1636,7 +1686,7 @@ mod tests {
             <xf fontId="0" applyFont="0"/>
           </cellXfs>
         </styleSheet>"#;
-        let indices = parse_strike_xf_indices(xml);
+        let indices = parse_strike_xf_indices(xml).unwrap();
         assert!(indices.is_empty(), "applyFont=0 のとき strike は無効");
     }
 
@@ -1649,7 +1699,7 @@ mod tests {
             <definedName name="TaxRate" localSheetId="0">Sheet1!$B$2</definedName>
           </definedNames>
         </workbook>"#;
-        let result = parse_defined_names(xml);
+        let result = parse_defined_names(xml).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].0, "Sheet1!$B$2");
         assert_eq!(result[0].1, "TaxRate");
@@ -1663,7 +1713,7 @@ mod tests {
             <definedName name="GlobalConst">100</definedName>
           </definedNames>
         </workbook>"#;
-        let result = parse_defined_names(xml);
+        let result = parse_defined_names(xml).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].1, "GlobalConst");
         assert_eq!(result[0].2, None);
@@ -1674,7 +1724,7 @@ mod tests {
         let xml = r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
           <sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>
         </workbook>"#;
-        let result = parse_defined_names(xml);
+        let result = parse_defined_names(xml).unwrap();
         assert!(result.is_empty());
     }
 
@@ -1689,7 +1739,7 @@ mod tests {
             </dataValidation>
           </dataValidations>
         </worksheet>"#;
-        let result = parse_data_validations(xml);
+        let result = parse_data_validations(xml).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].0, "A1:A10");
         assert_eq!(result[0].1, r#""Yes,No,Maybe""#);
@@ -1705,7 +1755,7 @@ mod tests {
             </dataValidation>
           </dataValidations>
         </worksheet>"#;
-        let result = parse_data_validations(xml);
+        let result = parse_data_validations(xml).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].1, "10, 20");
     }
@@ -1717,7 +1767,7 @@ mod tests {
             <dataValidation type="textLength" operator="lessThan" sqref="C1:C5"></dataValidation>
           </dataValidations>
         </worksheet>"#;
-        let result = parse_data_validations(xml);
+        let result = parse_data_validations(xml).unwrap();
         assert!(result.is_empty());
     }
 
@@ -1730,13 +1780,16 @@ mod tests {
           <autoFilter ref="A1:C10"/>
           <tableColumns count="1"><tableColumn id="1" name="日付"/></tableColumns>
         </table>"#;
-        assert_eq!(parse_table_name(xml), Some("売上テーブル".to_string()));
+        assert_eq!(
+            parse_table_name(xml).unwrap(),
+            Some("売上テーブル".to_string())
+        );
     }
 
     #[test]
     fn parse_table_name_missing_returns_none() {
         let xml = r#"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="1" ref="A1:C10"/>"#;
-        assert_eq!(parse_table_name(xml), None);
+        assert_eq!(parse_table_name(xml).unwrap(), None);
     }
 
     // ─── parse_slicer_names ──────────────────────────────────
@@ -1747,7 +1800,7 @@ mod tests {
           <slicer name="地域スライサー"/>
           <slicer name="年度スライサー"/>
         </slicers>"#;
-        let names = parse_slicer_names(xml);
+        let names = parse_slicer_names(xml).unwrap();
         assert_eq!(
             names,
             vec!["地域スライサー".to_string(), "年度スライサー".to_string()]
@@ -1758,7 +1811,7 @@ mod tests {
     fn parse_slicer_names_none_returns_empty() {
         let xml =
             r#"<slicers xmlns="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"/>"#;
-        assert!(parse_slicer_names(xml).is_empty());
+        assert!(parse_slicer_names(xml).unwrap().is_empty());
     }
 
     // ─── parse_cell_formulas ────────────────────────────────
@@ -1774,7 +1827,7 @@ mod tests {
         </row>
       </sheetData>
     </worksheet>"#;
-        let result = parse_cell_formulas(xml, false, &std::collections::HashSet::new());
+        let result = parse_cell_formulas(xml, false, &std::collections::HashSet::new()).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].0, "A1");
         assert_eq!(result[0].1, r#"VLOOKUP("キーワード",Sheet2!A:B,2,0)"#);
@@ -1792,7 +1845,7 @@ mod tests {
         </row>
       </sheetData>
     </worksheet>"#;
-        let result = parse_cell_formulas(xml, true, &std::collections::HashSet::new());
+        let result = parse_cell_formulas(xml, true, &std::collections::HashSet::new()).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].0, "A2");
     }
@@ -1813,7 +1866,7 @@ mod tests {
         </row>
       </sheetData>
     </worksheet>"#;
-        let result = parse_cell_formulas(xml, false, &std::collections::HashSet::new());
+        let result = parse_cell_formulas(xml, false, &std::collections::HashSet::new()).unwrap();
         assert_eq!(result.len(), 1, "共有数式参照が値を拾っている: {result:?}");
         assert_eq!(result[0], ("A1".to_string(), "SUM(B1:B2)".to_string()));
     }
@@ -1835,7 +1888,7 @@ mod tests {
         </row>
       </sheetData>
     </worksheet>"#;
-        let result = parse_cell_formulas(xml, true, &std::collections::HashSet::new());
+        let result = parse_cell_formulas(xml, true, &std::collections::HashSet::new()).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].0, "B1");
     }
@@ -1852,7 +1905,7 @@ mod tests {
     </worksheet>"#;
         let mut strike_set = std::collections::HashSet::new();
         strike_set.insert(1u32);
-        let result = parse_cell_formulas(xml, false, &strike_set);
+        let result = parse_cell_formulas(xml, false, &strike_set).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].0, "B1");
     }
@@ -1868,7 +1921,7 @@ mod tests {
         </cfRule>
       </conditionalFormatting>
     </worksheet>"#;
-        let result = parse_conditional_formats(xml);
+        let result = parse_conditional_formats(xml).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].0, "A1:A10");
         assert_eq!(result[0].1, "A1>100");
@@ -1882,7 +1935,7 @@ mod tests {
         <cfRule type="expression"><formula>B1&gt;1000</formula></cfRule>
       </conditionalFormatting>
     </worksheet>"#;
-        let result = parse_conditional_formats(xml);
+        let result = parse_conditional_formats(xml).unwrap();
         assert_eq!(result.len(), 2);
         assert_eq!(result[0].0, "B1:B5");
         assert_eq!(result[0].1, "B1<0");
@@ -1900,7 +1953,7 @@ mod tests {
         </cfRule>
       </conditionalFormatting>
     </worksheet>"#;
-        let result = parse_conditional_formats(xml);
+        let result = parse_conditional_formats(xml).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].1, "10, 20");
     }
@@ -1913,7 +1966,7 @@ mod tests {
         <cfRule type="colorScale"></cfRule>
       </conditionalFormatting>
     </worksheet>"#;
-        let result = parse_conditional_formats(xml);
+        let result = parse_conditional_formats(xml).unwrap();
         assert!(result.is_empty());
     }
 
@@ -2349,7 +2402,7 @@ mod tests {
             <sheet name="VeryHidden" sheetId="3" r:id="rId3" state="veryHidden"/>
           </sheets>
         </workbook>"#;
-        let sheets = parse_workbook_sheets(xml);
+        let sheets = parse_workbook_sheets(xml).unwrap();
         assert_eq!(sheets.len(), 3);
 
         // 通常シート
@@ -2384,7 +2437,7 @@ mod tests {
             </comment>
           </commentList>
         </comments>"#;
-        let results = parse_comments_xml(xml);
+        let results = parse_comments_xml(xml).unwrap();
         assert_eq!(results, vec![("B2".to_string(), "note text".to_string())]);
     }
 
@@ -2471,6 +2524,7 @@ mod tests {
             false,
             &HashSet::from([0]),
         )
+        .unwrap()
         .into_iter()
         .map(|c| (c.cell_ref, c.is_date))
         .collect();
@@ -2493,11 +2547,11 @@ mod tests {
   <cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="176"/></cellXfs>
   <dxfs count="1"><dxf><numFmt numFmtId="176" formatCode="yyyy/m/d"/></dxf></dxfs>
 </styleSheet>"#;
-        assert_eq!(parse_date_xf_indices(xml), HashSet::new());
+        assert_eq!(parse_date_xf_indices(xml).unwrap(), HashSet::new());
 
         let empty =
             r#"<styleSheet><cellXfs/><cellStyles><xf numFmtId="14"/></cellStyles></styleSheet>"#;
-        assert_eq!(parse_date_xf_indices(empty), HashSet::new());
+        assert_eq!(parse_date_xf_indices(empty).unwrap(), HashSet::new());
     }
 
     // ─── parse_date1904 ─────────────────────────────────────
@@ -2509,13 +2563,32 @@ mod tests {
                 r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">{pr}<sheets/></workbook>"#
             )
         };
-        assert!(parse_date1904(&wb(r#"<workbookPr date1904="1"/>"#)));
-        assert!(parse_date1904(&wb(r#"<workbookPr date1904="true"/>"#)));
-        assert!(!parse_date1904(&wb(r#"<workbookPr date1904="0"/>"#)));
-        assert!(!parse_date1904(&wb(
-            r#"<workbookPr defaultThemeVersion="164011"/>"#
-        )));
-        assert!(!parse_date1904(&wb("")));
+        assert!(parse_date1904(&wb(r#"<workbookPr date1904="1"/>"#)).unwrap());
+        assert!(parse_date1904(&wb(r#"<workbookPr date1904="true"/>"#)).unwrap());
+        assert!(!parse_date1904(&wb(r#"<workbookPr date1904="0"/>"#)).unwrap());
+        assert!(!parse_date1904(&wb(r#"<workbookPr defaultThemeVersion="164011"/>"#)).unwrap());
+        assert!(!parse_date1904(&wb("")).unwrap());
+    }
+
+    /// 見つからないまま入力が打ち切られたら `Err`（部分結果は `false`）。
+    /// 見つかった後は、残りが切れていても `Ok`（早期に返すので読まない）。
+    #[test]
+    fn date1904_reports_truncation_only_when_not_found() {
+        let cut = parse_date1904(r#"<workbook><sheets>"#).unwrap_err();
+        assert!(!cut.partial);
+        assert_eq!(cut.cause, XmlTruncated::UnexpectedEof { open: 2 });
+
+        let bad = parse_date1904(r#"<workbook><sheets>&</sheets></workbook>"#).unwrap_err();
+        assert!(!bad.partial);
+        assert!(
+            matches!(bad.cause, XmlTruncated::Malformed { .. }),
+            "{:?}",
+            bad.cause
+        );
+
+        assert!(parse_date1904(r#"<workbook><workbookPr date1904="1"/><sheets>"#).unwrap());
+        assert!(!parse_date1904(r#"<workbook><workbookPr/><sheets>"#).unwrap());
+        assert!(!parse_date1904("<workbook><sheets/></workbook>").unwrap());
     }
 
     // ─── parse_date_xf_indices ──────────────────────────────
@@ -2542,7 +2615,10 @@ mod tests {
 </styleSheet>"#;
         // 0: General / 3: 34 は明示の通貨書式が暗黙の日付より優先 / 5: 数値 / 6: 経過時間
         // cellStyleXfs の xf は cellXfs の番号に数えない
-        assert_eq!(parse_date_xf_indices(xml), HashSet::from([1, 2, 4, 7]),);
+        assert_eq!(
+            parse_date_xf_indices(xml).unwrap(),
+            HashSet::from([1, 2, 4, 7]),
+        );
     }
 
     // ─── split_hf_sections ──────────────────────────────────
@@ -2677,7 +2753,7 @@ mod xml_loop_migration_characterization {
             </styleSheet>";
         // 0:0 no / 1:14 は明示の "0.00" が優先 no / 2:164 yes / 3:165 no / 4:22 yes
         // 5:46 経過時間 no / 6:numFmtId 無し(0) no / 7:15 yes
-        assert_eq!(parse_date_xf_indices(xml), set(&[2, 4, 7]));
+        assert_eq!(parse_date_xf_indices(xml).unwrap(), set(&[2, 4, 7]));
     }
 
     #[test]
@@ -2692,7 +2768,7 @@ mod xml_loop_migration_characterization {
             </workbook>";
         let t = |a: &str, b: &str, c: &str| (a.to_string(), b.to_string(), c.to_string());
         assert_eq!(
-            parse_workbook_sheets(xml),
+            parse_workbook_sheets(xml).unwrap(),
             vec![
                 t("A", "rId1", ""),
                 t("B & C", "rId2", "hidden"),
@@ -2724,7 +2800,7 @@ mod xml_loop_migration_characterization {
             </styleSheet>";
         // 1:font1(strike) yes / 2:applyFont=0 no / 3:font3(strike val=true) yes
         // 4:font2(strike val=0) no / 5:fontId 無し(0) no / 6:font1 yes
-        assert_eq!(parse_strike_xf_indices(xml), set(&[1, 3, 6]));
+        assert_eq!(parse_strike_xf_indices(xml).unwrap(), set(&[1, 3, 6]));
     }
 
     // 以下の 5 件は cargo-mutants の missed を殺す。順序を崩した入力や、整形式だがスキーマ上は
@@ -2739,7 +2815,7 @@ mod xml_loop_migration_characterization {
               <cellXfs><xf numFmtId=\"0\"/></cellXfs>\
               <cellStyleXfs><xf numFmtId=\"14\"/></cellStyleXfs>\
             </styleSheet>";
-        assert_eq!(parse_date_xf_indices(xml), set(&[]));
+        assert_eq!(parse_date_xf_indices(xml).unwrap(), set(&[]));
     }
 
     #[test]
@@ -2749,7 +2825,7 @@ mod xml_loop_migration_characterization {
               <cellXfs><xf fontId=\"0\"/></cellXfs>\
               <cellStyleXfs><xf fontId=\"0\"/></cellStyleXfs>\
             </styleSheet>";
-        assert_eq!(parse_strike_xf_indices(xml), set(&[0]));
+        assert_eq!(parse_strike_xf_indices(xml).unwrap(), set(&[0]));
     }
 
     #[test]
@@ -2759,7 +2835,7 @@ mod xml_loop_migration_characterization {
               <dxfs><dxf><font><strike/></font></dxf></dxfs>\
               <cellXfs><xf fontId=\"1\"/></cellXfs>\
             </styleSheet>";
-        assert_eq!(parse_strike_xf_indices(xml), set(&[]));
+        assert_eq!(parse_strike_xf_indices(xml).unwrap(), set(&[]));
     }
 
     #[test]
@@ -2770,7 +2846,7 @@ mod xml_loop_migration_characterization {
               <dxfs><dxf><font></font></dxf></dxfs>\
               <cellXfs><xf fontId=\"1\"/></cellXfs>\
             </styleSheet>";
-        assert_eq!(parse_strike_xf_indices(xml), set(&[]));
+        assert_eq!(parse_strike_xf_indices(xml).unwrap(), set(&[]));
     }
 
     #[test]
@@ -2783,6 +2859,43 @@ mod xml_loop_migration_characterization {
               <font><fonts/><strike/></font>\
               <cellXfs><xf fontId=\"0\"/></cellXfs>\
             </styleSheet>";
-        assert_eq!(parse_strike_xf_indices(xml), set(&[]));
+        assert_eq!(parse_strike_xf_indices(xml).unwrap(), set(&[]));
+    }
+
+    // ─── extract_hf_text / extract_drawing_texts（ミューテーション検査で missed になった穴） ───
+
+    #[test]
+    fn hf_text_returns_text_inside_the_requested_tag_only() {
+        let xml = "<hf><oddHeader>head</oddHeader><oddFooter>foot</oddFooter></hf>";
+        assert_eq!(
+            extract_hf_text(xml, "oddHeader").unwrap(),
+            Some("head".to_string())
+        );
+        assert_eq!(
+            extract_hf_text(xml, "oddFooter").unwrap(),
+            Some("foot".to_string())
+        );
+        assert_eq!(extract_hf_text(xml, "evenHeader").unwrap(), None);
+        assert_eq!(
+            extract_hf_text("<hf><oddHeader/></hf>", "oddHeader").unwrap(),
+            None,
+            "空要素はテキストなし"
+        );
+    }
+
+    #[test]
+    fn hf_text_keeps_text_read_before_truncation() {
+        let t = extract_hf_text("<hf><oddHeader>head</oddHeader>", "oddHeader").unwrap_err();
+        assert_eq!(t.partial, Some("head".to_string()));
+        assert_eq!(t.cause, XmlTruncated::UnexpectedEof { open: 1 });
+    }
+
+    #[test]
+    fn drawing_texts_without_strike_filter_drop_empty_strings() {
+        let xml = "<d><a:t>keep</a:t><a:t></a:t><a:t>two</a:t></d>";
+        assert_eq!(
+            extract_drawing_texts(xml, false).unwrap(),
+            vec!["keep", "two"]
+        );
     }
 }

@@ -7,8 +7,9 @@ use crate::criteria::SearchCriteria;
 use crate::matcher::{MATCH_CONTEXT_CHARS, highlight_match};
 use crate::result::{ItemType, MatchResult};
 use crate::xml_util::{
-    RunFilter, TextBuffer, WmlRunState, XmlParseHandler, collect_attr_values, collect_tag_texts,
-    extract_chart_texts, extract_diagram_texts, run_xml_loop,
+    RunFilter, TextBuffer, Truncated, WmlRunState, XmlParseHandler, collect_attr_values,
+    collect_tag_texts, extract_chart_texts, extract_diagram_texts, finish, map_partial,
+    run_xml_loop,
 };
 use crate::zip_util::{
     PartFailures, make_rels_path, normalize_zip_path, parse_rels, read_doc_props, zip_names,
@@ -80,7 +81,10 @@ impl XmlParseHandler for ParagraphHandler {
 /// Word document XML から段落テキストを抽出する
 /// <w:p> 単位で <w:t> を run-level で連結して返す
 /// `filter` に該当する run（取り消し線・隠し文字）のテキストは除外する
-pub fn extract_paragraphs(xml: &str, filter: RunFilter) -> Vec<String> {
+pub fn extract_paragraphs(
+    xml: &str,
+    filter: RunFilter,
+) -> Result<Vec<String>, Truncated<Vec<String>>> {
     let mut handler = ParagraphHandler {
         paragraphs: Vec::new(),
         in_para: false,
@@ -88,8 +92,7 @@ pub fn extract_paragraphs(xml: &str, filter: RunFilter) -> Vec<String> {
         run: WmlRunState::new(filter),
         para_buf: TextBuffer::default(),
     };
-    run_xml_loop(xml, &mut handler);
-    handler.paragraphs
+    finish(run_xml_loop(xml, &mut handler), handler.paragraphs)
 }
 
 // 状態遷移:
@@ -221,7 +224,11 @@ impl XmlParseHandler for TableCellHandler {
 
 /// Word document XML から表セルテキストを抽出する
 /// Vec<(table_idx, row_idx, col_idx, text)>
-pub fn extract_table_cells(xml: &str, filter: RunFilter) -> Vec<(usize, usize, usize, String)> {
+#[allow(clippy::type_complexity)] // T を 2 回書く Result<T, Truncated<T>>。別名にすると cargo-mutants が戻り値を Result と認識できない（DP-XML-9）
+pub fn extract_table_cells(
+    xml: &str,
+    filter: RunFilter,
+) -> Result<Vec<(usize, usize, usize, String)>, Truncated<Vec<(usize, usize, usize, String)>>> {
     let mut handler = TableCellHandler {
         results: Vec::new(),
         table_idx: 0,
@@ -234,8 +241,7 @@ pub fn extract_table_cells(xml: &str, filter: RunFilter) -> Vec<(usize, usize, u
         cell_buf: TextBuffer::default(),
         frames: Vec::new(),
     };
-    run_xml_loop(xml, &mut handler);
-    handler.results
+    finish(run_xml_loop(xml, &mut handler), handler.results)
 }
 
 // 状態遷移:
@@ -289,15 +295,14 @@ impl XmlParseHandler for TextBoxHandler {
 
 /// テキストボックス (<wps:txbx> 内の <w:t>) を抽出する
 /// `filter` に該当する run（取り消し線・隠し文字）のテキストは除外する
-fn extract_textboxes(xml: &str, filter: RunFilter) -> Vec<String> {
+fn extract_textboxes(xml: &str, filter: RunFilter) -> Result<Vec<String>, Truncated<Vec<String>>> {
     let mut handler = TextBoxHandler {
         results: Vec::new(),
         in_txbx: 0,
         run: WmlRunState::new(filter),
         txbx_buf: TextBuffer::default(),
     };
-    run_xml_loop(xml, &mut handler);
-    handler.results
+    finish(run_xml_loop(xml, &mut handler), handler.results)
 }
 
 // 状態遷移:
@@ -355,7 +360,7 @@ impl XmlParseHandler for CommentHandler {
 
 /// comments.xml からコメントを抽出する
 /// 戻り値: Vec<text>（作成者 w:author は意図的に非対応。Office 側のユーザー名設定に依存し信頼できないため）
-fn extract_comments(xml: &str) -> Vec<String> {
+fn extract_comments(xml: &str) -> Result<Vec<String>, Truncated<Vec<String>>> {
     let mut handler = CommentHandler {
         results: Vec::new(),
         in_comment: false,
@@ -363,8 +368,7 @@ fn extract_comments(xml: &str) -> Vec<String> {
         t_buf: String::new(),
         comment_buf: TextBuffer::default(),
     };
-    run_xml_loop(xml, &mut handler);
-    handler.results
+    finish(run_xml_loop(xml, &mut handler), handler.results)
 }
 
 // 状態遷移:
@@ -419,7 +423,7 @@ impl XmlParseHandler for TrackedDeletionHandler {
 }
 
 /// 変更履歴の削除テキストを抽出する (w:del/w:delText)
-fn extract_tracked_deletions(xml: &str) -> Vec<String> {
+fn extract_tracked_deletions(xml: &str) -> Result<Vec<String>, Truncated<Vec<String>>> {
     let mut handler = TrackedDeletionHandler {
         results: Vec::new(),
         in_del: false,
@@ -427,8 +431,7 @@ fn extract_tracked_deletions(xml: &str) -> Vec<String> {
         del_buf: TextBuffer::default(),
         t_buf: String::new(),
     };
-    run_xml_loop(xml, &mut handler);
-    handler.results
+    finish(run_xml_loop(xml, &mut handler), handler.results)
 }
 
 /// `w:instrText` のうち HYPERLINK/XE フィールドコードから引数
@@ -436,19 +439,21 @@ fn extract_tracked_deletions(xml: &str) -> Vec<String> {
 /// TOC/PAGEREF/SEQ/REF 等の構造用フィールドコードは対象外
 /// （実データ調査で無価値なノイズと確認済み。詳細は
 /// `tests/integration/gif_realworld.rs::gif_smoke_docx_pagerefs_are_not_indexed_as_field_code` 参照）。
-fn extract_field_code_texts(xml: &str) -> Vec<String> {
-    collect_tag_texts(xml, "instrText")
-        .iter()
-        .filter_map(|instr| {
-            let trimmed = instr.trim_start();
-            let rest = trimmed
-                .strip_prefix("HYPERLINK")
-                .or_else(|| trimmed.strip_prefix("XE"))?;
-            let start = rest.find('"')? + 1;
-            let end = start + rest[start..].find('"')?;
-            Some(rest[start..end].to_string())
-        })
-        .collect()
+fn extract_field_code_texts(xml: &str) -> Result<Vec<String>, Truncated<Vec<String>>> {
+    map_partial(collect_tag_texts(xml, "instrText"), |instrs| {
+        instrs
+            .iter()
+            .filter_map(|instr| {
+                let trimmed = instr.trim_start();
+                let rest = trimmed
+                    .strip_prefix("HYPERLINK")
+                    .or_else(|| trimmed.strip_prefix("XE"))?;
+                let start = rest.find('"')? + 1;
+                let end = start + rest[start..].find('"')?;
+                Some(rest[start..end].to_string())
+            })
+            .collect()
+    })
 }
 
 /// .docx / .docm / .dotx / .dotm ファイルを検索する
@@ -516,7 +521,11 @@ pub fn search_docx_file_with_warnings(
 
     // --- 本文 ---
     if let Some(doc_xml) = failures.read(&mut zf, "word/document.xml") {
-        for (i, para) in extract_paragraphs(&doc_xml, filter).into_iter().enumerate() {
+        for (i, para) in failures
+            .absorb("word/document.xml", extract_paragraphs(&doc_xml, filter))
+            .into_iter()
+            .enumerate()
+        {
             add(
                 "本文",
                 &format!("段落{}", i + 1),
@@ -524,7 +533,9 @@ pub fn search_docx_file_with_warnings(
                 &para,
             );
         }
-        for (t_idx, r_idx, c_idx, text) in extract_table_cells(&doc_xml, filter) {
+        for (t_idx, r_idx, c_idx, text) in
+            failures.absorb("word/document.xml", extract_table_cells(&doc_xml, filter))
+        {
             add(
                 "本文",
                 &format!("表{}[行{}列{}]", t_idx + 1, r_idx + 1, c_idx + 1),
@@ -532,19 +543,29 @@ pub fn search_docx_file_with_warnings(
                 &text,
             );
         }
-        for text in extract_textboxes(&doc_xml, filter) {
+        for text in failures.absorb("word/document.xml", extract_textboxes(&doc_xml, filter)) {
             add("本文", "テキストボックス", ItemType::TextBox, &text);
         }
-        for text in extract_field_code_texts(&doc_xml) {
+        for text in failures.absorb("word/document.xml", extract_field_code_texts(&doc_xml)) {
             add("本文", "フィールドコード", ItemType::FieldCode, &text);
         }
-        for descr in collect_attr_values(&doc_xml, &["docPr"], "descr") {
+        for descr in failures.absorb(
+            "word/document.xml",
+            collect_attr_values(&doc_xml, &["docPr"], "descr"),
+        ) {
             add("本文", "図形(代替テキスト)", ItemType::AltText, &descr);
         }
-        for name in collect_attr_values(&doc_xml, &["docPr"], "name") {
+        for name in failures.absorb(
+            "word/document.xml",
+            collect_attr_values(&doc_xml, &["docPr"], "name"),
+        ) {
             add("本文", "図形", ItemType::ShapeName, &name);
         }
-        for (i, text) in extract_tracked_deletions(&doc_xml).into_iter().enumerate() {
+        for (i, text) in failures
+            .absorb("word/document.xml", extract_tracked_deletions(&doc_xml))
+            .into_iter()
+            .enumerate()
+        {
             add(
                 "変更履歴",
                 &format!("削除[{}]", i + 1),
@@ -557,7 +578,7 @@ pub fn search_docx_file_with_warnings(
     // --- グラフ（word/document.xml の rels から辿る）---
     let doc_rels_path = make_rels_path("word/document.xml");
     if let Some(rels_xml) = failures.read(&mut zf, &doc_rels_path) {
-        let rels = parse_rels(&rels_xml);
+        let rels = failures.absorb(&doc_rels_path, parse_rels(&rels_xml));
         for target in rels.values() {
             let target_lower = target.to_lowercase();
             // Target は部分一致で見るので、`flowchart.png` のような画像を拡張子で除く
@@ -568,7 +589,7 @@ pub fn search_docx_file_with_warnings(
                     continue;
                 }
                 if let Some(chart_xml) = failures.read(&mut zf, &chart_path) {
-                    for text in extract_chart_texts(&chart_xml) {
+                    for text in failures.absorb(&chart_path, extract_chart_texts(&chart_xml)) {
                         add("本文", "グラフ", ItemType::Chart, &text);
                     }
                 }
@@ -580,7 +601,8 @@ pub fn search_docx_file_with_warnings(
                     continue;
                 }
                 if let Some(diagram_xml) = failures.read(&mut zf, &diagram_path) {
-                    for text in extract_diagram_texts(&diagram_xml) {
+                    for text in failures.absorb(&diagram_path, extract_diagram_texts(&diagram_xml))
+                    {
                         add("本文", "図表", ItemType::Diagram, &text);
                     }
                 }
@@ -604,7 +626,11 @@ pub fn search_docx_file_with_warnings(
 
     for (label, entry_name) in hf_entries {
         if let Some(xml) = failures.read(&mut zf, &entry_name) {
-            for (i, para) in extract_paragraphs(&xml, filter).into_iter().enumerate() {
+            for (i, para) in failures
+                .absorb(&entry_name, extract_paragraphs(&xml, filter))
+                .into_iter()
+                .enumerate()
+            {
                 add(
                     &label,
                     &format!("{} 段落{}", label, i + 1),
@@ -612,7 +638,9 @@ pub fn search_docx_file_with_warnings(
                     &para,
                 );
             }
-            for (t_idx, r_idx, c_idx, text) in extract_table_cells(&xml, filter) {
+            for (t_idx, r_idx, c_idx, text) in
+                failures.absorb(&entry_name, extract_table_cells(&xml, filter))
+            {
                 add(
                     &label,
                     &format!("{}/表{}[行{}列{}]", label, t_idx + 1, r_idx + 1, c_idx + 1),
@@ -627,7 +655,7 @@ pub fn search_docx_file_with_warnings(
     if names_set.contains("word/comments.xml")
         && let Some(cmt_xml) = failures.read(&mut zf, "word/comments.xml")
     {
-        for text in extract_comments(&cmt_xml) {
+        for text in failures.absorb("word/comments.xml", extract_comments(&cmt_xml)) {
             add("コメント", "コメント", ItemType::Comment, &text);
         }
     }
@@ -636,7 +664,11 @@ pub fn search_docx_file_with_warnings(
     if names_set.contains("word/footnotes.xml")
         && let Some(fn_xml) = failures.read(&mut zf, "word/footnotes.xml")
     {
-        for (i, para) in extract_paragraphs(&fn_xml, filter).into_iter().enumerate() {
+        for (i, para) in failures
+            .absorb("word/footnotes.xml", extract_paragraphs(&fn_xml, filter))
+            .into_iter()
+            .enumerate()
+        {
             add(
                 "脚注",
                 &format!("脚注[{}]", i + 1),
@@ -644,7 +676,9 @@ pub fn search_docx_file_with_warnings(
                 &para,
             );
         }
-        for (t_idx, r_idx, c_idx, text) in extract_table_cells(&fn_xml, filter) {
+        for (t_idx, r_idx, c_idx, text) in
+            failures.absorb("word/footnotes.xml", extract_table_cells(&fn_xml, filter))
+        {
             add(
                 "脚注",
                 &format!("脚注/表{}[行{}列{}]", t_idx + 1, r_idx + 1, c_idx + 1),
@@ -658,7 +692,11 @@ pub fn search_docx_file_with_warnings(
     if names_set.contains("word/endnotes.xml")
         && let Some(en_xml) = failures.read(&mut zf, "word/endnotes.xml")
     {
-        for (i, para) in extract_paragraphs(&en_xml, filter).into_iter().enumerate() {
+        for (i, para) in failures
+            .absorb("word/endnotes.xml", extract_paragraphs(&en_xml, filter))
+            .into_iter()
+            .enumerate()
+        {
             add(
                 "文末脚注",
                 &format!("文末脚注[{}]", i + 1),
@@ -666,7 +704,9 @@ pub fn search_docx_file_with_warnings(
                 &para,
             );
         }
-        for (t_idx, r_idx, c_idx, text) in extract_table_cells(&en_xml, filter) {
+        for (t_idx, r_idx, c_idx, text) in
+            failures.absorb("word/endnotes.xml", extract_table_cells(&en_xml, filter))
+        {
             add(
                 "文末脚注",
                 &format!("文末脚注/表{}[行{}列{}]", t_idx + 1, r_idx + 1, c_idx + 1),
@@ -680,7 +720,14 @@ pub fn search_docx_file_with_warnings(
     if names_set.contains("word/glossary/document.xml")
         && let Some(gl_xml) = failures.read(&mut zf, "word/glossary/document.xml")
     {
-        for (i, para) in extract_paragraphs(&gl_xml, filter).into_iter().enumerate() {
+        for (i, para) in failures
+            .absorb(
+                "word/glossary/document.xml",
+                extract_paragraphs(&gl_xml, filter),
+            )
+            .into_iter()
+            .enumerate()
+        {
             add(
                 "文書パーツ",
                 &format!("文書パーツ[{}]", i + 1),
@@ -688,7 +735,10 @@ pub fn search_docx_file_with_warnings(
                 &para,
             );
         }
-        for (t_idx, r_idx, c_idx, text) in extract_table_cells(&gl_xml, filter) {
+        for (t_idx, r_idx, c_idx, text) in failures.absorb(
+            "word/glossary/document.xml",
+            extract_table_cells(&gl_xml, filter),
+        ) {
             add(
                 "文書パーツ",
                 &format!("文書パーツ/表{}[行{}列{}]", t_idx + 1, r_idx + 1, c_idx + 1),
@@ -743,7 +793,7 @@ mod tests {
             </w:del>
           </w:body>
         </w:document>"#;
-        let results = extract_tracked_deletions(xml);
+        let results = extract_tracked_deletions(xml).unwrap();
         assert_eq!(results, vec!["deleted text".to_string()]);
     }
 
@@ -752,7 +802,7 @@ mod tests {
         let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
           <w:body><w:p><w:r><w:t>normal text</w:t></w:r></w:p></w:body>
         </w:document>"#;
-        let results = extract_tracked_deletions(xml);
+        let results = extract_tracked_deletions(xml).unwrap();
         assert!(results.is_empty());
     }
 
@@ -766,7 +816,7 @@ mod tests {
             <w:p><w:r><w:t>textbox content</w:t></w:r></w:p>
           </wps:txbx>
         </w:document>"#;
-        let results = extract_textboxes(xml, RunFilter::default());
+        let results = extract_textboxes(xml, RunFilter::default()).unwrap();
         assert_eq!(results, vec!["textbox content".to_string()]);
     }
 
@@ -779,7 +829,7 @@ mod tests {
             <w:instrText xml:space="preserve"> HYPERLINK "https://example.com/page" </w:instrText>
           </w:r></w:p></w:body>
         </w:document>"#;
-        let results = extract_field_code_texts(xml);
+        let results = extract_field_code_texts(xml).unwrap();
         assert_eq!(results, vec!["https://example.com/page".to_string()]);
     }
 
@@ -790,7 +840,7 @@ mod tests {
             <w:instrText xml:space="preserve"> XE "検索用語" </w:instrText>
           </w:r></w:p></w:body>
         </w:document>"#;
-        let results = extract_field_code_texts(xml);
+        let results = extract_field_code_texts(xml).unwrap();
         assert_eq!(results, vec!["検索用語".to_string()]);
     }
 
@@ -804,7 +854,7 @@ mod tests {
             <w:p><w:r><w:instrText xml:space="preserve"> REF _Ref1 \h </w:instrText></w:r></w:p>
           </w:body>
         </w:document>"#;
-        let results = extract_field_code_texts(xml);
+        let results = extract_field_code_texts(xml).unwrap();
         assert!(results.is_empty());
     }
 
@@ -815,7 +865,7 @@ mod tests {
             <w:instrText xml:space="preserve"> HYPERLINK "https://broken.example </w:instrText>
           </w:r></w:p></w:body>
         </w:document>"#;
-        let results = extract_field_code_texts(xml);
+        let results = extract_field_code_texts(xml).unwrap();
         assert!(
             results.is_empty(),
             "閉じ引用符が無い場合は panic せず除外する"
@@ -832,14 +882,14 @@ mod tests {
             <w:p><w:r><w:t>comment text</w:t></w:r></w:p>
           </w:comment>
         </w:comments>"#;
-        let results = extract_comments(xml);
+        let results = extract_comments(xml).unwrap();
         assert_eq!(results, vec!["comment text".to_string()]);
     }
 
     #[test]
     fn comments_empty_when_no_comments() {
         let xml = r#"<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>"#;
-        let results = extract_comments(xml);
+        let results = extract_comments(xml).unwrap();
         assert!(results.is_empty());
     }
 
@@ -855,8 +905,292 @@ mod tests {
             exclude_hidden: false,
         };
         assert_eq!(
-            extract_paragraphs(xml, filter),
+            extract_paragraphs(xml, filter).unwrap(),
             vec!["R&D Division".to_string()]
+        );
+    }
+}
+
+/// 打ち切り検知: 途中で切れた XML パートが、ヒットを残したまま警告になること。
+#[cfg(test)]
+mod truncation_tests {
+    use super::*;
+    use std::io::Write;
+    use zip::write::{SimpleFileOptions, ZipWriter};
+
+    const NS: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape""#;
+
+    /// 本文（`word/document.xml`）の中身。段落・表・テキストボックス・削除・フィールド・図形名を 1 つずつ持つ
+    const DOC_BODY: &str = concat!(
+        r#"<w:body><w:p><w:r><w:t>zzdocpara</w:t></w:r></w:p>"#,
+        r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>zzdoccell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+        r#"<wps:txbx><w:p><w:r><w:t>zzdocbox</w:t></w:r></w:p></wps:txbx>"#,
+        r#"<w:p><w:del><w:r><w:delText>zzdocdel</w:delText></w:r></w:del></w:p>"#,
+        r#"<w:p><w:r><w:instrText> HYPERLINK "http://zzdocfield" </w:instrText></w:r></w:p>"#,
+        r#"<w:p><w:r><w:drawing><wp:docPr id="1" name="zzdocshape" descr="zzdocalt"/></w:drawing></w:r></w:p>"#,
+    );
+
+    /// 段落 1 つと表セル 1 つ（ヘッダー・フッター・脚注などの共通の中身）
+    fn para_and_cell(prefix: &str) -> String {
+        format!(
+            "<w:p><w:r><w:t>zz{prefix}para</w:t></w:r></w:p>\
+             <w:tbl><w:tr><w:tc><w:p><w:r><w:t>zz{prefix}cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+        )
+    }
+
+    /// `root` 要素で包んだパート。`cut` なら閉じタグを落とす（途中で切れた形）
+    fn part(root: &str, inner: &str, cut: bool) -> String {
+        if cut {
+            format!("<w:{root} {NS}>{inner}")
+        } else {
+            format!("<w:{root} {NS}>{inner}</w:{root}>")
+        }
+    }
+
+    fn doc_part(cut: bool) -> String {
+        if cut {
+            format!("<w:document {NS}>{DOC_BODY}")
+        } else {
+            format!("<w:document {NS}>{DOC_BODY}</w:body></w:document>")
+        }
+    }
+
+    fn run(parts: &[(&str, String)]) -> (Vec<MatchResult>, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.docx");
+        let mut zip = ZipWriter::new(std::fs::File::create(&path).unwrap());
+        for (name, body) in parts {
+            zip.start_file(*name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        search_docx_file_with_warnings(
+            &path,
+            &SearchCriteria::default(),
+            &Regex::new("zz").unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn has(results: &[MatchResult], item_type: ItemType, text: &str) -> bool {
+        results
+            .iter()
+            .any(|r| r.item_type == item_type && r.full_value == text)
+    }
+
+    /// 本文以外のパートと、そこから出るはずのヒット
+    #[allow(clippy::type_complexity)]
+    fn side_parts() -> Vec<(
+        &'static str,
+        &'static str,
+        String,
+        Vec<(ItemType, &'static str)>,
+    )> {
+        vec![
+            (
+                "word/header1.xml",
+                "hdr",
+                para_and_cell("hdr"),
+                vec![
+                    (ItemType::HeaderFooter, "zzhdrpara"),
+                    (ItemType::TableCell, "zzhdrcell"),
+                ],
+            ),
+            (
+                "word/footer1.xml",
+                "ftr",
+                para_and_cell("ftr"),
+                vec![
+                    (ItemType::HeaderFooter, "zzftrpara"),
+                    (ItemType::TableCell, "zzftrcell"),
+                ],
+            ),
+            (
+                "word/comments.xml",
+                "comments",
+                "<w:comment><w:p><w:r><w:t>zzcmtbody</w:t></w:r></w:p></w:comment>".to_string(),
+                vec![(ItemType::Comment, "zzcmtbody")],
+            ),
+            (
+                "word/footnotes.xml",
+                "footnotes",
+                para_and_cell("fn"),
+                vec![
+                    (ItemType::Footnote, "zzfnpara"),
+                    (ItemType::TableCell, "zzfncell"),
+                ],
+            ),
+            (
+                "word/endnotes.xml",
+                "endnotes",
+                para_and_cell("en"),
+                vec![
+                    (ItemType::Endnote, "zzenpara"),
+                    (ItemType::TableCell, "zzencell"),
+                ],
+            ),
+            (
+                "word/glossary/document.xml",
+                "glossaryDocument",
+                para_and_cell("gl"),
+                vec![
+                    (ItemType::BuildingBlock, "zzglpara"),
+                    (ItemType::BuildingBlock, "zzglcell"),
+                ],
+            ),
+        ]
+    }
+
+    fn doc_hits() -> Vec<(ItemType, &'static str)> {
+        vec![
+            (ItemType::Paragraph, "zzdocpara"),
+            (ItemType::TableCell, "zzdoccell"),
+            (ItemType::TextBox, "zzdocbox"),
+            (ItemType::RevisionDeleted, "zzdocdel"),
+            (ItemType::FieldCode, "http://zzdocfield"),
+            (ItemType::AltText, "zzdocalt"),
+            (ItemType::ShapeName, "zzdocshape"),
+        ]
+    }
+
+    #[test]
+    fn well_formed_docx_has_every_hit_and_no_warnings() {
+        let mut parts = vec![("word/document.xml", doc_part(false))];
+        let mut want = doc_hits();
+        for (name, root, inner, hits) in side_parts() {
+            parts.push((name, part(root, &inner, false)));
+            want.extend(hits);
+        }
+        let (results, warnings) = run(&parts);
+        for (t, text) in want {
+            assert!(has(&results, t.clone(), text), "{t:?} {text} が無い");
+        }
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn truncated_document_keeps_every_hit_and_warns_with_the_part_path() {
+        let (results, warnings) = run(&[("word/document.xml", doc_part(true))]);
+        for (t, text) in doc_hits() {
+            assert!(has(&results, t.clone(), text), "{t:?} {text} が無い");
+        }
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("XML が途中で壊れています")
+                && warnings[0].contains("word/document.xml"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn malformed_document_keeps_earlier_hits_and_warns() {
+        // 終了タグの不一致（Eof ではなく quick-xml の Err で止まる形）
+        let xml = format!(
+            "<w:document {NS}><w:body><w:p><w:r><w:t>zzdocpara</w:t></w:r></w:p></w:x></w:body></w:document>"
+        );
+        let (results, warnings) = run(&[("word/document.xml", xml)]);
+        assert!(has(&results, ItemType::Paragraph, "zzdocpara"));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("XML が途中で壊れています")
+                && warnings[0].contains("word/document.xml"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn each_truncated_side_part_warns_with_its_own_path_and_keeps_its_hits() {
+        for (name, root, inner, hits) in side_parts() {
+            // 本文は整形式。切れているのはこのパートだけ
+            let (results, warnings) = run(&[
+                ("word/document.xml", doc_part(false)),
+                (name, part(root, &inner, true)),
+            ]);
+            for (t, text) in hits {
+                assert!(
+                    has(&results, t.clone(), text),
+                    "{name}: {t:?} {text} が無い"
+                );
+            }
+            assert_eq!(warnings.len(), 1, "{name}: {warnings:?}");
+            assert!(
+                warnings[0].contains("XML が途中で壊れています") && warnings[0].contains(name),
+                "{name}: {warnings:?}"
+            );
+            // 警告は 1 件にまとまる。切れていない本文のパスが混ざらないこと（別パート名で記録する誤りの検知）
+            assert!(
+                !warnings[0].contains("word/document.xml"),
+                "{name}: {warnings:?}"
+            );
+            // 切れたパートは 1 つだけ。空のパート名などで余分に記録していないこと
+            assert_eq!(
+                warnings[0].matches("XML が途中で壊れています").count(),
+                1,
+                "{name}: {warnings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_extractor_returns_err_with_its_partial_when_the_xml_is_cut() {
+        use crate::xml_util::XmlTruncated;
+        let cut = doc_part(true);
+        let f = RunFilter::default();
+        let eof = XmlTruncated::UnexpectedEof { open: 2 };
+
+        let t = extract_paragraphs(&cut, f).unwrap_err();
+        assert!(
+            t.partial.contains(&"zzdocpara".to_string()),
+            "{:?}",
+            t.partial
+        );
+        assert_eq!(t.cause, eof);
+
+        let t = extract_table_cells(&cut, f).unwrap_err();
+        assert!(
+            t.partial.iter().any(|c| c.3 == "zzdoccell"),
+            "{:?}",
+            t.partial
+        );
+        assert_eq!(t.cause, eof);
+
+        let t = extract_textboxes(&cut, f).unwrap_err();
+        assert_eq!(t.partial, vec!["zzdocbox".to_string()]);
+        assert_eq!(t.cause, eof);
+
+        let t = extract_tracked_deletions(&cut).unwrap_err();
+        assert_eq!(t.partial, vec!["zzdocdel".to_string()]);
+        assert_eq!(t.cause, eof);
+
+        let comments = part(
+            "comments",
+            "<w:comment><w:p><w:r><w:t>zzcmtbody</w:t></w:r></w:p></w:comment>",
+            true,
+        );
+        let t = extract_comments(&comments).unwrap_err();
+        assert_eq!(t.partial, vec!["zzcmtbody".to_string()]);
+        assert_eq!(t.cause, XmlTruncated::UnexpectedEof { open: 1 });
+    }
+
+    #[test]
+    fn truncated_document_rels_warn_with_the_rels_path_and_keep_the_partial_targets() {
+        let rels = r#"<Relationships xmlns="x"><Relationship Id="rId1" Type="x/chart" Target="charts/chart1.xml"/>"#;
+        let chart = r#"<c:chartSpace xmlns:c="c" xmlns:a="a"><a:t>zzchart</a:t></c:chartSpace>"#;
+        let (results, warnings) = run(&[
+            ("word/document.xml", doc_part(false)),
+            ("word/_rels/document.xml.rels", rels.to_string()),
+            ("word/charts/chart1.xml", chart.to_string()),
+        ]);
+        assert!(
+            results.iter().any(|r| r.full_value == "zzchart"),
+            "切れる前の参照は辿る: {:?}",
+            results.iter().map(|r| &r.full_value).collect::<Vec<_>>()
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("word/_rels/document.xml.rels")
+                && warnings[0].contains("XML が途中で壊れています"),
+            "{warnings:?}"
         );
     }
 }

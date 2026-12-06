@@ -15,7 +15,7 @@ use crate::result::{ItemType, MatchResult};
 use crate::xml_util::{collect_attr_values, extract_chart_texts};
 use crate::zip_util::{
     PartFailures, make_rels_path, normalize_zip_path, parse_rels, read_doc_props,
-    read_zip_entry_result,
+    read_zip_entry_result, require,
 };
 
 /// ブックの rels。シートの Target はこのパートを基準に解決する
@@ -125,9 +125,10 @@ pub fn search_xlsx_file_with_warnings(
     // styles.xml は全セルの解釈を決めるので、読み取り失敗はファイル全体の Err にする
     // （取り消し線や日付の判定が効かないまま、誤ったヒットと取りこぼしを出さない）
     let strike_xf_indices = if criteria.skip_strikethrough {
-        read_zip_entry_result(&mut zf, "xl/styles.xml")?
-            .map(|s| parse_strike_xf_indices(&s))
-            .unwrap_or_default()
+        match read_zip_entry_result(&mut zf, "xl/styles.xml")? {
+            Some(s) => require("xl/styles.xml", parse_strike_xf_indices(&s))?,
+            None => std::collections::HashSet::new(),
+        }
     } else {
         std::collections::HashSet::new()
     };
@@ -140,7 +141,10 @@ pub fn search_xlsx_file_with_warnings(
     let shared_strings: Vec<String> = match read_zip_entry_result(&mut zf, "xl/sharedStrings.xml")?
     {
         None => Vec::new(),
-        Some(s) => parse_shared_strings(&s, criteria.skip_strikethrough),
+        Some(s) => require(
+            "xl/sharedStrings.xml",
+            parse_shared_strings(&s, criteria.skip_strikethrough),
+        )?,
     };
 
     // --- シート一覧 ---
@@ -153,11 +157,13 @@ pub fn search_xlsx_file_with_warnings(
             );
         }
     };
-    let sheets = parse_workbook_sheets(&workbook_xml);
+    let sheets = require("xl/workbook.xml", parse_workbook_sheets(&workbook_xml))?;
 
     // --- 名前付き範囲（include_formulas=true のとき）---
     if criteria.include_formulas {
-        for (refers_to, name, local_sheet_id) in parse_defined_names(&workbook_xml) {
+        for (refers_to, name, local_sheet_id) in
+            require("xl/workbook.xml", parse_defined_names(&workbook_xml))?
+        {
             if let Some(h) =
                 highlight_match(&name, pattern, criteria.ignore_width(), MATCH_CONTEXT_CHARS)
             {
@@ -179,16 +185,18 @@ pub fn search_xlsx_file_with_warnings(
 
     // --- 日付の判定（DP-PARSER-14）---
     // 取り消し線の集合と違い、オプションに関係なく常に読む
-    let is_1904 = parse_date1904(&workbook_xml);
-    let date_xf_indices = read_zip_entry_result(&mut zf, "xl/styles.xml")?
-        .map(|s| parse_date_xf_indices(&s))
-        .unwrap_or_default();
+    let is_1904 = require("xl/workbook.xml", parse_date1904(&workbook_xml))?;
+    let date_xf_indices = match read_zip_entry_result(&mut zf, "xl/styles.xml")? {
+        Some(s) => require("xl/styles.xml", parse_date_xf_indices(&s))?,
+        None => std::collections::HashSet::new(),
+    };
 
     // --- workbook rels ---
     // シート本体への参照なので、読み取り失敗はファイル全体の Err にする
-    let wb_rels = read_zip_entry_result(&mut zf, WORKBOOK_RELS_PATH)?
-        .map(|s| parse_rels(&s))
-        .unwrap_or_default();
+    let wb_rels = match read_zip_entry_result(&mut zf, WORKBOOK_RELS_PATH)? {
+        Some(s) => require(WORKBOOK_RELS_PATH, parse_rels(&s))?,
+        None => Default::default(),
+    };
 
     // --- 各シートを処理 ---
     for (sheet_name, rid, state) in &sheets {
@@ -250,13 +258,16 @@ pub fn search_xlsx_file_with_warnings(
         };
 
         // セル値（日付・時刻の書式を持つ数値セルは日付の書き方で照合する。DP-PARSER-14）
-        let cells = parse_sheet_cells_with_dates(
-            &sheet_xml,
-            &shared_strings,
-            criteria.exclude_hidden,
-            &strike_xf_indices,
-            criteria.skip_strikethrough,
-            &date_xf_indices,
+        let cells = failures.absorb(
+            &sheet_path,
+            parse_sheet_cells_with_dates(
+                &sheet_xml,
+                &shared_strings,
+                criteria.exclude_hidden,
+                &strike_xf_indices,
+                criteria.skip_strikethrough,
+                &date_xf_indices,
+            ),
         );
         for cell in cells {
             let texts = cell_texts(&cell.text, cell.is_date, is_1904);
@@ -275,9 +286,10 @@ pub fn search_xlsx_file_with_warnings(
         // 数式・条件付き書式（include_formulas=true のとき）
         if criteria.include_formulas {
             // セル数式
-            for (cell_ref, formula) in
-                parse_cell_formulas(&sheet_xml, criteria.exclude_hidden, &strike_xf_indices)
-            {
+            for (cell_ref, formula) in failures.absorb(
+                &sheet_path,
+                parse_cell_formulas(&sheet_xml, criteria.exclude_hidden, &strike_xf_indices),
+            ) {
                 if let Some(h) = highlight_match(
                     &formula,
                     pattern,
@@ -296,7 +308,9 @@ pub fn search_xlsx_file_with_warnings(
             }
 
             // 条件付き書式
-            for (sqref, formula) in parse_conditional_formats(&sheet_xml) {
+            for (sqref, formula) in
+                failures.absorb(&sheet_path, parse_conditional_formats(&sheet_xml))
+            {
                 if let Some(h) = highlight_match(
                     &formula,
                     pattern,
@@ -315,7 +329,8 @@ pub fn search_xlsx_file_with_warnings(
             }
 
             // 入力規則
-            for (sqref, formula) in parse_data_validations(&sheet_xml) {
+            for (sqref, formula) in failures.absorb(&sheet_path, parse_data_validations(&sheet_xml))
+            {
                 if let Some(h) = highlight_match(
                     &formula,
                     pattern,
@@ -343,7 +358,7 @@ pub fn search_xlsx_file_with_warnings(
             (0, 2, "firstHeader"),
             (1, 2, "firstFooter"),
         ] {
-            let Some(raw) = extract_hf_text(&sheet_xml, tag) else {
+            let Some(raw) = failures.absorb(&sheet_path, extract_hf_text(&sheet_xml, tag)) else {
                 continue;
             };
             for (section, text) in split_hf_sections(&raw) {
@@ -367,7 +382,7 @@ pub fn search_xlsx_file_with_warnings(
         let sheet_rels_path = make_rels_path(&sheet_path);
 
         if let Some(rels_xml) = failures.read(&mut zf, &sheet_rels_path) {
-            let rels = parse_rels(&rels_xml);
+            let rels = failures.absorb(&sheet_rels_path, parse_rels(&rels_xml));
             for target in rels.values() {
                 // Target は部分一致で見るので、`chart_logo.png` のような画像を拡張子で除く
                 let target_lower = target.to_lowercase();
@@ -378,7 +393,9 @@ pub fn search_xlsx_file_with_warnings(
                         continue;
                     }
                     if let Some(cmt_xml) = failures.read(&mut zf, &abs_path) {
-                        for (cell_ref, text) in parse_comments_xml(&cmt_xml) {
+                        for (cell_ref, text) in
+                            failures.absorb(&abs_path, parse_comments_xml(&cmt_xml))
+                        {
                             if let Some(h) = highlight_match(
                                 &text,
                                 pattern,
@@ -404,7 +421,10 @@ pub fn search_xlsx_file_with_warnings(
                         continue;
                     }
                     if let Some(drw_xml) = failures.read(&mut zf, &abs_path) {
-                        for text in extract_drawing_texts(&drw_xml, criteria.skip_strikethrough) {
+                        for text in failures.absorb(
+                            &abs_path,
+                            extract_drawing_texts(&drw_xml, criteria.skip_strikethrough),
+                        ) {
                             if let Some(h) = highlight_match(
                                 &text,
                                 pattern,
@@ -422,7 +442,10 @@ pub fn search_xlsx_file_with_warnings(
                             }
                         }
                         // 代替テキスト（cNvPr の descr 属性）
-                        for descr in collect_attr_values(&drw_xml, &["cNvPr"], "descr") {
+                        for descr in failures.absorb(
+                            &abs_path,
+                            collect_attr_values(&drw_xml, &["cNvPr"], "descr"),
+                        ) {
                             if let Some(h) = highlight_match(
                                 &descr,
                                 pattern,
@@ -440,7 +463,9 @@ pub fn search_xlsx_file_with_warnings(
                             }
                         }
                         // 図形名（cNvPr の name 属性）
-                        for name in collect_attr_values(&drw_xml, &["cNvPr"], "name") {
+                        for name in failures
+                            .absorb(&abs_path, collect_attr_values(&drw_xml, &["cNvPr"], "name"))
+                        {
                             if let Some(h) = highlight_match(
                                 &name,
                                 pattern,
@@ -463,7 +488,7 @@ pub fn search_xlsx_file_with_warnings(
                     // → rels: "xl/drawings/_rels/drawing1.xml.rels"
                     let drw_rels_path = make_rels_path(&abs_path);
                     if let Some(drw_rels_xml) = failures.read(&mut zf, &drw_rels_path) {
-                        let drw_rels = parse_rels(&drw_rels_xml);
+                        let drw_rels = failures.absorb(&drw_rels_path, parse_rels(&drw_rels_xml));
                         for chart_target in drw_rels.values() {
                             let chart_target_lower = chart_target.to_lowercase();
                             if chart_target_lower.ends_with(".xml")
@@ -474,7 +499,9 @@ pub fn search_xlsx_file_with_warnings(
                                     continue;
                                 }
                                 if let Some(chart_xml) = failures.read(&mut zf, &chart_path) {
-                                    for text in extract_chart_texts(&chart_xml) {
+                                    for text in failures
+                                        .absorb(&chart_path, extract_chart_texts(&chart_xml))
+                                    {
                                         if let Some(h) = highlight_match(
                                             &text,
                                             pattern,
@@ -503,7 +530,8 @@ pub fn search_xlsx_file_with_warnings(
                         continue;
                     }
                     if let Some(table_xml) = failures.read(&mut zf, &table_path)
-                        && let Some(name) = parse_table_name(&table_xml)
+                        && let Some(name) =
+                            failures.absorb(&table_path, parse_table_name(&table_xml))
                         && let Some(h) = highlight_match(
                             &name,
                             pattern,
@@ -528,7 +556,7 @@ pub fn search_xlsx_file_with_warnings(
                         continue;
                     }
                     if let Some(slicer_xml) = failures.read(&mut zf, &slicer_path) {
-                        for name in parse_slicer_names(&slicer_xml) {
+                        for name in failures.absorb(&slicer_path, parse_slicer_names(&slicer_xml)) {
                             if let Some(h) = highlight_match(
                                 &name,
                                 pattern,
@@ -578,5 +606,242 @@ impl crate::parser_registry::FileSearcher for ExcelXlsxParser {
         pattern: &regex::Regex,
     ) -> Result<(Vec<crate::result::MatchResult>, Vec<String>), String> {
         search_xlsx_file_with_warnings(path, criteria, pattern)
+    }
+}
+
+#[cfg(test)]
+mod truncation_tests {
+    use super::*;
+    use std::io::Write;
+    use zip::write::{SimpleFileOptions, ZipWriter};
+
+    const WORKBOOK: &str = r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+    const WORKBOOK_RELS: &str = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
+    const STYLES: &str = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cellXfs count="1"><xf numFmtId="0"/></cellXfs></styleSheet>"#;
+    const SHARED: &str = r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>shared</t></si></sst>"#;
+    const SHEET: &str = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>alpha</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>beta</t></is></c></row></sheetData></worksheet>"#;
+    /// `SHEET` から `</sheetData></worksheet>` を落とした、途中で切れたシート
+    const SHEET_CUT: &str = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>alpha</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>beta</t></is></c></row>"#;
+    const SHEET_RELS: &str = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="x/comments" Target="../comments1.xml"/><Relationship Id="rId2" Type="x/drawing" Target="../drawings/drawing1.xml"/></Relationships>"#;
+    const COMMENTS: &str = r#"<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><authors><author>a</author></authors><commentList><comment ref="A1"><text><r><t>notetext</t></r></text></comment></commentList></comments>"#;
+    const COMMENTS_CUT: &str = r#"<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><authors><author>a</author></authors><commentList><comment ref="A1"><text><r><t>notetext</t></r></text></comment>"#;
+    const DRAWING: &str = r#"<xdr:wsDr xmlns:xdr="x" xmlns:a="y"><xdr:twoCellAnchor><xdr:sp><xdr:nvSpPr><xdr:cNvPr id="2" name="MyShape"/></xdr:nvSpPr><xdr:txBody><a:p><a:r><a:t>boxtext</a:t></a:r></a:p></xdr:txBody></xdr:sp></xdr:twoCellAnchor></xdr:wsDr>"#;
+    const DRAWING_CUT: &str = r#"<xdr:wsDr xmlns:xdr="x" xmlns:a="y"><xdr:twoCellAnchor><xdr:sp><xdr:nvSpPr><xdr:cNvPr id="2" name="MyShape"/></xdr:nvSpPr><xdr:txBody><a:p><a:r><a:t>boxtext</a:t></a:r></a:p></xdr:txBody></xdr:sp>"#;
+
+    /// 既定は整形式のブック。`overrides` で同名パートを差し替える（追加もできる）。
+    fn run(
+        overrides: &[(&str, &str)],
+        criteria: &SearchCriteria,
+        pattern: &str,
+    ) -> Result<(Vec<MatchResult>, Vec<String>), String> {
+        let mut parts: Vec<(&str, &str)> = vec![
+            ("xl/workbook.xml", WORKBOOK),
+            ("xl/_rels/workbook.xml.rels", WORKBOOK_RELS),
+            ("xl/styles.xml", STYLES),
+            ("xl/sharedStrings.xml", SHARED),
+            ("xl/worksheets/sheet1.xml", SHEET),
+        ];
+        for (name, body) in overrides {
+            match parts.iter_mut().find(|(n, _)| n == name) {
+                Some(slot) => slot.1 = body,
+                None => parts.push((name, body)),
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.xlsx");
+        let mut zip = ZipWriter::new(std::fs::File::create(&path).unwrap());
+        for (name, body) in &parts {
+            zip.start_file(*name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        search_xlsx_file_with_warnings(&path, criteria, &Regex::new(pattern).unwrap())
+    }
+
+    fn texts(results: &[MatchResult]) -> Vec<String> {
+        results.iter().map(|r| r.full_value.clone()).collect()
+    }
+
+    #[test]
+    fn well_formed_workbook_has_no_warnings() {
+        let (results, warnings) = run(&[], &SearchCriteria::default(), "alpha|beta").unwrap();
+        assert_eq!(texts(&results), vec!["alpha", "beta"]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn truncated_sheet_keeps_partial_hits_and_warns_with_the_sheet_path() {
+        let (results, warnings) = run(
+            &[("xl/worksheets/sheet1.xml", SHEET_CUT)],
+            &SearchCriteria::default(),
+            "alpha|beta",
+        )
+        .unwrap();
+        assert_eq!(texts(&results), vec!["alpha", "beta"]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("XML が途中で壊れています")
+                && warnings[0].contains("xl/worksheets/sheet1.xml"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn truncated_critical_parts_fail_the_whole_file() {
+        let plain = SearchCriteria::default();
+        let strike = SearchCriteria {
+            skip_strikethrough: true,
+            ..Default::default()
+        };
+        let cases: Vec<(&str, &str, &str, &SearchCriteria)> = vec![
+            (
+                "xl/sharedStrings.xml",
+                r#"<sst xmlns="x"><si><t>shared</t></si>"#,
+                "sharedStrings",
+                &plain,
+            ),
+            (
+                "xl/styles.xml",
+                r#"<styleSheet xmlns="x"><cellXfs count="1"><xf numFmtId="0"/>"#,
+                "styles(日付判定)",
+                &plain,
+            ),
+            (
+                "xl/styles.xml",
+                r#"<styleSheet xmlns="x"><cellXfs count="1"><xf numFmtId="0"/>"#,
+                "styles(取り消し線)",
+                &strike,
+            ),
+            (
+                "xl/workbook.xml",
+                r#"<workbook xmlns="x"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/>"#,
+                "workbook",
+                &plain,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<Relationships xmlns="x"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/>"#,
+                "workbook rels",
+                &plain,
+            ),
+        ];
+        let formulas = SearchCriteria {
+            include_formulas: true,
+            ..Default::default()
+        };
+        for (part, cut, label, criteria) in cases {
+            let err = run(&[(part, cut)], criteria, "alpha").unwrap_err();
+            assert!(
+                err.contains(part) && err.contains("壊れています"),
+                "{label}: {err}"
+            );
+        }
+        // include_formulas のとき workbook.xml は定義名も読む。同じパートなので結果は変わらない
+        let err = run(
+            &[("xl/workbook.xml", r#"<workbook xmlns="x"><sheets>"#)],
+            &formulas,
+            "alpha",
+        )
+        .unwrap_err();
+        assert!(err.contains("xl/workbook.xml"), "{err}");
+    }
+
+    #[test]
+    fn truncated_comments_and_drawing_warn_but_keep_the_file() {
+        let (results, warnings) = run(
+            &[
+                ("xl/worksheets/_rels/sheet1.xml.rels", SHEET_RELS),
+                ("xl/comments1.xml", COMMENTS_CUT),
+                ("xl/drawings/drawing1.xml", DRAWING_CUT),
+            ],
+            &SearchCriteria::default(),
+            "alpha|notetext|boxtext|MyShape",
+        )
+        .unwrap();
+        let got = texts(&results);
+        for want in ["alpha", "notetext", "boxtext", "MyShape"] {
+            assert!(got.iter().any(|t| t == want), "{want} が無い: {got:?}");
+        }
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("xl/comments1.xml")
+                && warnings[0].contains("xl/drawings/drawing1.xml")
+                && warnings[0].contains("XML が途中で壊れています"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn truncated_sheet_rels_warn_with_the_rels_path_and_keep_the_partial_targets() {
+        // 切れる前に書かれていたコメントへの参照は残るので、コメントの内容は検索できる
+        let (results, warnings) = run(
+            &[
+                (
+                    "xl/worksheets/_rels/sheet1.xml.rels",
+                    r#"<Relationships xmlns="x"><Relationship Id="rId1" Type="x/comments" Target="../comments1.xml"/>"#,
+                ),
+                ("xl/comments1.xml", COMMENTS),
+            ],
+            &SearchCriteria::default(),
+            "alpha|notetext",
+        )
+        .unwrap();
+        let got = texts(&results);
+        for want in ["alpha", "notetext"] {
+            assert!(got.iter().any(|t| t == want), "{want} が無い: {got:?}");
+        }
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("xl/worksheets/_rels/sheet1.xml.rels")
+                && warnings[0].contains("XML が途中で壊れています"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn truncated_drawing_rels_warn_with_the_rels_path_and_keep_the_partial_targets() {
+        let (results, warnings) = run(
+            &[
+                (
+                    "xl/worksheets/_rels/sheet1.xml.rels",
+                    r#"<Relationships xmlns="x"><Relationship Id="rId2" Type="x/drawing" Target="../drawings/drawing1.xml"/></Relationships>"#,
+                ),
+                ("xl/drawings/drawing1.xml", DRAWING),
+                (
+                    "xl/drawings/_rels/drawing1.xml.rels",
+                    r#"<Relationships xmlns="x"><Relationship Id="rId1" Type="x/chart" Target="../charts/chart1.xml"/>"#,
+                ),
+                (
+                    "xl/charts/chart1.xml",
+                    r#"<c:chartSpace xmlns:c="c" xmlns:a="a"><a:t>charttitle</a:t></c:chartSpace>"#,
+                ),
+            ],
+            &SearchCriteria::default(),
+            "charttitle",
+        )
+        .unwrap();
+        assert_eq!(texts(&results), vec!["charttitle"]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("xl/drawings/_rels/drawing1.xml.rels")
+                && warnings[0].contains("XML が途中で壊れています"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn well_formed_comments_and_drawing_have_no_warnings() {
+        let (results, warnings) = run(
+            &[
+                ("xl/worksheets/_rels/sheet1.xml.rels", SHEET_RELS),
+                ("xl/comments1.xml", COMMENTS),
+                ("xl/drawings/drawing1.xml", DRAWING),
+            ],
+            &SearchCriteria::default(),
+            "notetext|boxtext|MyShape",
+        )
+        .unwrap();
+        assert_eq!(results.len(), 3, "{:?}", texts(&results));
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 }

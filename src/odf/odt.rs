@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::criteria::SearchCriteria;
 use crate::result::{ItemType, MatchResult};
-use crate::xml_util::{XmlParseHandler, run_xml_loop};
+use crate::xml_util::{Truncated, XmlParseHandler, finish, run_xml_loop};
 
 use super::context::ParagraphState;
 use super::{attr_str, push_if_match, style_name};
@@ -25,9 +25,12 @@ pub fn search_odt_file_with_warnings(
     criteria: &SearchCriteria,
     pattern: &Regex,
 ) -> Result<(Vec<MatchResult>, Vec<String>), String> {
-    super::search_odf_file("ODT", path, criteria, |content, _styles, strike| {
-        parse_odt_xml(content, criteria, pattern, strike)
-    })
+    super::search_odf_file(
+        "ODT",
+        path,
+        criteria,
+        |content, _styles, strike, _failures| parse_odt_xml(content, criteria, pattern, strike),
+    )
 }
 
 // 状態遷移:
@@ -404,10 +407,10 @@ pub(crate) fn parse_odt_xml(
     criteria: &SearchCriteria,
     pattern: &Regex,
     strike_styles: &HashSet<String>,
-) -> Vec<MatchResult> {
+) -> Result<Vec<MatchResult>, Truncated<Vec<MatchResult>>> {
     let mut handler = OdtXmlHandler::new(criteria, pattern, strike_styles);
-    run_xml_loop(xml, &mut handler);
-    handler.results
+    let r = run_xml_loop(xml, &mut handler);
+    finish(r, handler.results)
 }
 
 pub(crate) struct OdtParser;
@@ -478,7 +481,7 @@ mod tests {
     fn odt_body_paragraph_matched() {
         let criteria = make_criteria();
         let pattern = build_pattern("Hello", false, false, false).unwrap();
-        let results = parse_odt_xml(SAMPLE_XML, &criteria, &pattern, &Default::default());
+        let results = parse_odt_xml(SAMPLE_XML, &criteria, &pattern, &Default::default()).unwrap();
         assert!(
             results
                 .iter()
@@ -492,7 +495,7 @@ mod tests {
     fn odt_table_cell_matched() {
         let criteria = make_criteria();
         let pattern = build_pattern("CellA1", false, false, false).unwrap();
-        let results = parse_odt_xml(SAMPLE_XML, &criteria, &pattern, &Default::default());
+        let results = parse_odt_xml(SAMPLE_XML, &criteria, &pattern, &Default::default()).unwrap();
         assert!(
             results
                 .iter()
@@ -506,7 +509,7 @@ mod tests {
     fn odt_textbox_matched() {
         let criteria = make_criteria();
         let pattern = build_pattern("TextBox", false, false, false).unwrap();
-        let results = parse_odt_xml(SAMPLE_XML, &criteria, &pattern, &Default::default());
+        let results = parse_odt_xml(SAMPLE_XML, &criteria, &pattern, &Default::default()).unwrap();
         assert!(
             results
                 .iter()
@@ -520,7 +523,7 @@ mod tests {
     fn odt_annotation_matched() {
         let criteria = make_criteria();
         let pattern = build_pattern("Comment", false, false, false).unwrap();
-        let results = parse_odt_xml(SAMPLE_XML, &criteria, &pattern, &Default::default());
+        let results = parse_odt_xml(SAMPLE_XML, &criteria, &pattern, &Default::default()).unwrap();
         assert!(
             results.iter().any(|r| r.sheet_or_section == "コメント"),
             "コメントがヒットするはず: {:?}",
@@ -550,7 +553,8 @@ mod tests {
     fn odt_footnote_matched() {
         let criteria = make_criteria();
         let pattern = build_pattern("Footnote", false, false, false).unwrap();
-        let results = parse_odt_xml(FOOTNOTE_XML, &criteria, &pattern, &Default::default());
+        let results =
+            parse_odt_xml(FOOTNOTE_XML, &criteria, &pattern, &Default::default()).unwrap();
         assert!(
             results.iter().any(|r| r.sheet_or_section == "脚注"),
             "脚注がヒットするはず: {:?}",
@@ -562,7 +566,8 @@ mod tests {
     fn odt_endnote_matched() {
         let criteria = make_criteria();
         let pattern = build_pattern("Endnote", false, false, false).unwrap();
-        let results = parse_odt_xml(FOOTNOTE_XML, &criteria, &pattern, &Default::default());
+        let results =
+            parse_odt_xml(FOOTNOTE_XML, &criteria, &pattern, &Default::default()).unwrap();
         assert!(
             results
                 .iter()
@@ -589,7 +594,7 @@ mod tests {
         let pattern = build_pattern("STRIKE", false, false, false).unwrap();
         let mut strike_styles = std::collections::HashSet::new();
         strike_styles.insert("S1".to_string());
-        let results = parse_odt_xml(xml, &criteria, &pattern, &strike_styles);
+        let results = parse_odt_xml(xml, &criteria, &pattern, &strike_styles).unwrap();
         assert!(results.is_empty(), "取り消し線テキストはヒットしないはず");
     }
 
@@ -615,7 +620,8 @@ mod tests {
         let mut criteria = make_criteria();
         criteria.exclude_hidden = true;
         let pattern = build_pattern("HiddenSectionText", false, false, false).unwrap();
-        let results = parse_odt_xml(HIDDEN_SECTION_XML, &criteria, &pattern, &Default::default());
+        let results =
+            parse_odt_xml(HIDDEN_SECTION_XML, &criteria, &pattern, &Default::default()).unwrap();
         assert!(
             results.is_empty(),
             "非表示セクション内のテキストは除外される: {:?}",
@@ -627,7 +633,8 @@ mod tests {
     fn odt_hidden_section_included_when_exclude_hidden_false() {
         let criteria = make_criteria();
         let pattern = build_pattern("HiddenSectionText", false, false, false).unwrap();
-        let results = parse_odt_xml(HIDDEN_SECTION_XML, &criteria, &pattern, &Default::default());
+        let results =
+            parse_odt_xml(HIDDEN_SECTION_XML, &criteria, &pattern, &Default::default()).unwrap();
         assert_eq!(
             results.len(),
             1,
@@ -640,7 +647,8 @@ mod tests {
         let mut criteria = make_criteria();
         criteria.exclude_hidden = true;
         let pattern = build_pattern("VisibleBefore", false, false, false).unwrap();
-        let results = parse_odt_xml(HIDDEN_SECTION_XML, &criteria, &pattern, &Default::default());
+        let results =
+            parse_odt_xml(HIDDEN_SECTION_XML, &criteria, &pattern, &Default::default()).unwrap();
         assert_eq!(
             results.len(),
             1,
@@ -675,7 +683,8 @@ mod tests {
             &criteria,
             &pattern,
             &Default::default(),
-        );
+        )
+        .unwrap();
         assert!(
             results.is_empty(),
             "text:is-hidden=\"true\" の隠し段落は除外される: {:?}",
@@ -693,7 +702,8 @@ mod tests {
             &criteria,
             &pattern,
             &Default::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(results.len(), 1, "text:is-hidden=\"false\" は除外されない");
     }
 
@@ -706,7 +716,8 @@ mod tests {
             &criteria,
             &pattern,
             &Default::default(),
-        );
+        )
+        .unwrap();
         assert_eq!(
             results.len(),
             1,
@@ -737,7 +748,8 @@ mod tests {
         let mut criteria = make_criteria();
         criteria.exclude_hidden = true;
         let pattern = build_pattern("SecretText", false, false, false).unwrap();
-        let results = parse_odt_xml(HIDDEN_TEXT_XML, &criteria, &pattern, &Default::default());
+        let results =
+            parse_odt_xml(HIDDEN_TEXT_XML, &criteria, &pattern, &Default::default()).unwrap();
         assert!(
             results.is_empty(),
             "text:is-hidden=\"true\" の隠しテキストは除外される: {:?}",
@@ -750,7 +762,8 @@ mod tests {
         let mut criteria = make_criteria();
         criteria.exclude_hidden = true;
         let pattern = build_pattern("ShownFieldText", false, false, false).unwrap();
-        let results = parse_odt_xml(HIDDEN_TEXT_XML, &criteria, &pattern, &Default::default());
+        let results =
+            parse_odt_xml(HIDDEN_TEXT_XML, &criteria, &pattern, &Default::default()).unwrap();
         assert_eq!(results.len(), 1, "text:is-hidden=\"false\" は除外されない");
     }
 
@@ -758,7 +771,8 @@ mod tests {
     fn odt_hidden_text_kept_when_exclude_hidden_false() {
         let criteria = make_criteria();
         let pattern = build_pattern("SecretText", false, false, false).unwrap();
-        let results = parse_odt_xml(HIDDEN_TEXT_XML, &criteria, &pattern, &Default::default());
+        let results =
+            parse_odt_xml(HIDDEN_TEXT_XML, &criteria, &pattern, &Default::default()).unwrap();
         assert_eq!(
             results.len(),
             1,
@@ -773,7 +787,8 @@ mod tests {
         let mut criteria = make_criteria();
         criteria.exclude_hidden = true;
         let pattern = build_pattern("Before", false, false, false).unwrap();
-        let results = parse_odt_xml(HIDDEN_TEXT_XML, &criteria, &pattern, &Default::default());
+        let results =
+            parse_odt_xml(HIDDEN_TEXT_XML, &criteria, &pattern, &Default::default()).unwrap();
         assert_eq!(
             results.len(),
             1,
@@ -807,7 +822,7 @@ mod tests {
   </office:body>
 </office:document-content>"#;
         let pattern = build_pattern("NoAttrText", false, false, false).unwrap();
-        let results = parse_odt_xml(xml, &criteria, &pattern, &Default::default());
+        let results = parse_odt_xml(xml, &criteria, &pattern, &Default::default()).unwrap();
         assert_eq!(
             results.len(),
             1,
@@ -830,7 +845,7 @@ mod tests {
 </office:document-content>"#;
         let criteria = make_criteria();
         let pattern = build_pattern("R&D", false, false, false).unwrap();
-        let results = parse_odt_xml(xml, &criteria, &pattern, &Default::default());
+        let results = parse_odt_xml(xml, &criteria, &pattern, &Default::default()).unwrap();
         assert!(
             results.iter().any(|r| r.full_value.contains("R&D")),
             "実体参照 &amp; が復元され R&D がヒットするはず: {:?}",

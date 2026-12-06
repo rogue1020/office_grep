@@ -7,8 +7,9 @@ use crate::criteria::SearchCriteria;
 use crate::matcher::{MATCH_CONTEXT_CHARS, highlight_match};
 use crate::result::{ItemType, MatchResult};
 use crate::xml_util::{
-    DmlRunState, TextBuffer, XmlParseHandler, collect_attr_values, collect_tag_texts,
-    extract_chart_texts, extract_diagram_texts, run_xml_loop,
+    DmlRunState, TextBuffer, Truncated, XmlParseHandler, XmlTruncated, collect_attr_values,
+    collect_tag_texts, concat_partial, extract_chart_texts, extract_diagram_texts, finish,
+    map_partial, run_xml_loop,
 };
 use crate::zip_util::{
     PartFailures, make_rels_path, normalize_zip_path, parse_rels, read_doc_props, zip_names,
@@ -19,10 +20,9 @@ use crate::zip_util::{
 /// レガシーは `<p:text>` 直下、モダンは `<txBody>` 内の `<a:t>`
 /// （`<replyLst>` 内の返信も同じ `txBody` 構造のため自動的に含まれる）。
 /// どちらの形式かを事前判定する必要はなく、該当しないタグは空で返るため両対応で安全。
-pub(crate) fn extract_pptx_comment_texts(xml: &str) -> Vec<String> {
-    let mut texts = collect_tag_texts(xml, "text");
-    texts.extend(collect_tag_texts(xml, "t"));
-    texts.into_iter().filter(|s| !s.is_empty()).collect()
+pub(crate) fn extract_pptx_comment_texts(xml: &str) -> Result<Vec<String>, Truncated<Vec<String>>> {
+    let texts = concat_partial(collect_tag_texts(xml, "text"), collect_tag_texts(xml, "t"));
+    map_partial(texts, |v| v.into_iter().filter(|s| !s.is_empty()).collect())
 }
 
 /// `<p:ph>` 要素の `type` 属性値を取り出す。
@@ -94,7 +94,10 @@ impl XmlParseHandler for ParagraphHandler {
 /// PPTX スライド／ノート XML からテキスト段落を抽出する
 /// <a:p> 単位で <a:t> を run-level で連結して返す
 /// skip_strikethrough=true のとき <a:rPr strike="sngStrike/dblStrike"> を持つ run を除外する
-pub fn extract_paragraphs(xml: &str, skip_strikethrough: bool) -> Vec<String> {
+pub fn extract_paragraphs(
+    xml: &str,
+    skip_strikethrough: bool,
+) -> Result<Vec<String>, Truncated<Vec<String>>> {
     let mut handler = ParagraphHandler {
         skip_strikethrough,
         paragraphs: Vec::new(),
@@ -102,8 +105,7 @@ pub fn extract_paragraphs(xml: &str, skip_strikethrough: bool) -> Vec<String> {
         run: DmlRunState::default(),
         para_buf: TextBuffer::default(),
     };
-    run_xml_loop(xml, &mut handler);
-    handler.paragraphs
+    finish(run_xml_loop(xml, &mut handler), handler.paragraphs)
 }
 
 // ─── extract_hf_placeholders ──────────────────────────────────────────────
@@ -184,7 +186,11 @@ impl XmlParseHandler for HfPlaceholderHandler {
 
 /// スライドマスター・レイアウトXMLからH&Fプレースホルダーのテキストを抽出する
 /// 戻り値: Vec<(ItemType, text)> — ItemType は Footer または Header
-pub fn extract_hf_placeholders(xml: &str, skip_strikethrough: bool) -> Vec<(ItemType, String)> {
+#[allow(clippy::type_complexity)] // T を 2 回書く Result<T, Truncated<T>>。別名にすると cargo-mutants が戻り値を Result と認識できない（DP-XML-9）
+pub fn extract_hf_placeholders(
+    xml: &str,
+    skip_strikethrough: bool,
+) -> Result<Vec<(ItemType, String)>, Truncated<Vec<(ItemType, String)>>> {
     let mut handler = HfPlaceholderHandler {
         skip_strikethrough,
         results: Vec::new(),
@@ -193,8 +199,7 @@ pub fn extract_hf_placeholders(xml: &str, skip_strikethrough: bool) -> Vec<(Item
         run: DmlRunState::default(),
         sp_buf: TextBuffer::default(),
     };
-    run_xml_loop(xml, &mut handler);
-    handler.results
+    finish(run_xml_loop(xml, &mut handler), handler.results)
 }
 
 // ─── extract_non_hf_paragraphs ────────────────────────────────────────────
@@ -276,7 +281,10 @@ impl XmlParseHandler for NonHfParagraphHandler {
 }
 
 /// スライドマスター・レイアウトXMLからH&Fプレースホルダー形状を除いた段落テキストを抽出する
-pub fn extract_non_hf_paragraphs(xml: &str, skip_strikethrough: bool) -> Vec<String> {
+pub fn extract_non_hf_paragraphs(
+    xml: &str,
+    skip_strikethrough: bool,
+) -> Result<Vec<String>, Truncated<Vec<String>>> {
     let mut handler = NonHfParagraphHandler {
         skip_strikethrough,
         results: Vec::new(),
@@ -286,8 +294,7 @@ pub fn extract_non_hf_paragraphs(xml: &str, skip_strikethrough: bool) -> Vec<Str
         run: DmlRunState::default(),
         para_buf: TextBuffer::default(),
     };
-    run_xml_loop(xml, &mut handler);
-    handler.results
+    finish(run_xml_loop(xml, &mut handler), handler.results)
 }
 
 /// スライド・ノートファイル名からスライド番号を取得する
@@ -314,7 +321,11 @@ fn slide_number(entry_name: &str) -> usize {
 /// ECMA-376 では `p:sld/@show` の既定値は true（表示）であり、
 /// `show="0"` / `show="false"` のときだけ非表示になる。
 /// `<w:strike>`（要素があれば既定 ON）とは逆向きのセマンティクスなので注意。
-fn is_slide_hidden(xml: &str) -> bool {
+///
+/// 最初に現れる要素で判定してその場で返す（以降が切れていても `Ok`）。要素が見つからない
+/// まま `Err` で終わったら `Err`（`partial` は `false`＝非表示とは判定しない）。
+/// `Eof` は、要素を 1 つも読まずに深さ 0 で終わる形（空・宣言だけ）にしかならず `Ok(false)`。
+fn is_slide_hidden(xml: &str) -> Result<bool, Truncated<bool>> {
     use quick_xml::events::Event;
     let mut reader = quick_xml::Reader::from_str(xml);
     reader.config_mut().trim_text(true);
@@ -323,16 +334,25 @@ fn is_slide_hidden(xml: &str) -> bool {
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
                 // 最初に現れる要素がルート。<p:sld> でなければ判定対象外
                 if e.local_name().as_ref() != "sld" {
-                    return false;
+                    return Ok(false);
                 }
-                return e
+                return Ok(e
                     .attributes()
                     .flatten()
                     .find(|a| a.key.local_name().as_ref() == "show")
                     .map(|a| matches!(a.value.as_ref(), "0" | "false"))
-                    .unwrap_or(false);
+                    .unwrap_or(false));
             }
-            Ok(Event::Eof) | Err(_) => return false,
+            Ok(Event::Eof) => return Ok(false),
+            Err(e) => {
+                return Err(Truncated {
+                    partial: false,
+                    cause: XmlTruncated::Malformed {
+                        pos: reader.buffer_position(),
+                        message: e.to_string(),
+                    },
+                });
+            }
             _ => {}
         }
     }
@@ -407,7 +427,10 @@ pub fn search_pptx_file_with_warnings(
 
     // --- セクション名 ---
     if let Some(pres_xml) = failures.read(&mut zf, "ppt/presentation.xml") {
-        for name in collect_attr_values(&pres_xml, &["section"], "name") {
+        for name in failures.absorb(
+            "ppt/presentation.xml",
+            collect_attr_values(&pres_xml, &["section"], "name"),
+        ) {
             if let Some(h) =
                 highlight_match(&name, pattern, criteria.ignore_width(), MATCH_CONTEXT_CHARS)
             {
@@ -458,13 +481,16 @@ pub fn search_pptx_file_with_warnings(
             Some(x) => x,
             None => continue,
         };
-        if criteria.exclude_hidden && is_slide_hidden(&xml) {
+        if criteria.exclude_hidden && failures.absorb(slide_name, is_slide_hidden(&xml)) {
             hidden_slides.insert(slide_num);
             continue;
         }
         let section = format!("スライド{}", slide_num);
 
-        for para in extract_paragraphs(&xml, criteria.skip_strikethrough) {
+        for para in failures.absorb(
+            slide_name,
+            extract_paragraphs(&xml, criteria.skip_strikethrough),
+        ) {
             if let Some(h) =
                 highlight_match(&para, pattern, criteria.ignore_width(), MATCH_CONTEXT_CHARS)
             {
@@ -479,7 +505,7 @@ pub fn search_pptx_file_with_warnings(
             }
         }
 
-        for descr in collect_attr_values(&xml, &["cNvPr"], "descr") {
+        for descr in failures.absorb(slide_name, collect_attr_values(&xml, &["cNvPr"], "descr")) {
             if let Some(h) = highlight_match(
                 &descr,
                 pattern,
@@ -497,7 +523,7 @@ pub fn search_pptx_file_with_warnings(
             }
         }
 
-        for name in collect_attr_values(&xml, &["cNvPr"], "name") {
+        for name in failures.absorb(slide_name, collect_attr_values(&xml, &["cNvPr"], "name")) {
             if let Some(h) =
                 highlight_match(&name, pattern, criteria.ignore_width(), MATCH_CONTEXT_CHARS)
             {
@@ -517,7 +543,7 @@ pub fn search_pptx_file_with_warnings(
         // → rels: "ppt/slides/_rels/slide1.xml.rels"
         let slide_rels_path = make_rels_path(slide_name);
         if let Some(rels_xml) = failures.read(&mut zf, &slide_rels_path) {
-            let rels = parse_rels(&rels_xml);
+            let rels = failures.absorb(&slide_rels_path, parse_rels(&rels_xml));
             for target in rels.values() {
                 let target_lower = target.to_lowercase();
                 // Target は部分一致で見るので、`chart_logo.png` のような画像を拡張子で除く
@@ -527,7 +553,7 @@ pub fn search_pptx_file_with_warnings(
                         continue;
                     }
                     if let Some(chart_xml) = failures.read(&mut zf, &chart_path) {
-                        for text in extract_chart_texts(&chart_xml) {
+                        for text in failures.absorb(&chart_path, extract_chart_texts(&chart_xml)) {
                             if let Some(h) = highlight_match(
                                 &text,
                                 pattern,
@@ -552,7 +578,9 @@ pub fn search_pptx_file_with_warnings(
                         continue;
                     }
                     if let Some(diagram_xml) = failures.read(&mut zf, &diagram_path) {
-                        for text in extract_diagram_texts(&diagram_xml) {
+                        for text in
+                            failures.absorb(&diagram_path, extract_diagram_texts(&diagram_xml))
+                        {
                             if let Some(h) = highlight_match(
                                 &text,
                                 pattern,
@@ -577,7 +605,9 @@ pub fn search_pptx_file_with_warnings(
                         continue;
                     }
                     if let Some(comment_xml) = failures.read(&mut zf, &comment_path) {
-                        for text in extract_pptx_comment_texts(&comment_xml) {
+                        for text in
+                            failures.absorb(&comment_path, extract_pptx_comment_texts(&comment_xml))
+                        {
                             if let Some(h) = highlight_match(
                                 &text,
                                 pattern,
@@ -615,7 +645,7 @@ pub fn search_pptx_file_with_warnings(
         let notes_rels_path = make_rels_path(notes_name);
         let slide_num = failures
             .read(&mut zf, &notes_rels_path)
-            .map(|rels_xml| parse_rels(&rels_xml))
+            .map(|rels_xml| failures.absorb(&notes_rels_path, parse_rels(&rels_xml)))
             .and_then(|rels| {
                 rels.values()
                     .find(|target| target.to_lowercase().contains("slides/slide"))
@@ -633,7 +663,10 @@ pub fn search_pptx_file_with_warnings(
         };
         let section = format!("スライド{}", slide_num);
 
-        for para in extract_paragraphs(&xml, criteria.skip_strikethrough) {
+        for para in failures.absorb(
+            notes_name,
+            extract_paragraphs(&xml, criteria.skip_strikethrough),
+        ) {
             if let Some(h) =
                 highlight_match(&para, pattern, criteria.ignore_width(), MATCH_CONTEXT_CHARS)
             {
@@ -672,14 +705,15 @@ pub fn search_pptx_file_with_warnings(
             let Some(xml) = failures.read(&mut zf, part_name) else {
                 continue;
             };
-            for (label, text) in extract_hf_placeholders(&xml, skip_st) {
+            for (label, text) in failures.absorb(part_name, extract_hf_placeholders(&xml, skip_st))
+            {
                 if let Some(h) =
                     highlight_match(&text, pattern, criteria.ignore_width(), MATCH_CONTEXT_CHARS)
                 {
                     add(&mut results, section, String::new(), label, h, text);
                 }
             }
-            for para in extract_non_hf_paragraphs(&xml, skip_st) {
+            for para in failures.absorb(part_name, extract_non_hf_paragraphs(&xml, skip_st)) {
                 if let Some(h) =
                     highlight_match(&para, pattern, criteria.ignore_width(), MATCH_CONTEXT_CHARS)
                 {
@@ -763,22 +797,22 @@ mod tests {
     #[test]
     fn slide_without_show_attr_is_visible() {
         // ECMA-376 では show の既定値は true（表示）
-        assert!(!is_slide_hidden(&sld("")));
+        assert!(!is_slide_hidden(&sld("")).unwrap());
     }
 
     #[test]
     fn slide_show_0_is_hidden() {
-        assert!(is_slide_hidden(&sld(r#" show="0""#)));
+        assert!(is_slide_hidden(&sld(r#" show="0""#)).unwrap());
     }
 
     #[test]
     fn slide_show_false_is_hidden() {
-        assert!(is_slide_hidden(&sld(r#" show="false""#)));
+        assert!(is_slide_hidden(&sld(r#" show="false""#)).unwrap());
     }
 
     #[test]
     fn slide_show_1_is_visible() {
-        assert!(!is_slide_hidden(&sld(r#" show="1""#)));
+        assert!(!is_slide_hidden(&sld(r#" show="1""#)).unwrap());
     }
 
     // ─── extract_pptx_comment_texts ──────────────────────────
@@ -790,7 +824,7 @@ mod tests {
             <p:text>レガシーコメント本文</p:text>
           </p:cm>
         </p:cmLst>"#;
-        let texts = extract_pptx_comment_texts(xml);
+        let texts = extract_pptx_comment_texts(xml).unwrap();
         assert_eq!(texts, vec!["レガシーコメント本文".to_string()]);
     }
 
@@ -807,7 +841,7 @@ mod tests {
             </p188:replyLst>
           </p188:cm>
         </p188:cmLst>"#;
-        let texts = extract_pptx_comment_texts(xml);
+        let texts = extract_pptx_comment_texts(xml).unwrap();
         assert_eq!(
             texts,
             vec!["モダンコメント本文".to_string(), "返信本文".to_string()]
@@ -819,7 +853,320 @@ mod tests {
         let xml = r#"<p:cmLst xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
           <p:cm authorId="0" dt="2026-08-02T00:00:00.000"><p:text></p:text></p:cm>
         </p:cmLst>"#;
-        let texts = extract_pptx_comment_texts(xml);
+        let texts = extract_pptx_comment_texts(xml).unwrap();
         assert!(texts.is_empty());
+    }
+}
+
+/// 打ち切り検知: 途中で切れた XML パートが、ヒットを残したまま警告になること。
+#[cfg(test)]
+mod truncation_tests {
+    use super::*;
+    use std::io::Write;
+    use zip::write::{SimpleFileOptions, ZipWriter};
+
+    const NS: &str = r#"xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main""#;
+    const SLIDE: &str = "ppt/slides/slide1.xml";
+    const SLIDE_RELS: &str = "ppt/slides/_rels/slide1.xml.rels";
+    const SLIDE_RELS_BODY: &str = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="x/comments" Target="../comments/comment1.xml"/></Relationships>"#;
+
+    /// `root` 要素で包んだパート。`cut` なら閉じタグ（`closers` の個数）を落とす
+    fn part(root: &str, inner: &str, closers: &str, cut: bool) -> String {
+        if cut {
+            format!("<p:{root} {NS}>{inner}")
+        } else {
+            format!("<p:{root} {NS}>{inner}{closers}</p:{root}>")
+        }
+    }
+
+    fn slide(cut: bool) -> String {
+        part(
+            "sld",
+            r#"<p:cSld><p:spTree><p:sp><p:nvSpPr><p:cNvPr id="2" name="zzshape" descr="zzalt"/></p:nvSpPr><p:txBody><a:p><a:r><a:t>zzslide</a:t></a:r></a:p></p:txBody></p:sp>"#,
+            "</p:spTree></p:cSld>",
+            cut,
+        )
+    }
+
+    fn notes(cut: bool) -> String {
+        part(
+            "notes",
+            r#"<p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>zznote</a:t></a:r></a:p></p:txBody></p:sp>"#,
+            "</p:spTree></p:cSld>",
+            cut,
+        )
+    }
+
+    fn comments(cut: bool) -> String {
+        part(
+            "cmLst",
+            r#"<p:cm authorId="0"><p:text>zzcomment</p:text></p:cm>"#,
+            "",
+            cut,
+        )
+    }
+
+    /// フッタープレースホルダー 1 つと、それ以外の図形 1 つ
+    fn master(root: &str, cut: bool) -> String {
+        part(
+            root,
+            r#"<p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="ftr"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>zzfooter</a:t></a:r></a:p></p:txBody></p:sp><p:sp><p:txBody><a:p><a:r><a:t>zzmaster</a:t></a:r></a:p></p:txBody></p:sp>"#,
+            "</p:spTree></p:cSld>",
+            cut,
+        )
+    }
+
+    fn run(parts: &[(&str, String)], criteria: &SearchCriteria) -> (Vec<MatchResult>, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.pptx");
+        let mut zip = ZipWriter::new(std::fs::File::create(&path).unwrap());
+        for (name, body) in parts {
+            zip.start_file(*name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        search_pptx_file_with_warnings(&path, criteria, &Regex::new("zz").unwrap()).unwrap()
+    }
+
+    fn has(results: &[MatchResult], item_type: ItemType, text: &str) -> bool {
+        results
+            .iter()
+            .any(|r| r.item_type == item_type && r.full_value == text)
+    }
+
+    /// スライド以外のパート（`cut` の値で整形式／切れた形を作る）と、そこから出るはずのヒット
+    #[allow(clippy::type_complexity)]
+    fn side_parts(cut: bool) -> Vec<(&'static str, String, Vec<(ItemType, &'static str)>)> {
+        vec![
+            (
+                "ppt/notesSlides/notesSlide1.xml",
+                notes(cut),
+                vec![(ItemType::Note, "zznote")],
+            ),
+            (
+                "ppt/comments/comment1.xml",
+                comments(cut),
+                vec![(ItemType::Comment, "zzcomment")],
+            ),
+            (
+                "ppt/slideMasters/slideMaster1.xml",
+                master("sldMaster", cut),
+                vec![(ItemType::Footer, "zzfooter"), (ItemType::Text, "zzmaster")],
+            ),
+            (
+                "ppt/slideLayouts/slideLayout1.xml",
+                master("sldLayout", cut),
+                vec![(ItemType::Footer, "zzfooter"), (ItemType::Text, "zzmaster")],
+            ),
+            (
+                "ppt/notesMasters/notesMaster1.xml",
+                master("notesMaster", cut),
+                vec![(ItemType::Footer, "zzfooter"), (ItemType::Text, "zzmaster")],
+            ),
+            (
+                "ppt/handoutMasters/handoutMaster1.xml",
+                master("handoutMaster", cut),
+                vec![(ItemType::Footer, "zzfooter"), (ItemType::Text, "zzmaster")],
+            ),
+        ]
+    }
+
+    fn slide_hits() -> Vec<(ItemType, &'static str)> {
+        vec![
+            (ItemType::Text, "zzslide"),
+            (ItemType::AltText, "zzalt"),
+            (ItemType::ShapeName, "zzshape"),
+        ]
+    }
+
+    fn base_parts(slide_xml: String) -> Vec<(&'static str, String)> {
+        vec![
+            (SLIDE, slide_xml),
+            (SLIDE_RELS, SLIDE_RELS_BODY.to_string()),
+        ]
+    }
+
+    #[test]
+    fn well_formed_pptx_has_every_hit_and_no_warnings() {
+        let mut parts = base_parts(slide(false));
+        let mut want = slide_hits();
+        for (name, xml, hits) in side_parts(false) {
+            parts.push((name, xml));
+            want.extend(hits);
+        }
+        let (results, warnings) = run(&parts, &SearchCriteria::default());
+        for (t, text) in want {
+            assert!(has(&results, t.clone(), text), "{t:?} {text} が無い");
+        }
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn truncated_slide_keeps_every_hit_and_warns_with_the_slide_path() {
+        let (results, warnings) = run(&base_parts(slide(true)), &SearchCriteria::default());
+        for (t, text) in slide_hits() {
+            assert!(has(&results, t.clone(), text), "{t:?} {text} が無い");
+        }
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("XML が途中で壊れています") && warnings[0].contains(SLIDE),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn each_truncated_side_part_warns_with_its_own_path_and_keeps_its_hits() {
+        for (name, xml, hits) in side_parts(true) {
+            // スライドは整形式。切れているのはこのパートだけ
+            let mut parts = base_parts(slide(false));
+            parts.push((name, xml));
+            let (results, warnings) = run(&parts, &SearchCriteria::default());
+            for (t, text) in hits {
+                assert!(
+                    has(&results, t.clone(), text),
+                    "{name}: {t:?} {text} が無い"
+                );
+            }
+            assert_eq!(warnings.len(), 1, "{name}: {warnings:?}");
+            assert!(
+                warnings[0].contains("XML が途中で壊れています") && warnings[0].contains(name),
+                "{name}: {warnings:?}"
+            );
+            // 警告は 1 件にまとまる。切れていない整形式のスライドのパスが混ざらないこと（別パート名で記録する誤りの検知）
+            assert!(!warnings[0].contains(SLIDE), "{name}: {warnings:?}");
+            // 切れたパートは 1 つだけ。空のパート名などで余分に記録していないこと
+            assert_eq!(
+                warnings[0].matches("XML が途中で壊れています").count(),
+                1,
+                "{name}: {warnings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn exclude_hidden_with_a_slide_cut_inside_the_root_tag_warns_and_is_not_treated_as_hidden() {
+        // ルートの開始タグの途中で切れていて、`show="0"` まで読めない。非表示とは判定しない
+        let cut = format!(r#"<p:sld {NS} show="0"#);
+        let criteria = SearchCriteria {
+            exclude_hidden: true,
+            ..Default::default()
+        };
+        let (_, warnings) = run(&base_parts(cut), &criteria);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(
+            warnings[0].matches("XML が途中で壊れています").count(),
+            1,
+            "{warnings:?}"
+        );
+        assert!(
+            warnings[0].contains("XML が途中で壊れています") && warnings[0].contains(SLIDE),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn exclude_hidden_still_skips_a_well_formed_hidden_slide_without_warnings() {
+        let hidden = format!(
+            r#"<p:sld {NS} show="0"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>zzslide</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+        );
+        let criteria = SearchCriteria {
+            exclude_hidden: true,
+            ..Default::default()
+        };
+        let (results, warnings) = run(&base_parts(hidden), &criteria);
+        assert!(!has(&results, ItemType::Text, "zzslide"));
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    // ─── is_slide_hidden（Result 化）────────────────────────
+
+    #[test]
+    fn is_slide_hidden_found_returns_ok_even_if_the_rest_is_cut() {
+        // ルートが見つかったらその場で返す。以降が切れていても Ok
+        let xml = format!(r#"<p:sld {NS} show="0"><p:cSld>"#);
+        assert!(is_slide_hidden(&xml).unwrap());
+        let xml = format!(r#"<p:sld {NS}><p:cSld>"#);
+        assert!(!is_slide_hidden(&xml).unwrap());
+    }
+
+    #[test]
+    fn is_slide_hidden_not_found_but_well_formed_is_ok_false() {
+        assert!(!is_slide_hidden("").unwrap());
+        assert!(!is_slide_hidden(r#"<?xml version="1.0"?>"#).unwrap());
+        assert!(!is_slide_hidden("<root show=\"0\"/>").unwrap());
+    }
+
+    #[test]
+    fn is_slide_hidden_cut_before_the_root_is_found_is_err_with_false_partial() {
+        let xml = format!(r#"<?xml version="1.0"?><p:sld {NS} show="0"#);
+        let t = is_slide_hidden(&xml).unwrap_err();
+        assert!(!t.partial);
+        assert!(
+            matches!(t.cause, XmlTruncated::Malformed { .. }),
+            "{:?}",
+            t.cause
+        );
+    }
+
+    #[test]
+    fn truncated_modern_comment_keeps_the_text_found_by_the_second_collector() {
+        // モダン形式のコメント本文は `a:t`（`extract_pptx_comment_texts` の 2 つ目の収集）にだけ現れる
+        let xml = r#"<p188:cmLst xmlns:p188="http://schemas.microsoft.com/office/powerpoint/2018/8/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p188:cm id="1" authorId="0"><p188:txBody><a:p><a:r><a:t>zzmoderncomment</a:t></a:r></a:p></p188:txBody></p188:cm>"#;
+        let mut parts = base_parts(slide(false));
+        parts.push(("ppt/comments/comment1.xml", xml.to_string()));
+        let (results, warnings) = run(&parts, &SearchCriteria::default());
+        assert!(has(&results, ItemType::Comment, "zzmoderncomment"));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("XML が途中で壊れています")
+                && warnings[0].contains("ppt/comments/comment1.xml"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn truncated_slide_rels_warn_with_the_rels_path_and_keep_the_partial_targets() {
+        let rels = r#"<Relationships xmlns="x"><Relationship Id="rId1" Type="x/chart" Target="../charts/chart1.xml"/>"#;
+        let chart = r#"<c:chartSpace xmlns:c="c" xmlns:a="a"><a:t>zzchart</a:t></c:chartSpace>"#;
+        let (results, warnings) = run(
+            &[
+                (SLIDE, slide(false)),
+                (SLIDE_RELS, rels.to_string()),
+                ("ppt/charts/chart1.xml", chart.to_string()),
+            ],
+            &SearchCriteria::default(),
+        );
+        assert!(
+            results.iter().any(|r| r.full_value == "zzchart"),
+            "切れる前の参照は辿る: {:?}",
+            results.iter().map(|r| &r.full_value).collect::<Vec<_>>()
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains(SLIDE_RELS) && warnings[0].contains("XML が途中で壊れています"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn truncated_notes_rels_warn_with_the_rels_path() {
+        let rels = r#"<Relationships xmlns="x"><Relationship Id="rId1" Type="x/slide" Target="../slides/slide1.xml"/>"#;
+        let (_results, warnings) = run(
+            &[
+                (SLIDE, slide(false)),
+                ("ppt/notesSlides/notesSlide1.xml", notes(false)),
+                (
+                    "ppt/notesSlides/_rels/notesSlide1.xml.rels",
+                    rels.to_string(),
+                ),
+            ],
+            &SearchCriteria::default(),
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("ppt/notesSlides/_rels/notesSlide1.xml.rels")
+                && warnings[0].contains("XML が途中で壊れています"),
+            "{warnings:?}"
+        );
     }
 }

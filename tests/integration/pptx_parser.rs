@@ -14,7 +14,7 @@ fn paragraphs_plain_text() {
         <a:p><a:r><a:t>Hello</a:t></a:r></a:p>
         <a:p><a:r><a:t>World</a:t></a:r></a:p>
     </root>"#;
-    let result = extract_paragraphs(xml, false);
+    let result = extract_paragraphs(xml, false).unwrap();
     assert_eq!(result, vec!["Hello", "World"]);
 }
 
@@ -26,7 +26,7 @@ fn paragraphs_multiple_runs_concatenated() {
             <a:r><a:t>Bar</a:t></a:r>
         </a:p>
     </root>"#;
-    let result = extract_paragraphs(xml, false);
+    let result = extract_paragraphs(xml, false).unwrap();
     assert_eq!(result, vec!["FooBar"]);
 }
 
@@ -45,7 +45,7 @@ fn paragraphs_skip_single_strike() {
             </a:r>
         </a:p>
     </root>"#;
-    let result = extract_paragraphs(xml, true);
+    let result = extract_paragraphs(xml, true).unwrap();
     assert_eq!(result, vec!["visible"]);
 }
 
@@ -61,7 +61,7 @@ fn paragraphs_skip_double_strike() {
             <a:r><a:t>ok</a:t></a:r>
         </a:p>
     </root>"#;
-    let result = extract_paragraphs(xml, true);
+    let result = extract_paragraphs(xml, true).unwrap();
     assert_eq!(result, vec!["ok"]);
 }
 
@@ -76,7 +76,7 @@ fn paragraphs_no_strike_attr_keeps_text() {
             </a:r>
         </a:p>
     </root>"#;
-    let result = extract_paragraphs(xml, true);
+    let result = extract_paragraphs(xml, true).unwrap();
     assert_eq!(result, vec!["no strike"]);
 }
 
@@ -91,7 +91,7 @@ fn paragraphs_nostrike_value_keeps_text() {
             </a:r>
         </a:p>
     </root>"#;
-    let result = extract_paragraphs(xml, true);
+    let result = extract_paragraphs(xml, true).unwrap();
     assert_eq!(result, vec!["not struck"]);
 }
 
@@ -106,7 +106,7 @@ fn paragraphs_skip_false_keeps_struck() {
             </a:r>
         </a:p>
     </root>"#;
-    let result = extract_paragraphs(xml, false);
+    let result = extract_paragraphs(xml, false).unwrap();
     assert_eq!(result, vec!["struck"]);
 }
 
@@ -120,7 +120,7 @@ fn paragraphs_all_struck_returns_empty() {
             </a:r>
         </a:p>
     </root>"#;
-    let result = extract_paragraphs(xml, true);
+    let result = extract_paragraphs(xml, true).unwrap();
     assert!(result.is_empty());
 }
 
@@ -135,7 +135,7 @@ fn hf_placeholders_detects_footer() {
             <p:txBody><a:p><a:r><a:t>footer_text</a:t></a:r></a:p></p:txBody>
         </p:sp>
     </root>"#;
-    let result = extract_hf_placeholders(xml, false);
+    let result = extract_hf_placeholders(xml, false).unwrap();
     assert_eq!(result, vec![(ItemType::Footer, "footer_text".to_string())]);
 }
 
@@ -148,7 +148,7 @@ fn hf_placeholders_detects_header() {
             <p:txBody><a:p><a:r><a:t>header_text</a:t></a:r></a:p></p:txBody>
         </p:sp>
     </root>"#;
-    let result = extract_hf_placeholders(xml, false);
+    let result = extract_hf_placeholders(xml, false).unwrap();
     assert_eq!(result, vec![(ItemType::Header, "header_text".to_string())]);
 }
 
@@ -161,7 +161,7 @@ fn hf_placeholders_ignores_non_hf_shapes() {
             <p:txBody><a:p><a:r><a:t>body_text</a:t></a:r></a:p></p:txBody>
         </p:sp>
     </root>"#;
-    let result = extract_hf_placeholders(xml, false);
+    let result = extract_hf_placeholders(xml, false).unwrap();
     assert!(result.is_empty());
 }
 
@@ -174,7 +174,7 @@ fn hf_placeholders_empty_text_ignored() {
             <p:txBody><a:p/></p:txBody>
         </p:sp>
     </root>"#;
-    let result = extract_hf_placeholders(xml, false);
+    let result = extract_hf_placeholders(xml, false).unwrap();
     assert!(result.is_empty());
 }
 
@@ -193,7 +193,7 @@ fn non_hf_paragraphs_excludes_footer_shape() {
             <p:txBody><a:p><a:r><a:t>body_text</a:t></a:r></a:p></p:txBody>
         </p:sp>
     </root>"#;
-    let result = extract_non_hf_paragraphs(xml, false);
+    let result = extract_non_hf_paragraphs(xml, false).unwrap();
     assert_eq!(result, vec!["body_text"]);
 }
 
@@ -205,7 +205,7 @@ fn non_hf_paragraphs_includes_shape_without_ph() {
             <p:txBody><a:p><a:r><a:t>textbox</a:t></a:r></a:p></p:txBody>
         </p:sp>
     </root>"#;
-    let result = extract_non_hf_paragraphs(xml, false);
+    let result = extract_non_hf_paragraphs(xml, false).unwrap();
     assert_eq!(result, vec!["textbox"]);
 }
 
@@ -221,7 +221,7 @@ fn paragraphs_br_inserts_newline() {
             <a:r><a:t>line2</a:t></a:r>
         </a:p>
     </root>"#;
-    let result = extract_paragraphs(xml, false);
+    let result = extract_paragraphs(xml, false).unwrap();
     assert_eq!(result, vec!["line1\nline2"]);
 }
 
@@ -235,7 +235,7 @@ fn paragraphs_br_skip_strikethrough_preserved() {
             <a:r><a:t>visible</a:t></a:r>
         </a:p>
     </root>"#;
-    let result = extract_paragraphs(xml, true);
+    let result = extract_paragraphs(xml, true).unwrap();
     // "struck" は除去、br は改行として残るが trim で消える → "visible"
     assert_eq!(result, vec!["visible"]);
 }

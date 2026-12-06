@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::criteria::SearchCriteria;
 use crate::result::{ItemType, MatchResult};
-use crate::xml_util::{XmlParseHandler, run_xml_loop};
+use crate::xml_util::{Truncated, XmlParseHandler, finish, map_partial, run_xml_loop};
 
 use super::{attr_str, push_if_match, style_name};
 
@@ -24,14 +24,28 @@ pub fn search_odp_file_with_warnings(
     criteria: &SearchCriteria,
     pattern: &Regex,
 ) -> Result<(Vec<MatchResult>, Vec<String>), String> {
-    super::search_odf_file("ODP", path, criteria, |content, styles, strike| {
-        let mut results = parse_odp_xml(content, criteria, pattern, strike);
-        // マスタースライド（styles.xml の office:master-styles > draw:master-page）
-        if !styles.is_empty() {
-            parse_odp_masters(styles, criteria, pattern, strike, &mut results);
-        }
-        results
-    })
+    super::search_odf_file(
+        "ODP",
+        path,
+        criteria,
+        |content, styles, strike, failures| {
+            let content_results = parse_odp_xml(content, criteria, pattern, strike);
+            // マスタースライド（styles.xml の office:master-styles > draw:master-page）。
+            // 打ち切りは警告にして、読めた分で続ける
+            let masters = if styles.is_empty() {
+                Vec::new()
+            } else {
+                failures.absorb(
+                    "styles.xml",
+                    parse_odp_masters(styles, criteria, pattern, strike),
+                )
+            };
+            map_partial(content_results, |mut results| {
+                results.extend(masters);
+                results
+            })
+        },
+    )
 }
 
 // 状態遷移:
@@ -264,10 +278,10 @@ pub(crate) fn parse_odp_xml(
     criteria: &SearchCriteria,
     pattern: &Regex,
     strike_styles: &HashSet<String>,
-) -> Vec<MatchResult> {
+) -> Result<Vec<MatchResult>, Truncated<Vec<MatchResult>>> {
     let mut handler = OdpXmlHandler::new(criteria, pattern, strike_styles);
-    run_xml_loop(xml, &mut handler);
-    handler.results
+    let r = run_xml_loop(xml, &mut handler);
+    finish(r, handler.results)
 }
 
 // 状態遷移:
@@ -390,11 +404,10 @@ pub(crate) fn parse_odp_masters(
     criteria: &SearchCriteria,
     pattern: &Regex,
     strike_styles: &HashSet<String>,
-    results: &mut Vec<MatchResult>,
-) {
+) -> Result<Vec<MatchResult>, Truncated<Vec<MatchResult>>> {
     let mut handler = OdpMasterHandler::new(criteria, pattern, strike_styles);
-    run_xml_loop(xml, &mut handler);
-    results.extend(handler.results);
+    let r = run_xml_loop(xml, &mut handler);
+    finish(r, handler.results)
 }
 
 pub(crate) struct OdpParser;
@@ -475,7 +488,7 @@ mod tests {
     fn odp_slide_text_matched() {
         let criteria = make_criteria();
         let pattern = build_pattern("SlideText", false, false, false).unwrap();
-        let results = parse_odp_xml(SAMPLE_XML, &criteria, &pattern, &Default::default());
+        let results = parse_odp_xml(SAMPLE_XML, &criteria, &pattern, &Default::default()).unwrap();
         assert!(
             results.iter().any(|r| r.sheet_or_section == "スライド1"),
             "スライド1テキストがヒットするはず: {:?}",
@@ -487,7 +500,7 @@ mod tests {
     fn odp_notes_matched() {
         let criteria = make_criteria();
         let pattern = build_pattern("Notes", false, false, false).unwrap();
-        let results = parse_odp_xml(SAMPLE_XML, &criteria, &pattern, &Default::default());
+        let results = parse_odp_xml(SAMPLE_XML, &criteria, &pattern, &Default::default()).unwrap();
         assert!(
             results
                 .iter()
@@ -501,7 +514,7 @@ mod tests {
     fn odp_annotation_matched() {
         let criteria = make_criteria();
         let pattern = build_pattern("Comment", false, false, false).unwrap();
-        let results = parse_odp_xml(SAMPLE_XML, &criteria, &pattern, &Default::default());
+        let results = parse_odp_xml(SAMPLE_XML, &criteria, &pattern, &Default::default()).unwrap();
         assert!(
             results.iter().any(|r| r.item_type == ItemType::Comment),
             "コメントがヒットするはず: {:?}",
@@ -513,14 +526,8 @@ mod tests {
     fn odp_master_matched() {
         let criteria = make_criteria();
         let pattern = build_pattern("Master", false, false, false).unwrap();
-        let mut results = Vec::new();
-        parse_odp_masters(
-            MASTER_XML,
-            &criteria,
-            &pattern,
-            &Default::default(),
-            &mut results,
-        );
+        let results =
+            parse_odp_masters(MASTER_XML, &criteria, &pattern, &Default::default()).unwrap();
         assert!(
             results.iter().any(|r| r.sheet_or_section == "マスター"),
             "マスターがヒットするはず: {:?}",
@@ -544,7 +551,7 @@ mod tests {
 </office:document-content>"#;
         let criteria = make_criteria();
         let pattern = build_pattern("R&D", false, false, false).unwrap();
-        let results = parse_odp_xml(xml, &criteria, &pattern, &Default::default());
+        let results = parse_odp_xml(xml, &criteria, &pattern, &Default::default()).unwrap();
         assert!(
             results.iter().any(|r| r.full_value.contains("R&D")),
             "実体参照 &amp; が復元され R&D がヒットするはず: {:?}",

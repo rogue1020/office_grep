@@ -5,7 +5,7 @@ use std::path::Path;
 
 use crate::criteria::SearchCriteria;
 use crate::result::{ItemType, MatchResult};
-use crate::xml_util::{XmlParseHandler, run_xml_loop};
+use crate::xml_util::{Truncated, XmlParseHandler, finish, run_xml_loop};
 
 use super::{attr_str, col_to_label, push_if_match, style_name};
 
@@ -24,9 +24,12 @@ pub fn search_ods_file_with_warnings(
     criteria: &SearchCriteria,
     pattern: &Regex,
 ) -> Result<(Vec<MatchResult>, Vec<String>), String> {
-    super::search_odf_file("ODS", path, criteria, |content, _styles, strike| {
-        parse_ods_xml(content, criteria, pattern, strike)
-    })
+    super::search_odf_file(
+        "ODS",
+        path,
+        criteria,
+        |content, _styles, strike, _failures| parse_ods_xml(content, criteria, pattern, strike),
+    )
 }
 
 // 状態遷移:
@@ -321,10 +324,10 @@ pub(crate) fn parse_ods_xml(
     criteria: &SearchCriteria,
     pattern: &Regex,
     strike_styles: &HashSet<String>,
-) -> Vec<MatchResult> {
+) -> Result<Vec<MatchResult>, Truncated<Vec<MatchResult>>> {
     let mut handler = OdsXmlHandler::new(criteria, pattern, strike_styles);
-    run_xml_loop(xml, &mut handler);
-    handler.results
+    let r = run_xml_loop(xml, &mut handler);
+    finish(r, handler.results)
 }
 
 pub(crate) struct OdsParser;
@@ -399,7 +402,7 @@ mod tests {
     fn ods_cell_matched() {
         let criteria = make_criteria();
         let pattern = build_pattern("Alpha", false, false, false).unwrap();
-        let results = parse_ods_xml(SAMPLE_XML, &criteria, &pattern, &Default::default());
+        let results = parse_ods_xml(SAMPLE_XML, &criteria, &pattern, &Default::default()).unwrap();
         assert!(
             results.iter().any(|r| r.sheet_or_section == "Sheet1"
                 && r.item_type == ItemType::Cell
@@ -413,7 +416,7 @@ mod tests {
     fn ods_annotation_matched() {
         let criteria = make_criteria();
         let pattern = build_pattern("Annotation", false, false, false).unwrap();
-        let results = parse_ods_xml(SAMPLE_XML, &criteria, &pattern, &Default::default());
+        let results = parse_ods_xml(SAMPLE_XML, &criteria, &pattern, &Default::default()).unwrap();
         assert!(
             results.iter().any(|r| r.item_type == ItemType::Comment),
             "コメントがヒットするはず: {:?}",
@@ -425,7 +428,7 @@ mod tests {
     fn ods_second_sheet_matched() {
         let criteria = make_criteria();
         let pattern = build_pattern("Sheet2Cell", false, false, false).unwrap();
-        let results = parse_ods_xml(SAMPLE_XML, &criteria, &pattern, &Default::default());
+        let results = parse_ods_xml(SAMPLE_XML, &criteria, &pattern, &Default::default()).unwrap();
         assert!(
             results.iter().any(|r| r.sheet_or_section == "Sheet2"),
             "Sheet2 がヒットするはず: {:?}",
@@ -451,7 +454,7 @@ mod tests {
 </office:document-content>"#;
         let criteria = make_criteria();
         let pattern = build_pattern("R&D", false, false, false).unwrap();
-        let results = parse_ods_xml(xml, &criteria, &pattern, &Default::default());
+        let results = parse_ods_xml(xml, &criteria, &pattern, &Default::default()).unwrap();
         assert!(
             results.iter().any(|r| r.full_value.contains("R&D")),
             "実体参照 &amp; が復元され R&D がヒットするはず: {:?}",
