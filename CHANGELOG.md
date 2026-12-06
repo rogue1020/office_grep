@@ -2,6 +2,22 @@
 
 ---
 
+## 2026-12-07 docProps の実体参照（`&amp;` など）が捨てられていたのを直した
+
+**不具合:** `docProps/core.xml`・`app.xml`・`custom.xml` の値に `&amp;` などの実体参照が含まれると、参照が捨てられていた（タイトル `A &amp; B` が `AB`、`R&amp;D` が `RD`）。そのため、`R&D` や `Q&A` のように `&` を含む語では、ドキュメントプロパティを検索してもヒットしなかった。
+
+**直し方:** `zip_util.rs` の `LabeledPropsHandler`・`CustomPropsHandler` が持っていた、実体参照を捨てる上書き（`on_general_ref` の何もしない実装。前回の移行で現状として固定していたもの）を外し、既定の `on_text` への委譲に戻した（`ARCHITECTURE.md` DP-XML-6）。リーダーの `trim_text(true)` のままだと `A &amp; B` が `A&B` になって空白が消えるので、リーダーのトリムをやめ、ハンドラーが要素境界ごとのテキストのまとまりの両端から、ASCII の空白 4 文字（半角スペース・タブ・CR・LF）だけを落とす形にした（`ARCHITECTURE.md` DP-XML-8）。落とす範囲をリーダーと同じにしたのは、全角空白（U+3000）が要素境界で消えないようにするため。
+
+**確認済み:** 実体参照・コメント・処理命令・CDATA を含まない入力の出力は変わらない。既存テストは 1 件も変えていない（ベクターの子要素を区切りなしで連結する `営業部開発部` も保たれる）。置き換えたのは、この不具合を固定していた特性テスト 2 件だけ。`A & B`・`R&D`・5 種の実体（`< > " ' &`）が文字に直るテスト、空要素・開始タグを挟む `x <br/> y`・`x <b>y</b>` が `xy` になるテスト、全角空白が境界で残るテストを足した。変異を手で入れて、対応するテストが落ちることを確認した。`cargo test -q`・`cargo lint`・`cargo fmt --check` が通る。
+
+**既知の差:** コメント・処理命令・CDATA のイベントは `run_xml_loop` が捨てるので、要素境界にならない。その隣の空白は、従来は落ちたが、現在は残る（`A <!--c--> B` は従来 `AB`、現在 `A  B`）。独立レビューで見つかり、テストで固定した。実ファイルでの頻度は調べていない。
+
+**未検証・範囲外:** 未定義の実体参照（`&foo;`）と数値文字参照（`&#12354;`）は、これまでどおり捨てられる（`resolve_ref` が解決するのは定義済みの 5 つだけ）。CDATA の中身が捨てられるのも従来からの挙動で、今回は直していない。いずれも実際の Office ファイルでの発生頻度は調べていない。
+
+**影響:** docProps の値に `&` を含む語が、検索でヒットするようになる。それ以外の検索結果は、コメント・処理命令の隣の空白（上の「既知の差」）を除いて変わらない。
+
+---
+
 ## 2026-12-06 XML の手書きループ 7 箇所を `run_xml_loop_with` に寄せた（振る舞いは変えない）
 
 **変更:** 手書きの `read_event` ループを、`XmlParseHandler` と `run_xml_loop_with`（`xml_util.rs`。`trim_text` を引数に取り、`run_xml_loop` は `false` で委譲する）に移した。対象は `src/zip_util.rs` の `parse_labeled_props`・`parse_custom_props`・`parse_rels`、`src/excel/xlsx_xml.rs` の `parse_date_xf_indices`・`parse_workbook_sheets`・`parse_strike_xf_indices`、`src/odf/mod.rs` の `collect_strike_styles`。目的は、途中で壊れた XML が前半だけの結果になって黙って通る件を、ループの 1 か所で検知できるようにする下ごしらえ。

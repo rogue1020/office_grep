@@ -2,7 +2,7 @@ use quick_xml::XmlVersion;
 use quick_xml::events::{BytesEnd, BytesRef, BytesStart};
 use std::io::Read;
 
-use crate::xml_util::{XmlParseHandler, run_xml_loop_with};
+use crate::xml_util::{XmlParseHandler, run_xml_loop, run_xml_loop_with};
 
 /// quick-xml 0.39 では `&entity;` が `Event::GeneralRef` として分離される。
 /// 定義済みエンティティ名（`lt`, `gt`, `amp`, `quot`, `apos`）を解決して文字列を返す。
@@ -170,9 +170,10 @@ fn parse_labeled_props(xml: &str, labels: &[(&str, &str)]) -> Vec<(String, Strin
         labels,
         current_label: None,
         buf: String::new(),
+        run: String::new(),
         results: Vec::new(),
     };
-    run_xml_loop_with(xml, &mut handler, true);
+    run_xml_loop(xml, &mut handler);
     handler.results
 }
 
@@ -180,12 +181,33 @@ fn parse_labeled_props(xml: &str, labels: &[(&str, &str)]) -> Vec<(String, Strin
 struct LabeledPropsHandler<'a> {
     labels: &'a [(&'a str, &'a str)],
     current_label: Option<&'a str>,
+    /// 確定済みのテキスト。
     buf: String,
+    /// 直前の要素境界からまだ確定していないテキスト（`on_text` と実体参照の連なり）。
+    run: String,
     results: Vec<(String, String)>,
+}
+
+/// ASCII の空白 4 文字（半角スペース・タブ・CR・LF）だけを両端から落とす。
+/// 旧実装で `trim_text(true)` のリーダー（quick-xml）が落としていたのはこの 4 文字だけで、
+/// 全角空白や NBSP は残っていた。要素境界の `flush_run` はこれに合わせる。
+fn trim_xml_ws(s: &str) -> &str {
+    s.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+}
+
+impl LabeledPropsHandler<'_> {
+    /// 溜めた `run` を両端トリムして `buf` に取り込む。実体参照でテキストが割れても、
+    /// 要素に挟まれたまとまりの両端だけが落ち、中の空白は保たれる。
+    /// トリムは ASCII の空白だけ（`trim_xml_ws`）。最終値の Unicode トリムは `on_end` が担う。
+    fn flush_run(&mut self) {
+        self.buf.push_str(trim_xml_ws(&self.run));
+        self.run.clear();
+    }
 }
 
 impl XmlParseHandler for LabeledPropsHandler<'_> {
     fn on_start(&mut self, e: &BytesStart<'_>) {
+        self.flush_run();
         let local = e.local_name();
         if let Some(lbl) = self
             .labels
@@ -197,13 +219,16 @@ impl XmlParseHandler for LabeledPropsHandler<'_> {
             self.buf.clear();
         }
     }
-    fn on_empty(&mut self, _e: &BytesStart<'_>) {}
+    fn on_empty(&mut self, _e: &BytesStart<'_>) {
+        self.flush_run();
+    }
     fn on_text(&mut self, text: &str) {
         if self.current_label.is_some() {
-            self.buf.push_str(text);
+            self.run.push_str(text);
         }
     }
     fn on_end(&mut self, _e: &BytesEnd<'_>) {
+        self.flush_run();
         if let Some(lbl) = self.current_label.take() {
             let val = self.buf.trim().to_string();
             if !val.is_empty() {
@@ -211,9 +236,6 @@ impl XmlParseHandler for LabeledPropsHandler<'_> {
             }
         }
     }
-    /// 現状の固定。C2 で直す: 実体参照（`&amp;` 等）を捨てる従来の挙動を保つため、
-    /// 既定の `on_text` への委譲をあえて無効にしている。
-    fn on_general_ref(&mut self, _text: &str) {}
 }
 
 /// docProps/core.xml をパースして (フィールド名, 値) ペアのリストを返す
@@ -236,21 +258,34 @@ fn parse_custom_props(xml: &str) -> Vec<(String, String)> {
     let mut handler = CustomPropsHandler {
         current_name: None,
         buf: String::new(),
+        run: String::new(),
         results: Vec::new(),
     };
-    run_xml_loop_with(xml, &mut handler, true);
+    run_xml_loop(xml, &mut handler);
     handler.results
 }
 
 /// `parse_custom_props` 用ハンドラー。
 struct CustomPropsHandler {
     current_name: Option<String>,
+    /// 確定済みのテキスト。
     buf: String,
+    /// 直前の要素境界からまだ確定していないテキスト（`on_text` と実体参照の連なり）。
+    run: String,
     results: Vec<(String, String)>,
+}
+
+impl CustomPropsHandler {
+    /// 溜めた `run` を両端トリムして `buf` に取り込む（`LabeledPropsHandler::flush_run` と同じ）。
+    fn flush_run(&mut self) {
+        self.buf.push_str(trim_xml_ws(&self.run));
+        self.run.clear();
+    }
 }
 
 impl XmlParseHandler for CustomPropsHandler {
     fn on_start(&mut self, e: &BytesStart<'_>) {
+        self.flush_run();
         if e.local_name().as_ref() == "property" {
             let mut name = String::new();
             for attr in e.attributes().flatten() {
@@ -265,13 +300,16 @@ impl XmlParseHandler for CustomPropsHandler {
             self.buf.clear();
         }
     }
-    fn on_empty(&mut self, _e: &BytesStart<'_>) {}
+    fn on_empty(&mut self, _e: &BytesStart<'_>) {
+        self.flush_run();
+    }
     fn on_text(&mut self, text: &str) {
         if self.current_name.is_some() {
-            self.buf.push_str(text);
+            self.run.push_str(text);
         }
     }
     fn on_end(&mut self, e: &BytesEnd<'_>) {
+        self.flush_run();
         if e.local_name().as_ref() == "property"
             && let Some(name) = self.current_name.take()
         {
@@ -281,9 +319,6 @@ impl XmlParseHandler for CustomPropsHandler {
             }
         }
     }
-    /// 現状の固定。C2 で直す: 実体参照（`&amp;` 等）を捨てる従来の挙動を保つため、
-    /// 既定の `on_text` への委譲をあえて無効にしている。
-    fn on_general_ref(&mut self, _text: &str) {}
 }
 
 /// docProps/app.xml をパースして (フィールド名, 値) ペアのリストを返す
@@ -736,6 +771,7 @@ mod tests {
 
 /// 手書きの XML ループから `run_xml_loop_with` への移行（振る舞い保存）の特性テスト。
 /// 移行前の実装で緑にしてから、移行後も同じ出力であることを確かめる。
+/// C2 で足した、実体参照とトリムの新しい振る舞いのテストも含む。
 #[cfg(test)]
 mod xml_loop_migration_characterization {
     use super::*;
@@ -788,13 +824,18 @@ mod xml_loop_migration_characterization {
     }
 
     #[test]
-    fn labeled_props_drops_entity_references_and_trims_each_text_node() {
-        // 現状の固定。C2 で直す: `&amp;` が落ち、前後のテキストが個別に trim されて "AB" になる。
-        // （`trim_text(true)` を `false` にすると "A  B"、`on_general_ref` を `on_text` に
-        //   委譲すると "A&B" になる。どちらも振る舞いが変わる。）
+    fn labeled_props_keeps_entity_references_and_surrounding_spaces() {
+        // 実体参照は文字に直り、参照の前後の空白は保たれる（端の空白だけが落ちる）。
         let xml = "<r><title>A &amp; B</title><creator>R&amp;D</creator></r>";
         let got = parse_labeled_props(xml, &[("title", "T"), ("creator", "C")]);
-        assert_eq!(got, vec![pair("T", "AB"), pair("C", "RD")]);
+        assert_eq!(got, vec![pair("T", "A & B"), pair("C", "R&D")]);
+    }
+
+    #[test]
+    fn labeled_props_resolves_all_five_predefined_entities() {
+        let xml = "<r><title>&lt; &gt; &quot; &apos; &amp;</title></r>";
+        let got = parse_labeled_props(xml, &[("title", "T")]);
+        assert_eq!(got, vec![pair("T", "< > \" ' &")]);
     }
 
     #[test]
@@ -821,12 +862,98 @@ mod xml_loop_migration_characterization {
     }
 
     #[test]
-    fn custom_props_drops_entity_references_and_trims_each_text_node() {
-        // 現状の固定。C2 で直す: `&amp;` が落ち、前後のテキストが個別に trim されて "AB" になる。
+    fn custom_props_keeps_entity_references_and_surrounding_spaces() {
+        // 実体参照は文字に直り、参照の前後の空白は保たれる（端の空白だけが落ちる）。
         let xml = "<Properties><property name=\"Mixed\"><vt:lpwstr>A &amp; B</vt:lpwstr></property>\
                    <property name=\"Co\"><vt:lpwstr>R&amp;D</vt:lpwstr></property></Properties>";
         let got = parse_custom_props(xml);
-        assert_eq!(got, vec![pair("Mixed", "AB"), pair("Co", "RD")]);
+        assert_eq!(got, vec![pair("Mixed", "A & B"), pair("Co", "R&D")]);
+    }
+
+    #[test]
+    fn custom_props_still_concatenates_child_elements_without_separator() {
+        // 旧実装（`trim_text(true)`）の振る舞いの固定: 子要素の間の空白（改行・インデント）は落ち、"ab" になる。
+        let xml = "<Properties><property name=\"n\"><vt:vector><vt:lpwstr>a</vt:lpwstr>\n  <vt:lpwstr>b</vt:lpwstr></vt:vector></property></Properties>";
+        let got = parse_custom_props(xml);
+        assert_eq!(got, vec![pair("n", "ab")]);
+    }
+
+    #[test]
+    fn labeled_props_trims_each_run_around_empty_element() {
+        // 空要素は要素境界。前後のテキストのまとまりが個別に両端トリムされ、"xy" になる
+        // （旧実装の `trim_text(true)` と同じ）。
+        let xml = "<r><title>x <br/> y</title></r>";
+        let got = parse_labeled_props(xml, &[("title", "T")]);
+        assert_eq!(got, vec![pair("T", "xy")]);
+    }
+
+    #[test]
+    fn custom_props_trims_each_run_around_empty_element() {
+        let xml = "<Properties><property name=\"n\">x <br/> y</property></Properties>";
+        let got = parse_custom_props(xml);
+        assert_eq!(got, vec![pair("n", "xy")]);
+    }
+
+    #[test]
+    fn labeled_props_trims_text_before_a_start_tag() {
+        // 開始タグも要素境界。直前のテキスト "x " の末尾が落ち、"xy" になる（旧実装と同じ）。
+        let xml = "<r><title>x <b>y</b></title></r>";
+        let got = parse_labeled_props(xml, &[("title", "T")]);
+        assert_eq!(got, vec![pair("T", "xy")]);
+    }
+
+    #[test]
+    fn custom_props_trims_text_before_a_start_tag() {
+        let xml =
+            "<Properties><property name=\"n\">x <vt:lpwstr>y</vt:lpwstr></property></Properties>";
+        let got = parse_custom_props(xml);
+        assert_eq!(got, vec![pair("n", "xy")]);
+    }
+
+    #[test]
+    fn custom_props_keeps_ideographic_space_between_child_elements() {
+        // 要素境界のトリムは ASCII の空白だけ。全角空白（U+3000）は落とさない（旧実装と同じ）。
+        let xml = "<Properties><property name=\"n\"><vt:vector><vt:lpstr>営業部\u{3000}</vt:lpstr><vt:lpstr>開発部</vt:lpstr></vt:vector></property></Properties>";
+        let got = parse_custom_props(xml);
+        assert_eq!(got, vec![pair("n", "営業部\u{3000}開発部")]);
+    }
+
+    #[test]
+    fn labeled_props_ideographic_space_is_not_trimmed_at_element_boundaries() {
+        let xml = "<r><title>x\u{3000}<br/>\u{3000}y</title></r>";
+        let got = parse_labeled_props(xml, &[("title", "T")]);
+        assert_eq!(got, vec![pair("T", "x\u{3000}\u{3000}y")]);
+    }
+
+    #[test]
+    fn labeled_props_final_value_is_unicode_trimmed() {
+        // 端の全角空白は、`on_end` の最終値の `trim()`（Unicode）が落とす。
+        let xml = "<r><title>\u{3000}x\u{3000}</title></r>";
+        let got = parse_labeled_props(xml, &[("title", "T")]);
+        assert_eq!(got, vec![pair("T", "x")]);
+    }
+
+    #[test]
+    fn custom_props_final_value_is_unicode_trimmed() {
+        let xml = "<Properties><property name=\"n\">\u{3000}x\u{3000}</property></Properties>";
+        let got = parse_custom_props(xml);
+        assert_eq!(got, vec![pair("n", "x")]);
+    }
+
+    #[test]
+    fn labeled_props_comment_is_not_an_element_boundary() {
+        // 旧実装（`AB`）との既知の差。コメント・PI・CDATA のイベントは `run_xml_loop` が捨てるので
+        // 要素境界にならず、前後のテキストが 1 つのまとまりとして扱われ、中の空白が残る。
+        let xml = "<r><title>A <!--c--> B</title></r>";
+        let got = parse_labeled_props(xml, &[("title", "T")]);
+        assert_eq!(got, vec![pair("T", "A  B")]);
+    }
+
+    #[test]
+    fn custom_props_resolves_all_five_predefined_entities() {
+        let xml = "<Properties><property name=\"E\"><vt:lpwstr>&lt; &gt; &quot; &apos; &amp;</vt:lpwstr></property></Properties>";
+        let got = parse_custom_props(xml);
+        assert_eq!(got, vec![pair("E", "< > \" ' &")]);
     }
 
     #[test]
