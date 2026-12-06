@@ -740,8 +740,18 @@ pub(crate) fn extract_diagram_texts(xml: &str) -> Vec<String> {
 /// `on_general_ref` は `zip_util::resolve_ref()` でデコードした文字列として渡す。
 /// `trim_text(false)` で初期化するため、テキストノードの先頭/末尾空白は保持される。
 pub(crate) fn run_xml_loop(xml: &str, handler: &mut impl XmlParseHandler) {
+    run_xml_loop_with(xml, handler, false);
+}
+
+/// `run_xml_loop` の `trim_text` を指定できる版。
+///
+/// `trim_text = true` は各 `Text` イベントの前後の空白を個別に落とす。実体参照（`GeneralRef`）で
+/// 分割されたテキストは、参照の前後で空白が落ちる（`A &amp; B` は `A` と `B`）。
+/// 手書きループから移行した関数が従来の `trim_text(true)` の出力を保つために使う。
+pub(crate) fn run_xml_loop_with(xml: &str, handler: &mut impl XmlParseHandler, trim_text: bool) {
     use quick_xml::events::Event;
     let mut reader = make_xml_reader(xml);
+    reader.config_mut().trim_text(trim_text);
     loop {
         match reader.read_event() {
             Ok(Event::Start(e)) => handler.on_start(&e),

@@ -2,6 +2,24 @@
 
 ---
 
+## 2026-12-06 XML の手書きループ 7 箇所を `run_xml_loop_with` に寄せた（振る舞いは変えない）
+
+**変更:** 手書きの `read_event` ループを、`XmlParseHandler` と `run_xml_loop_with`（`xml_util.rs`。`trim_text` を引数に取り、`run_xml_loop` は `false` で委譲する）に移した。対象は `src/zip_util.rs` の `parse_labeled_props`・`parse_custom_props`・`parse_rels`、`src/excel/xlsx_xml.rs` の `parse_date_xf_indices`・`parse_workbook_sheets`・`parse_strike_xf_indices`、`src/odf/mod.rs` の `collect_strike_styles`。目的は、途中で壊れた XML が前半だけの結果になって黙って通る件を、ループの 1 か所で検知できるようにする下ごしらえ。
+
+**移していないもの:** `parse_date1904`（`xlsx_xml.rs`）と `src/powerpoint/pptx.rs` のループは、途中で `return false` するため、この変更では触れていない。
+
+**確認済み:** 各関数の現在の出力を固定するテスト 11 件を、移行前の実装で緑にしてから移した。移行後も同じテストが緑で、既存テストは 1 件も変更していない。`cargo test -q`・`cargo lint`・`cargo fmt --check` が通る。移行元の 7 ループはすべて `trim_text(true)` だったため、`trim_text` を引数にして保った。実体参照（`&amp;`）を捨てる現状（`docProps` のタイトル `A &amp; B` が `AB` になる）はテストで固定し、2 つのハンドラの `on_general_ref` は明示的に何もしない実装にした。
+
+**ミューテーション検査:** 差分に対して 115 件を回し、caught 104 / missed 5 / unviable 6 だった。missed のうち 4 件は `xlsx_xml.rs` の `DateXfHandler`・`StrikeXfHandler` の状態リセット（`</cellXfs>`・`</fonts>`・`</font>` の終了処理）で、スキーマ順どおりの入力しか使っていなかったことによるテスト不足だった。順序を崩した入力のテスト 4 件を足し、両ハンドラに絞った再実行で 42 件中 41 件が caught になった。残る 1 件（`StrikeXfHandler::visit` の `"font" if self.in_fonts` の守りを `true` にする変異）は、当初「スキーマ上有効な入力では差が出ない」ことから等価として残そうとしたが、レビューで、整形式だがスキーマ上は無効な入力（空要素 `<fonts/>` が `in_fonts` を立てたままにする）で殺せると指摘された。テストを足し、変異を手で入れて、そのテストだけが落ちることを確認した（cargo-mutants での再実行はしていない）。スキーマ上有効な入力では差が出ない、という限定は正しい。
+
+**空要素の扱いのテスト:** `LabeledPropsHandler::on_empty` を `on_start` に委譲する誤りは、最初のテスト群では捕まらなかった（空の `<dc:description/>` がルートの終了タグの直前にあり、バッファが空のため出力が変わらない）。直後に別の要素が続く入力のテストを足し、誤りを手で入れて落ちることを確認した。
+
+**未検証:** 移行後に足したテスト（ODF の 2 件の強化版、状態リセットを見る `xlsx_xml.rs` の 5 件、空要素の `zip_util.rs` の 1 件）は、旧実装で実行していない。旧コードと新コードのロジックが同一であることは、コードの読解で確認した。
+
+**影響:** 検索結果は変わらない。`&amp;` が落ちる件と、XML の打ち切りが通知されない件は残っており、別の変更で扱う。
+
+---
+
 ## 2026-12-03 Dependabot の 3 件を取り込み、互換更新をまとめて上げた
 
 **更新:** Dependabot の PR #23（walkdir 2.5.1）・#28（zip 9.8.2）・#27（`release.yml` の `taiki-e/install-action` を v2.90.10 の SHA に固定）を取り込んだ。あわせて、公開から 7 日を過ぎた semver 互換の更新を `cargo update -p` で上げた（zstd 0.14.5 / zstd-sys 2.2.0 で同梱の libzstd が 1.5.7 → 1.6.0、env_logger 0.11.12 経由で jiff 0.2 → 1.0.3、toml・zerocopy・pin-project・smallvec など。Dependabot の 2 件を含めて版が変わったのは計 27 件）。

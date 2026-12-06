@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use crate::xml_util::{
     RunFilter, TextBuffer, WmlRunState, XmlParseHandler, collect_tag_texts, dml_is_strike,
-    run_xml_loop, wml_is_on,
+    run_xml_loop, run_xml_loop_with, wml_is_on,
 };
 
 struct ExtractHfTextHandler<'a> {
@@ -109,6 +109,70 @@ pub fn parse_date1904(xml: &str) -> bool {
     }
 }
 
+/// `parse_date_xf_indices` 用ハンドラー。
+///
+/// numFmt は numFmts の中だけ（dxfs の差分書式の numFmt は番号の意味を変えない）、
+/// xf は cellXfs の中だけを数える。空要素の `<numFmts/>` `<cellXfs/>` は中身を持たない
+/// ので、状態を変えるのは開始タグだけ。
+#[derive(Default)]
+struct DateXfHandler {
+    explicit: std::collections::HashMap<u32, bool>,
+    xf_formats: Vec<u32>,
+    in_numfmts: bool,
+    in_cellxfs: bool,
+}
+
+impl DateXfHandler {
+    fn collect(&mut self, e: &BytesStart<'_>) {
+        match e.local_name().as_ref() {
+            "numFmt" if self.in_numfmts => {
+                let (mut id, mut code) = (None, String::new());
+                for attr in e.attributes().flatten() {
+                    match attr.key.local_name().as_ref() {
+                        "numFmtId" => id = attr_str(&attr).parse::<u32>().ok(),
+                        "formatCode" => code = attr_str(&attr),
+                        _ => {}
+                    }
+                }
+                if let Some(id) = id {
+                    self.explicit.insert(id, is_date_format_code(&code));
+                }
+            }
+            "xf" if self.in_cellxfs => {
+                let id = e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.local_name().as_ref() == "numFmtId")
+                    .and_then(|a| attr_str(&a).parse::<u32>().ok())
+                    .unwrap_or(0);
+                self.xf_formats.push(id);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl XmlParseHandler for DateXfHandler {
+    fn on_start(&mut self, e: &BytesStart<'_>) {
+        match e.local_name().as_ref() {
+            "numFmts" => self.in_numfmts = true,
+            "cellXfs" => self.in_cellxfs = true,
+            _ => self.collect(e),
+        }
+    }
+    fn on_empty(&mut self, e: &BytesStart<'_>) {
+        self.collect(e);
+    }
+    fn on_text(&mut self, _text: &str) {}
+    fn on_end(&mut self, e: &BytesEnd<'_>) {
+        match e.local_name().as_ref() {
+            "numFmts" => self.in_numfmts = false,
+            "cellXfs" => self.in_cellxfs = false,
+            _ => {}
+        }
+    }
+}
+
 /// styles.xml の `cellXfs` のうち、日付・時刻の表示形式を持つ xf の番号の集合。
 ///
 /// `numFmt` 要素を書かずに番号だけで参照できる組み込み書式（ISO/IEC 29500-1 numFmt の一覧）
@@ -116,51 +180,13 @@ pub fn parse_date1904(xml: &str) -> bool {
 /// 27〜36・50〜58（いずれの言語でも日付・時刻）。46 `[h]:mm:ss` は経過時間なので含めない。
 /// `numFmt` で書式文字列が明示された番号は、組み込みの意味より明示を優先する。
 pub fn parse_date_xf_indices(xml: &str) -> HashSet<u32> {
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
-    let mut explicit: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
-    let mut xf_formats: Vec<u32> = Vec::new();
-    // numFmt は numFmts の中だけ（dxfs の差分書式の numFmt は番号の意味を変えない）、
-    // xf は cellXfs の中だけを数える。空要素の <numFmts/> <cellXfs/> は中身を持たない
-    let (mut in_numfmts, mut in_cellxfs) = (false, false);
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(e)) if e.local_name().as_ref() == "numFmts" => in_numfmts = true,
-            Ok(Event::Start(e)) if e.local_name().as_ref() == "cellXfs" => in_cellxfs = true,
-            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => match e.local_name().as_ref() {
-                "numFmt" if in_numfmts => {
-                    let (mut id, mut code) = (None, String::new());
-                    for attr in e.attributes().flatten() {
-                        match attr.key.local_name().as_ref() {
-                            "numFmtId" => id = attr_str(&attr).parse::<u32>().ok(),
-                            "formatCode" => code = attr_str(&attr),
-                            _ => {}
-                        }
-                    }
-                    if let Some(id) = id {
-                        explicit.insert(id, is_date_format_code(&code));
-                    }
-                }
-                "xf" if in_cellxfs => {
-                    let id = e
-                        .attributes()
-                        .flatten()
-                        .find(|a| a.key.local_name().as_ref() == "numFmtId")
-                        .and_then(|a| attr_str(&a).parse::<u32>().ok())
-                        .unwrap_or(0);
-                    xf_formats.push(id);
-                }
-                _ => {}
-            },
-            Ok(Event::End(e)) => match e.local_name().as_ref() {
-                "numFmts" => in_numfmts = false,
-                "cellXfs" => in_cellxfs = false,
-                _ => {}
-            },
-            Ok(Event::Eof) | Err(_) => break,
-            _ => {}
-        }
-    }
+    let mut handler = DateXfHandler::default();
+    run_xml_loop_with(xml, &mut handler, true);
+    let DateXfHandler {
+        explicit,
+        xf_formats,
+        ..
+    } = handler;
     xf_formats
         .into_iter()
         .enumerate()
@@ -394,38 +420,52 @@ pub fn parse_shared_strings(xml: &str, skip_strikethrough: bool) -> Vec<String> 
 /// workbook.xml からシート名と rId のマッピングを返す
 pub fn parse_workbook_sheets(xml: &str) -> Vec<(String, String, String)> {
     // returns vec of (sheet_name, r:id, state)
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
-    let mut sheets = Vec::new();
-    loop {
-        match reader.read_event() {
-            Ok(Event::Empty(e)) | Ok(Event::Start(e)) if e.local_name().as_ref() == "sheet" => {
-                let mut name = String::new();
-                let mut rid = String::new();
-                let mut state = String::new();
-                for attr in e.attributes().flatten() {
-                    let key = attr.key.local_name();
-                    let val = attr
-                        .normalized_value(XmlVersion::Implicit1_0)
-                        .unwrap_or_default()
-                        .to_string();
-                    match key.as_ref() {
-                        "name" => name = val,
-                        "id" => rid = val, // r:id → local name = "id"
-                        "state" => state = val,
-                        _ => {}
-                    }
-                }
-                if !name.is_empty() {
-                    sheets.push((name, rid, state));
-                }
+    let mut handler = WorkbookSheetsHandler { sheets: Vec::new() };
+    run_xml_loop_with(xml, &mut handler, true);
+    handler.sheets
+}
+
+/// `parse_workbook_sheets` 用ハンドラー。
+struct WorkbookSheetsHandler {
+    sheets: Vec<(String, String, String)>,
+}
+
+impl WorkbookSheetsHandler {
+    fn collect(&mut self, e: &BytesStart<'_>) {
+        if e.local_name().as_ref() != "sheet" {
+            return;
+        }
+        let mut name = String::new();
+        let mut rid = String::new();
+        let mut state = String::new();
+        for attr in e.attributes().flatten() {
+            let key = attr.key.local_name();
+            let val = attr
+                .normalized_value(XmlVersion::Implicit1_0)
+                .unwrap_or_default()
+                .to_string();
+            match key.as_ref() {
+                "name" => name = val,
+                "id" => rid = val, // r:id → local name = "id"
+                "state" => state = val,
+                _ => {}
             }
-            Ok(Event::Eof) => break,
-            Err(_) => break,
-            _ => {}
+        }
+        if !name.is_empty() {
+            self.sheets.push((name, rid, state));
         }
     }
-    sheets
+}
+
+impl XmlParseHandler for WorkbookSheetsHandler {
+    fn on_start(&mut self, e: &BytesStart<'_>) {
+        self.collect(e);
+    }
+    fn on_empty(&mut self, e: &BytesStart<'_>) {
+        self.collect(e);
+    }
+    fn on_text(&mut self, _text: &str) {}
+    fn on_end(&mut self, _e: &BytesEnd<'_>) {}
 }
 
 /// セル参照文字列（例: "B3", "AA12"）から列番号（1始まり）を返す
@@ -1165,88 +1205,99 @@ pub fn extract_drawing_texts(xml: &str, skip_strikethrough: bool) -> Vec<String>
 /// styles.xml を解析して取り消し線フォントを持つ cellXfs インデックス集合を返す
 /// セルの `s` 属性値をこの集合と照合することでセルスタイル strikethrough を判定できる
 pub fn parse_strike_xf_indices(xml: &str) -> HashSet<u32> {
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
+    let mut handler = StrikeXfHandler::default();
+    run_xml_loop_with(xml, &mut handler, true);
+    handler.strike_xfs
+}
 
-    let mut strike_fonts: HashSet<u32> = HashSet::new();
-    let mut strike_xfs: HashSet<u32> = HashSet::new();
+/// `parse_strike_xf_indices` 用ハンドラー。開始タグと空要素は同じ処理にする。
+#[derive(Default)]
+struct StrikeXfHandler {
+    strike_fonts: HashSet<u32>,
+    strike_xfs: HashSet<u32>,
+    in_fonts: bool,
+    in_cellxfs: bool,
+    in_font: bool,
+    font_idx: u32,
+    xf_idx: u32,
+    current_font_has_strike: bool,
+}
 
-    let mut in_fonts = false;
-    let mut in_cellxfs = false;
-    let mut in_font = false;
-    let mut font_idx: u32 = 0;
-    let mut xf_idx: u32 = 0;
-    let mut current_font_has_strike = false;
-
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
-                match e.local_name().as_ref() {
-                    "fonts" => {
-                        in_fonts = true;
-                        font_idx = 0;
-                    }
-                    "cellXfs" => {
-                        in_cellxfs = true;
-                        xf_idx = 0;
-                    }
-                    "font" if in_fonts => {
-                        in_font = true;
-                        current_font_has_strike = false;
-                    }
-                    "strike" if in_font && wml_is_on(&e) => {
-                        current_font_has_strike = true;
-                    }
-                    "xf" if in_cellxfs => {
-                        let mut font_id: u32 = 0;
-                        let mut apply_font = true; // 省略時は適用とみなす
-                        for attr in e.attributes().flatten() {
-                            match attr.key.local_name().as_ref() {
-                                "fontId" => {
-                                    font_id = attr
-                                        .normalized_value(XmlVersion::Implicit1_0)
-                                        .unwrap_or_default()
-                                        .parse()
-                                        .unwrap_or(0)
-                                }
-                                "applyFont" => {
-                                    let v = attr
-                                        .normalized_value(XmlVersion::Implicit1_0)
-                                        .unwrap_or_default();
-                                    apply_font = v.as_ref() != "0" && v.as_ref() != "false";
-                                }
-                                _ => {}
-                            }
-                        }
-                        if apply_font && strike_fonts.contains(&font_id) {
-                            strike_xfs.insert(xf_idx);
-                        }
-                        xf_idx += 1;
-                    }
-                    _ => {}
-                }
+impl StrikeXfHandler {
+    fn visit(&mut self, e: &BytesStart<'_>) {
+        match e.local_name().as_ref() {
+            "fonts" => {
+                self.in_fonts = true;
+                self.font_idx = 0;
             }
-            Ok(Event::End(e)) => match e.local_name().as_ref() {
-                "fonts" => {
-                    in_fonts = false;
-                }
-                "cellXfs" => {
-                    in_cellxfs = false;
-                }
-                "font" if in_fonts => {
-                    if current_font_has_strike {
-                        strike_fonts.insert(font_idx);
+            "cellXfs" => {
+                self.in_cellxfs = true;
+                self.xf_idx = 0;
+            }
+            "font" if self.in_fonts => {
+                self.in_font = true;
+                self.current_font_has_strike = false;
+            }
+            "strike" if self.in_font && wml_is_on(e) => {
+                self.current_font_has_strike = true;
+            }
+            "xf" if self.in_cellxfs => {
+                let mut font_id: u32 = 0;
+                let mut apply_font = true; // 省略時は適用とみなす
+                for attr in e.attributes().flatten() {
+                    match attr.key.local_name().as_ref() {
+                        "fontId" => {
+                            font_id = attr
+                                .normalized_value(XmlVersion::Implicit1_0)
+                                .unwrap_or_default()
+                                .parse()
+                                .unwrap_or(0)
+                        }
+                        "applyFont" => {
+                            let v = attr
+                                .normalized_value(XmlVersion::Implicit1_0)
+                                .unwrap_or_default();
+                            apply_font = v.as_ref() != "0" && v.as_ref() != "false";
+                        }
+                        _ => {}
                     }
-                    font_idx += 1;
-                    in_font = false;
                 }
-                _ => {}
-            },
-            Ok(Event::Eof) | Err(_) => break,
+                if apply_font && self.strike_fonts.contains(&font_id) {
+                    self.strike_xfs.insert(self.xf_idx);
+                }
+                self.xf_idx += 1;
+            }
             _ => {}
         }
     }
-    strike_xfs
+}
+
+impl XmlParseHandler for StrikeXfHandler {
+    fn on_start(&mut self, e: &BytesStart<'_>) {
+        self.visit(e);
+    }
+    fn on_empty(&mut self, e: &BytesStart<'_>) {
+        self.visit(e);
+    }
+    fn on_text(&mut self, _text: &str) {}
+    fn on_end(&mut self, e: &BytesEnd<'_>) {
+        match e.local_name().as_ref() {
+            "fonts" => {
+                self.in_fonts = false;
+            }
+            "cellXfs" => {
+                self.in_cellxfs = false;
+            }
+            "font" if self.in_fonts => {
+                if self.current_font_has_strike {
+                    self.strike_fonts.insert(self.font_idx);
+                }
+                self.font_idx += 1;
+                self.in_font = false;
+            }
+            _ => {}
+        }
+    }
 }
 
 /// `parse_defined_names` 用ハンドラー
@@ -2590,5 +2641,148 @@ mod tests {
                 (HfSection::Center, "中央".to_string()),
             ]
         );
+    }
+}
+
+/// 手書きの XML ループから `run_xml_loop_with` への移行（振る舞い保存）の特性テスト。
+/// 移行前の実装で緑にしてから、移行後も同じ出力であることを確かめる。
+#[cfg(test)]
+mod xml_loop_migration_characterization {
+    use super::*;
+
+    fn set(v: &[u32]) -> HashSet<u32> {
+        v.iter().copied().collect()
+    }
+
+    #[test]
+    fn date_xf_indices_counts_only_cellxfs_and_prefers_explicit_numfmt() {
+        let xml = "<styleSheet xmlns=\"s\">\n\
+              <numFmts count=\"3\">\n\
+                <numFmt numFmtId=\"164\" formatCode=\"yyyy\\-mm\\-dd\"/>\n\
+                <numFmt numFmtId=\"165\" formatCode=\"0.00\"/>\n\
+                <numFmt numFmtId=\"14\" formatCode=\"0.00\"/>\n\
+              </numFmts>\n\
+              <cellStyleXfs count=\"1\"><xf numFmtId=\"15\"/></cellStyleXfs>\n\
+              <cellXfs count=\"8\">\n\
+                <xf numFmtId=\"0\"/>\n\
+                <xf numFmtId=\"14\"/>\n\
+                <xf numFmtId=\"164\"><alignment horizontal=\"left\"/></xf>\n\
+                <xf numFmtId=\"165\"/>\n\
+                <xf numFmtId=\"22\"/>\n\
+                <xf numFmtId=\"46\"/>\n\
+                <xf/>\n\
+                <xf numFmtId=\"15\"/>\n\
+              </cellXfs>\n\
+              <dxfs count=\"1\"><dxf><numFmt numFmtId=\"166\" formatCode=\"yyyy\"/></dxf></dxfs>\n\
+            </styleSheet>";
+        // 0:0 no / 1:14 は明示の "0.00" が優先 no / 2:164 yes / 3:165 no / 4:22 yes
+        // 5:46 経過時間 no / 6:numFmtId 無し(0) no / 7:15 yes
+        assert_eq!(parse_date_xf_indices(xml), set(&[2, 4, 7]));
+    }
+
+    #[test]
+    fn workbook_sheets_collects_start_and_empty_with_attrs() {
+        let xml = "<workbook xmlns=\"w\" xmlns:r=\"r\">\n\
+              <sheets>\n\
+                <sheet name=\"A\" sheetId=\"1\" r:id=\"rId1\"/>\n\
+                <sheet name=\"B &amp; C\" sheetId=\"2\" state=\"hidden\" r:id=\"rId2\"></sheet>\n\
+                <sheet sheetId=\"3\" r:id=\"rId3\"/>\n\
+                <sheet name=\"D\"/>\n\
+              </sheets>\n\
+            </workbook>";
+        let t = |a: &str, b: &str, c: &str| (a.to_string(), b.to_string(), c.to_string());
+        assert_eq!(
+            parse_workbook_sheets(xml),
+            vec![
+                t("A", "rId1", ""),
+                t("B & C", "rId2", "hidden"),
+                t("D", "", ""),
+            ]
+        );
+    }
+
+    #[test]
+    fn strike_xf_indices_maps_strike_fonts_through_cellxfs() {
+        let xml = "<styleSheet xmlns=\"s\">\n\
+              <fonts count=\"4\">\n\
+                <font><sz val=\"11\"/></font>\n\
+                <font><strike/></font>\n\
+                <font><strike val=\"0\"/></font>\n\
+                <font><b/><strike val=\"true\"/></font>\n\
+              </fonts>\n\
+              <cellStyleXfs count=\"1\"><xf fontId=\"1\"/></cellStyleXfs>\n\
+              <cellXfs count=\"7\">\n\
+                <xf fontId=\"0\"/>\n\
+                <xf fontId=\"1\"/>\n\
+                <xf fontId=\"1\" applyFont=\"0\"/>\n\
+                <xf fontId=\"3\" applyFont=\"1\"/>\n\
+                <xf fontId=\"2\"/>\n\
+                <xf/>\n\
+                <xf fontId=\"1\"><alignment horizontal=\"left\"/></xf>\n\
+              </cellXfs>\n\
+              <dxfs count=\"1\"><dxf><font><strike/></font></dxf></dxfs>\n\
+            </styleSheet>";
+        // 1:font1(strike) yes / 2:applyFont=0 no / 3:font3(strike val=true) yes
+        // 4:font2(strike val=0) no / 5:fontId 無し(0) no / 6:font1 yes
+        assert_eq!(parse_strike_xf_indices(xml), set(&[1, 3, 6]));
+    }
+
+    // 以下の 5 件は cargo-mutants の missed を殺す。順序を崩した入力や、整形式だがスキーマ上は
+    // 無効な入力でしか差が出ないので、スキーマ順どおりの入力だけでは捕まらない。
+    // 最後の 1 件（`"font" if self.in_fonts` の開始側の守りを `true` にする変異）は、当初
+    // 「スキーマ上有効な入力では差が出ない」ことから等価として残そうとしたが、レビューで
+    // 殺せる入力が示された。「スキーマ上有効な入力では等価」までは言えるが、それ以上は言えない。
+
+    #[test]
+    fn date_xf_indices_ignores_xf_after_cellxfs_closes() {
+        let xml = "<styleSheet>\
+              <cellXfs><xf numFmtId=\"0\"/></cellXfs>\
+              <cellStyleXfs><xf numFmtId=\"14\"/></cellStyleXfs>\
+            </styleSheet>";
+        assert_eq!(parse_date_xf_indices(xml), set(&[]));
+    }
+
+    #[test]
+    fn strike_xf_indices_ignores_xf_after_cellxfs_closes() {
+        let xml = "<styleSheet>\
+              <fonts><font><strike/></font></fonts>\
+              <cellXfs><xf fontId=\"0\"/></cellXfs>\
+              <cellStyleXfs><xf fontId=\"0\"/></cellStyleXfs>\
+            </styleSheet>";
+        assert_eq!(parse_strike_xf_indices(xml), set(&[0]));
+    }
+
+    #[test]
+    fn strike_xf_indices_ignores_dxf_font_after_fonts_closes() {
+        let xml = "<styleSheet>\
+              <fonts><font><b/></font></fonts>\
+              <dxfs><dxf><font><strike/></font></dxf></dxfs>\
+              <cellXfs><xf fontId=\"1\"/></cellXfs>\
+            </styleSheet>";
+        assert_eq!(parse_strike_xf_indices(xml), set(&[]));
+    }
+
+    #[test]
+    fn strike_xf_indices_ignores_stray_font_end_outside_fonts() {
+        // `<font></font>` は Start+End の組にする（`<font/>` だと End が来ず検査にならない）
+        let xml = "<styleSheet>\
+              <fonts><font><strike/></font></fonts>\
+              <dxfs><dxf><font></font></dxf></dxfs>\
+              <cellXfs><xf fontId=\"1\"/></cellXfs>\
+            </styleSheet>";
+        assert_eq!(parse_strike_xf_indices(xml), set(&[]));
+    }
+
+    #[test]
+    fn strike_xf_indices_ignores_font_opened_outside_fonts_even_when_fonts_stays_open() {
+        // 整形式だがスキーマ上は無効な入力。空要素 `<fonts/>` は `in_fonts` を立てたまま戻さない
+        // （現状の固定）。外側の `<font>` は `in_fonts` が偽の間に開いたので無視され、`<strike/>` も
+        // `in_font` が偽のまま無視される。開始側の守りを `true` にすると、外側の `<font>` が
+        // `in_font` を立て、`</font>` で font 0 が取り消し線として登録されて `{0}` になる。
+        let xml = "<styleSheet>\
+              <font><fonts/><strike/></font>\
+              <cellXfs><xf fontId=\"0\"/></cellXfs>\
+            </styleSheet>";
+        assert_eq!(parse_strike_xf_indices(xml), set(&[]));
     }
 }

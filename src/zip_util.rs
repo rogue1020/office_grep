@@ -1,7 +1,8 @@
-use quick_xml::Reader;
 use quick_xml::XmlVersion;
-use quick_xml::events::{BytesRef, Event};
+use quick_xml::events::{BytesEnd, BytesRef, BytesStart};
 use std::io::Read;
+
+use crate::xml_util::{XmlParseHandler, run_xml_loop_with};
 
 /// quick-xml 0.39 では `&entity;` が `Event::GeneralRef` として分離される。
 /// 定義済みエンティティ名（`lt`, `gt`, `amp`, `quot`, `apos`）を解決して文字列を返す。
@@ -165,43 +166,54 @@ pub fn zip_names(zf: &zip::ZipArchive<std::fs::File>) -> Vec<String> {
 /// core.xml / app.xml のように「決まった要素のテキストをそのまま拾う」パート専用。
 /// custom.xml は name 属性がキーになるため `parse_custom_props` が別実装を持つ。
 fn parse_labeled_props(xml: &str, labels: &[(&str, &str)]) -> Vec<(String, String)> {
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
-    let mut results = Vec::new();
-    let mut current_label: Option<&str> = None;
-    let mut buf = String::new();
+    let mut handler = LabeledPropsHandler {
+        labels,
+        current_label: None,
+        buf: String::new(),
+        results: Vec::new(),
+    };
+    run_xml_loop_with(xml, &mut handler, true);
+    handler.results
+}
 
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(e)) => {
-                let local = e.local_name();
-                if let Some(lbl) = labels
-                    .iter()
-                    .find(|(tag, _)| *tag == local.as_ref())
-                    .map(|(_, lbl)| *lbl)
-                {
-                    current_label = Some(lbl);
-                    buf.clear();
-                }
-            }
-            Ok(Event::Text(e)) => {
-                if current_label.is_some() {
-                    buf.push_str(&e);
-                }
-            }
-            Ok(Event::End(_)) => {
-                if let Some(lbl) = current_label.take() {
-                    let val = buf.trim().to_string();
-                    if !val.is_empty() {
-                        results.push((lbl.to_string(), val));
-                    }
-                }
-            }
-            Ok(Event::Eof) | Err(_) => break,
-            _ => {}
+/// `parse_labeled_props` 用ハンドラー。
+struct LabeledPropsHandler<'a> {
+    labels: &'a [(&'a str, &'a str)],
+    current_label: Option<&'a str>,
+    buf: String,
+    results: Vec<(String, String)>,
+}
+
+impl XmlParseHandler for LabeledPropsHandler<'_> {
+    fn on_start(&mut self, e: &BytesStart<'_>) {
+        let local = e.local_name();
+        if let Some(lbl) = self
+            .labels
+            .iter()
+            .find(|(tag, _)| *tag == local.as_ref())
+            .map(|(_, lbl)| *lbl)
+        {
+            self.current_label = Some(lbl);
+            self.buf.clear();
         }
     }
-    results
+    fn on_empty(&mut self, _e: &BytesStart<'_>) {}
+    fn on_text(&mut self, text: &str) {
+        if self.current_label.is_some() {
+            self.buf.push_str(text);
+        }
+    }
+    fn on_end(&mut self, _e: &BytesEnd<'_>) {
+        if let Some(lbl) = self.current_label.take() {
+            let val = self.buf.trim().to_string();
+            if !val.is_empty() {
+                self.results.push((lbl.to_string(), val));
+            }
+        }
+    }
+    /// 現状の固定。C2 で直す: 実体参照（`&amp;` 等）を捨てる従来の挙動を保つため、
+    /// 既定の `on_text` への委譲をあえて無効にしている。
+    fn on_general_ref(&mut self, _text: &str) {}
 }
 
 /// docProps/core.xml をパースして (フィールド名, 値) ペアのリストを返す
@@ -221,49 +233,57 @@ fn parse_core_props(xml: &str) -> Vec<(String, String)> {
 /// docProps/custom.xml をパースして (プロパティ名, 値) ペアのリストを返す
 /// property 要素の name 属性をキー、子要素（vt:lpwstr 等、型は問わない）のテキストを値として返す
 fn parse_custom_props(xml: &str) -> Vec<(String, String)> {
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
-    let mut results = Vec::new();
-    let mut current_name: Option<String> = None;
-    let mut buf = String::new();
+    let mut handler = CustomPropsHandler {
+        current_name: None,
+        buf: String::new(),
+        results: Vec::new(),
+    };
+    run_xml_loop_with(xml, &mut handler, true);
+    handler.results
+}
 
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(e)) => {
-                if e.local_name().as_ref() == "property" {
-                    let mut name = String::new();
-                    for attr in e.attributes().flatten() {
-                        if attr.key.local_name().as_ref() == "name" {
-                            name = attr
-                                .normalized_value(XmlVersion::Implicit1_0)
-                                .unwrap_or_default()
-                                .to_string();
-                        }
-                    }
-                    current_name = if name.is_empty() { None } else { Some(name) };
-                    buf.clear();
+/// `parse_custom_props` 用ハンドラー。
+struct CustomPropsHandler {
+    current_name: Option<String>,
+    buf: String,
+    results: Vec<(String, String)>,
+}
+
+impl XmlParseHandler for CustomPropsHandler {
+    fn on_start(&mut self, e: &BytesStart<'_>) {
+        if e.local_name().as_ref() == "property" {
+            let mut name = String::new();
+            for attr in e.attributes().flatten() {
+                if attr.key.local_name().as_ref() == "name" {
+                    name = attr
+                        .normalized_value(XmlVersion::Implicit1_0)
+                        .unwrap_or_default()
+                        .to_string();
                 }
             }
-            Ok(Event::Text(e)) => {
-                if current_name.is_some() {
-                    buf.push_str(&e);
-                }
-            }
-            Ok(Event::End(e)) => {
-                if e.local_name().as_ref() == "property"
-                    && let Some(name) = current_name.take()
-                {
-                    let val = buf.trim().to_string();
-                    if !val.is_empty() {
-                        results.push((name, val));
-                    }
-                }
-            }
-            Ok(Event::Eof) | Err(_) => break,
-            _ => {}
+            self.current_name = if name.is_empty() { None } else { Some(name) };
+            self.buf.clear();
         }
     }
-    results
+    fn on_empty(&mut self, _e: &BytesStart<'_>) {}
+    fn on_text(&mut self, text: &str) {
+        if self.current_name.is_some() {
+            self.buf.push_str(text);
+        }
+    }
+    fn on_end(&mut self, e: &BytesEnd<'_>) {
+        if e.local_name().as_ref() == "property"
+            && let Some(name) = self.current_name.take()
+        {
+            let val = self.buf.trim().to_string();
+            if !val.is_empty() {
+                self.results.push((name, val));
+            }
+        }
+    }
+    /// 現状の固定。C2 で直す: 実体参照（`&amp;` 等）を捨てる従来の挙動を保つため、
+    /// 既定の `on_text` への委譲をあえて無効にしている。
+    fn on_general_ref(&mut self, _text: &str) {}
 }
 
 /// docProps/app.xml をパースして (フィールド名, 値) ペアのリストを返す
@@ -297,42 +317,56 @@ pub fn read_doc_props(
 /// rels XML をパースして (id, target) の HashMap を返す
 /// xlsx/docx/pptx の各 .rels ファイルに共通して使用する
 pub fn parse_rels(xml: &str) -> std::collections::HashMap<String, String> {
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
-    let mut map = std::collections::HashMap::new();
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(e)) | Ok(Event::Empty(e))
-                if e.local_name().as_ref() == "Relationship" =>
-            {
-                let mut id = String::new();
-                let mut target = String::new();
-                for attr in e.attributes().flatten() {
-                    match attr.key.local_name().as_ref() {
-                        "Id" => {
-                            id = attr
-                                .normalized_value(XmlVersion::Implicit1_0)
-                                .unwrap_or_default()
-                                .to_string()
-                        }
-                        "Target" => {
-                            target = attr
-                                .normalized_value(XmlVersion::Implicit1_0)
-                                .unwrap_or_default()
-                                .to_string()
-                        }
-                        _ => {}
-                    }
+    let mut handler = RelsHandler::default();
+    run_xml_loop_with(xml, &mut handler, true);
+    handler.map
+}
+
+/// `parse_rels` 用ハンドラー。
+#[derive(Default)]
+struct RelsHandler {
+    map: std::collections::HashMap<String, String>,
+}
+
+impl RelsHandler {
+    fn collect(&mut self, e: &BytesStart<'_>) {
+        if e.local_name().as_ref() != "Relationship" {
+            return;
+        }
+        let mut id = String::new();
+        let mut target = String::new();
+        for attr in e.attributes().flatten() {
+            match attr.key.local_name().as_ref() {
+                "Id" => {
+                    id = attr
+                        .normalized_value(XmlVersion::Implicit1_0)
+                        .unwrap_or_default()
+                        .to_string()
                 }
-                if !id.is_empty() {
-                    map.insert(id, target);
+                "Target" => {
+                    target = attr
+                        .normalized_value(XmlVersion::Implicit1_0)
+                        .unwrap_or_default()
+                        .to_string()
                 }
+                _ => {}
             }
-            Ok(Event::Eof) | Err(_) => break,
-            _ => {}
+        }
+        if !id.is_empty() {
+            self.map.insert(id, target);
         }
     }
-    map
+}
+
+impl XmlParseHandler for RelsHandler {
+    fn on_start(&mut self, e: &BytesStart<'_>) {
+        self.collect(e);
+    }
+    fn on_empty(&mut self, e: &BytesStart<'_>) {
+        self.collect(e);
+    }
+    fn on_text(&mut self, _text: &str) {}
+    fn on_end(&mut self, _e: &BytesEnd<'_>) {}
 }
 
 /// ZIP エントリパスから .rels ファイルパスを生成する
@@ -697,5 +731,118 @@ mod tests {
         </Properties>"#;
         let props = parse_app_props(xml);
         assert!(props.is_empty());
+    }
+}
+
+/// 手書きの XML ループから `run_xml_loop_with` への移行（振る舞い保存）の特性テスト。
+/// 移行前の実装で緑にしてから、移行後も同じ出力であることを確かめる。
+#[cfg(test)]
+mod xml_loop_migration_characterization {
+    use super::*;
+
+    fn pair(a: &str, b: &str) -> (String, String) {
+        (a.to_string(), b.to_string())
+    }
+
+    #[test]
+    fn labeled_props_trims_text_and_skips_blank_and_unlabeled() {
+        let xml = "<cp:coreProperties xmlns:cp=\"x\" xmlns:dc=\"y\">\n\
+              <dc:title>  Hello   World  </dc:title>\n\
+              <dc:creator>\n   Alice\n  </dc:creator>\n\
+              <dc:subject>    </dc:subject>\n\
+              <dc:language>ja</dc:language>\n\
+              <dc:description/>\n\
+            </cp:coreProperties>";
+        let got = parse_labeled_props(
+            xml,
+            &[
+                ("title", "タイトル"),
+                ("subject", "サブジェクト"),
+                ("creator", "作成者"),
+                ("description", "説明"),
+            ],
+        );
+        assert_eq!(
+            got,
+            vec![pair("タイトル", "Hello   World"), pair("作成者", "Alice")]
+        );
+    }
+
+    #[test]
+    fn labeled_props_empty_element_does_not_open_a_label() {
+        // 空要素は開始タグと同じには扱わない（`on_empty` は何もしない）。空の `<dc:description/>` が
+        // ラベルを開いたままにすると、直後の無関係な要素のテキスト `ja` が「説明」として拾われる。
+        let xml = "<cp:coreProperties xmlns:cp=\"x\" xmlns:dc=\"y\">\
+              <dc:description/><dc:language>ja</dc:language>\
+            </cp:coreProperties>";
+        let got = parse_labeled_props(xml, &[("description", "説明")]);
+        assert_eq!(got, Vec::<(String, String)>::new());
+    }
+
+    #[test]
+    fn labeled_props_any_end_tag_closes_the_label() {
+        // 入れ子の子要素の終了タグでラベルが閉じる。以降のテキストは捨てられる（現状の固定）
+        let xml = "<r><title><b>x</b>y</title></r>";
+        let got = parse_labeled_props(xml, &[("title", "T")]);
+        assert_eq!(got, vec![pair("T", "x")]);
+    }
+
+    #[test]
+    fn labeled_props_drops_entity_references_and_trims_each_text_node() {
+        // 現状の固定。C2 で直す: `&amp;` が落ち、前後のテキストが個別に trim されて "AB" になる。
+        // （`trim_text(true)` を `false` にすると "A  B"、`on_general_ref` を `on_text` に
+        //   委譲すると "A&B" になる。どちらも振る舞いが変わる。）
+        let xml = "<r><title>A &amp; B</title><creator>R&amp;D</creator></r>";
+        let got = parse_labeled_props(xml, &[("title", "T"), ("creator", "C")]);
+        assert_eq!(got, vec![pair("T", "AB"), pair("C", "RD")]);
+    }
+
+    #[test]
+    fn custom_props_collects_name_attr_and_child_text() {
+        let xml = "<Properties xmlns=\"p\" xmlns:vt=\"v\">\n\
+              <property fmtid=\"{X}\" pid=\"2\" name=\"Project\">\n\
+                <vt:lpwstr>  Alpha   Beta  </vt:lpwstr>\n\
+              </property>\n\
+              <property pid=\"3\"><vt:lpwstr>no name</vt:lpwstr></property>\n\
+              <property pid=\"4\" name=\"Blank\"><vt:lpwstr>   </vt:lpwstr></property>\n\
+              <property pid=\"5\" name=\"EmptyElem\"/>\n\
+              <property pid=\"6\" name=\"A &amp; B\"><vt:lpwstr>v</vt:lpwstr></property>\n\
+              <property pid=\"7\" name=\"Multi\"><vt:lpwstr>a</vt:lpwstr><vt:i4>5</vt:i4></property>\n\
+            </Properties>";
+        let got = parse_custom_props(xml);
+        assert_eq!(
+            got,
+            vec![
+                pair("Project", "Alpha   Beta"),
+                pair("A & B", "v"),
+                pair("Multi", "a5"),
+            ]
+        );
+    }
+
+    #[test]
+    fn custom_props_drops_entity_references_and_trims_each_text_node() {
+        // 現状の固定。C2 で直す: `&amp;` が落ち、前後のテキストが個別に trim されて "AB" になる。
+        let xml = "<Properties><property name=\"Mixed\"><vt:lpwstr>A &amp; B</vt:lpwstr></property>\
+                   <property name=\"Co\"><vt:lpwstr>R&amp;D</vt:lpwstr></property></Properties>";
+        let got = parse_custom_props(xml);
+        assert_eq!(got, vec![pair("Mixed", "AB"), pair("Co", "RD")]);
+    }
+
+    #[test]
+    fn rels_collects_start_and_empty_relationships() {
+        let xml = "<Relationships xmlns=\"r\">\n\
+              <Relationship Id=\"rId1\" Type=\"t\" Target=\"a.xml\"/>\n\
+              <Relationship Id=\"rId2\" Target=\"b&amp;c.xml\">text</Relationship>\n\
+              <Relationship Target=\"noid.xml\"/>\n\
+              <Relationship Id=\"rId3\"/>\n\
+              <Other Id=\"zz\" Target=\"ignored.xml\"/>\n\
+              <Relationship Id=\"rId1\" Target=\"dup.xml\"/>\n\
+            </Relationships>";
+        let got = parse_rels(xml);
+        assert_eq!(got.len(), 3);
+        assert_eq!(got["rId1"], "dup.xml"); // 同じ Id は後勝ち
+        assert_eq!(got["rId2"], "b&c.xml"); // 属性値の実体参照は解決される
+        assert_eq!(got["rId3"], ""); // Target 無しは空文字列
     }
 }

@@ -4,9 +4,8 @@ pub mod odp;
 pub mod ods;
 pub mod odt;
 
-use quick_xml::Reader;
 use quick_xml::XmlVersion;
-use quick_xml::events::{BytesStart, Event};
+use quick_xml::events::{BytesEnd, BytesStart};
 use std::collections::HashSet;
 use std::path::Path;
 use zip::ZipArchive;
@@ -14,6 +13,7 @@ use zip::ZipArchive;
 use crate::criteria::SearchCriteria;
 use crate::matcher::{MATCH_CONTEXT_CHARS, highlight_match};
 use crate::result::{ItemType, MatchResult};
+use crate::xml_util::{XmlParseHandler, run_xml_loop_with};
 use crate::zip_util::PartFailures;
 use regex::Regex;
 
@@ -127,47 +127,65 @@ pub(super) fn collect_strike_styles(content_xml: &str, styles_xml: &str) -> Hash
         if xml.is_empty() {
             continue;
         }
-        let mut reader = Reader::from_str(xml);
-        reader.config_mut().trim_text(true);
-        let mut cur_name: Option<String> = None;
-        loop {
-            match reader.read_event() {
-                Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
-                    match e.local_name().as_ref() {
-                        "style" => {
-                            cur_name = e
-                                .attributes()
-                                .flatten()
-                                .find(|a| a.key.local_name().as_ref() == "name")
-                                .and_then(|a| a.normalized_value(XmlVersion::Implicit1_0).ok())
-                                .map(|v| v.to_string());
-                        }
-                        "text-properties" => {
-                            if let Some(ref name) = cur_name {
-                                let has_strike = e
-                                    .attributes()
-                                    .flatten()
-                                    .find(|a| a.key.local_name().as_ref() == "strike-through-style")
-                                    .and_then(|a| a.normalized_value(XmlVersion::Implicit1_0).ok())
-                                    .map(|v| v != "none")
-                                    .unwrap_or(false);
-                                if has_strike {
-                                    set.insert(name.clone());
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                Ok(Event::End(ref e)) if e.local_name().as_ref() == "style" => {
-                    cur_name = None;
-                }
-                Ok(Event::Eof) | Err(_) => break,
-                _ => {}
-            }
-        }
+        // 文書ごとにハンドラーを作り直す（`cur_name` を文書をまたいで持ち越さない）
+        let mut handler = StrikeStylesHandler {
+            cur_name: None,
+            set: &mut set,
+        };
+        run_xml_loop_with(xml, &mut handler, true);
     }
     set
+}
+
+/// `collect_strike_styles` 用ハンドラー。開始タグと空要素は同じ処理にする。
+struct StrikeStylesHandler<'a> {
+    cur_name: Option<String>,
+    set: &'a mut HashSet<String>,
+}
+
+impl StrikeStylesHandler<'_> {
+    fn visit(&mut self, e: &BytesStart<'_>) {
+        match e.local_name().as_ref() {
+            "style" => {
+                self.cur_name = e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.local_name().as_ref() == "name")
+                    .and_then(|a| a.normalized_value(XmlVersion::Implicit1_0).ok())
+                    .map(|v| v.to_string());
+            }
+            "text-properties" => {
+                if let Some(ref name) = self.cur_name {
+                    let has_strike = e
+                        .attributes()
+                        .flatten()
+                        .find(|a| a.key.local_name().as_ref() == "strike-through-style")
+                        .and_then(|a| a.normalized_value(XmlVersion::Implicit1_0).ok())
+                        .map(|v| v != "none")
+                        .unwrap_or(false);
+                    if has_strike {
+                        self.set.insert(name.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl XmlParseHandler for StrikeStylesHandler<'_> {
+    fn on_start(&mut self, e: &BytesStart<'_>) {
+        self.visit(e);
+    }
+    fn on_empty(&mut self, e: &BytesStart<'_>) {
+        self.visit(e);
+    }
+    fn on_text(&mut self, _text: &str) {}
+    fn on_end(&mut self, e: &BytesEnd<'_>) {
+        if e.local_name().as_ref() == "style" {
+            self.cur_name = None;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -201,5 +219,70 @@ mod tests {
             !styles.contains("T2"),
             "T2（none）は取り消し線スタイルではないはず"
         );
+    }
+}
+
+/// 手書きの XML ループから `run_xml_loop_with` への移行（振る舞い保存）の特性テスト。
+/// 移行前の実装で緑にしてから、移行後も同じ出力であることを確かめる。
+#[cfg(test)]
+mod xml_loop_migration_characterization {
+    use super::*;
+
+    fn set(v: &[&str]) -> HashSet<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn strike_styles_reads_both_documents_and_skips_empty_one() {
+        let content = "<office:document-content xmlns:style=\"s\" xmlns:text=\"t\">\n\
+              <office:automatic-styles>\n\
+                <style:style style:name=\"T1\" style:family=\"text\">\n\
+                  <style:text-properties text:strike-through-style=\"solid\"/>\n\
+                </style:style>\n\
+                <style:style style:name=\"T2\">\n\
+                  <style:text-properties text:strike-through-style=\"none\"/>\n\
+                </style:style>\n\
+                <style:style style:name=\"A &amp; B\">\n\
+                  <style:text-properties text:strike-through-style=\"double\"></style:text-properties>\n\
+                </style:style>\n\
+                <style:style style:name=\"T3\">\n\
+                  <style:text-properties fo:color=\"#000000\"/>\n\
+                </style:style>\n\
+                <style:text-properties text:strike-through-style=\"solid\"/>\n\
+              </office:automatic-styles>\n\
+            </office:document-content>";
+        let styles = "<office:document-styles xmlns:style=\"s\" xmlns:text=\"t\">\n\
+              <style:style style:name=\"S1\">\n\
+                <style:text-properties text:strike-through-style=\"solid\"/>\n\
+              </style:style>\n\
+            </office:document-styles>";
+        assert_eq!(
+            collect_strike_styles(content, styles),
+            set(&["T1", "A & B", "S1"])
+        );
+        assert_eq!(
+            collect_strike_styles(content, ""),
+            set(&["T1", "A & B"]),
+            "styles.xml が空でも content.xml の分は集める"
+        );
+    }
+
+    #[test]
+    fn strike_styles_quirks_empty_style_leaks_name_but_not_across_documents() {
+        // 現状の固定: 空要素 `<style/>` は終了タグが来ないので cur_name が残り、
+        // 後続の style 外の text-properties がその名前に帰属する。
+        let leaky = "<r xmlns:style=\"s\" xmlns:text=\"t\">\
+              <style:style style:name=\"Lone\"/>\
+              <style:text-properties text:strike-through-style=\"solid\"/>\
+            </r>";
+        assert_eq!(collect_strike_styles(leaky, ""), set(&["Lone"]));
+
+        // cur_name は文書をまたいで持ち越さない（content.xml の末尾の `Lone` が
+        // styles.xml の style 外の text-properties に帰属しない）
+        let content = "<r xmlns:style=\"s\"><style:style style:name=\"Lone\"/></r>";
+        let styles = "<r xmlns:style=\"s\" xmlns:text=\"t\">\
+              <style:text-properties text:strike-through-style=\"solid\"/>\
+            </r>";
+        assert_eq!(collect_strike_styles(content, styles), set(&[]));
     }
 }
