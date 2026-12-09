@@ -1,0 +1,20 @@
+# typos（https://github.com/crate-ci/typos）の設定。CI の typos ジョブが読む。
+# 誤検知だけを除く。できるだけ狭い形（extend-ignore-re で、その書き方だけ）を使い、
+# 語そのものを全ファイルで許可する extend-words は、正当な使い方が多い語に限る。
+# 足すときは理由をコメントで残す。
+
+[default]
+extend-ignore-re = [
+  # ODF の XSL-FO 名前空間（fo:color など）。fo は of/for の打ち間違いとして拾いたいので語では許可しない
+  'fo:[a-z]',
+  # NFD テストの文字列 "caf\u{e9}"
+  'caf\\u\{e9\}',
+]
+
+[default.extend-words]
+# ODF（OpenDocument Format）。モジュール名・型名・文書に広く出る
+odf = "odf"
+# zip の Deflate（flate2 クレート）
+flate = "flate"
+# Excel の列名 BA と、テストの変数名 ba
+ba = "ba"

@@ -2,6 +2,20 @@
 
 ---
 
+## 2026-12-10 CI に綴りの検査（typos）を足した
+
+**追加:** `.github/workflows/ci.yml` に `typos` ジョブ（`ubuntu-latest`、`crate-ci/typos@v1.53.0`）を追加した。設定はリポジトリ直下の `_typos.toml`（新規）で、誤検知だけを理由のコメント付きで除いている。正当な使い方が多い `odf`・`flate`・`ba` は語として許可した。ODF の名前空間（`fo:color` など）と NFD テストの文字列 `"caf\u{e9}"` は、語ごとには許可せず、その書き方にだけ当たる正規表現（`extend-ignore-re`）で除いた。前者の語は of/for の打ち間違いとして拾い続けるためである。`CONTRIBUTING.md`「品質チェック」に 1 段落足した。
+
+**版の固定:** typos は版が上がると辞書が増え、コードを変えなくても指摘が出る。そのためメジャー版のタグでなく `v1.53.0` に固定した。版上げは Dependabot（github-actions、毎週）の PR で届き、その PR の CI で 0 件を確かめてから取り込む（ジョブのコメントに記載）。
+
+**確認済み:**
+- 追加前の指摘は 169 件で、すべて誤検知だった（`ODF`/`odf` 152、`BA`/`ba` 7、`flate` 4、NFD テストの文字列 4、ODF の名前空間 1。本物の綴り間違いは 0 件）。`_typos.toml` を置いた状態で、手元の typos-cli 1.53.0 の指摘が 0 件になる。
+- `ci.yml` を YAML として読み込み、ジョブが `check`・`deny`・`typos` の 3 つになることを確かめた。`v1.53.0` タグが `crate-ci/typos` に実在することを GitHub API で確かめた。
+
+**未検証:** GitHub Actions 上での実行（push 後の初回の CI で確かめる）。
+
+---
+
 ## 2026-12-09 serde_json と calamine の脆弱性 advisory に対応した
 
 **更新:** `cargo deny` の advisories が失敗していた 4 件に対応した。

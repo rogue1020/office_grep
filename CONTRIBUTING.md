@@ -88,6 +88,9 @@ cargo fmt
 
 コミット前にこの2つを通すこと。
 
+CI では綴りも [typos](https://github.com/crate-ci/typos) で検査します。手元でも確かめるときは、`.github/workflows/ci.yml` の typos ジョブと同じ版を使ってください（版が違うと辞書が違い、結果が食い違います）。
+ドメイン用語などの誤検知は、リポジトリ直下の `_typos.toml` に理由のコメントを付けて足してください。語そのものを許可する `extend-words` より、その書き方だけを除く `extend-ignore-re` を優先してください。
+
 ---
 
 ## ライセンス

@@ -47,3 +47,15 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           arguments: --all-features --workspace
+
+  typos:
+    # 綴りの検査。設定はリポジトリ直下の _typos.toml（自動で読まれる）。
+    # typos は版が上がると辞書が増えて新しい指摘が出るので、メジャー版でなく版を固定し、
+    # 版上げは Dependabot（github-actions）の PR で届くので、その PR の CI が 0 件なら取り込む。
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Spell check
+        uses: crate-ci/typos@v1.53.0
