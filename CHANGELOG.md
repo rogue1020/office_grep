@@ -2,6 +2,18 @@
 
 ---
 
+## 2026-12-09 serde_json と calamine の脆弱性 advisory に対応した
+
+**更新:** `cargo deny` の advisories が失敗していた 4 件に対応した。
+- serde_json 1.0.154 → 1.0.157（RUSTSEC-2026-0649・0650・0659）。1.0.157 は公開から 2 日なので、`ARCHITECTURE.md` DP-BUILD-1 の緊急手順（`CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow cargo update -p serde_json --precise 1.0.157`）で入れた。DP-BUILD-1 によれば、公開から 7 日経つ 2026-12-14 より前に絞らない `cargo update` を実行すると、advisory の修正前の版に戻りうる（この場面での動作は未確認）ので、その間は `-p` で対象を絞る。
+- calamine 0.38 → 0.39（RUSTSEC-2026-0628。細工した .xls でのパニックと巨大な確保）。0.40.0 は公開から 2 日なので見送った。0.39 で CFB の処理が `cfb` クレートに移り、`cfb`・`fnv` が依存に加わった。lock の再解決で、arboard・errno・rustix 1.1.6・tempfile・winapi-util・winreg の windows-sys の参照先が、もともと lock にあった 0.61.2 に寄った（新しい版は入っていない）。
+
+**テスト:** `excel/xls.rs` の手組みの CFB は、`cfb` クレートの検証に通るよう、ヘッダーの mini stream cutoff（4096）と、ディレクトリのエントリの種別・兄弟・子のリンクを書くようにした。エラーを確かめる 2 本は、新しい実装のエラー文言（`failed to fill whole buffer`・`DIFAT chain includes duplicate sector index 0`）で照合する。どちらも、欠陥を取り除いたフィクスチャでは落ちることを確かめた。`searcher.rs` のタイムアウト 0 でパニックしたファイルのテストは、パニック源だった切り詰めた .xls が 0.39 でエラーになったので、`cfg(test)` の注入口（`PANIC_INJECTION_FILE_NAME`）に替えた。
+
+**影響:** .xls の鎖の循環と Dimensions による確保は直った。全シートを密な配列で持つ経路は、シートの値・数式の範囲ごとに 1 億セルの上限つきで残る（`ARCHITECTURE.md`「外部依存クレート一覧」の calamine の行、`docs/KNOWN_LIMITATIONS.md`）。
+
+---
+
 ## 2026-12-07 途中で壊れた XML の結合テストと、利用者向けの説明を足した
 
 直前の「途中で壊れた XML を、黙って打ち切らず、警告またはエラーで知らせるようにした」（`ARCHITECTURE.md` DP-XML-9）の残りの作業。本番コードは変えていない。
@@ -78,6 +90,16 @@
 **未検証:** 移行後に足したテスト（ODF の 2 件の強化版、状態リセットを見る `xlsx_xml.rs` の 5 件、空要素の `zip_util.rs` の 1 件）は、旧実装で実行していない。旧コードと新コードのロジックが同一であることは、コードの読解で確認した。
 
 **影響:** 検索結果は変わらない。`&amp;` が落ちる件と、XML の打ち切りが通知されない件は残っており、別の変更で扱う。
+
+---
+
+## 2026-12-03 deny.toml から ttf-parser の ignore を外した
+
+**設定:** `deny.toml` の `[advisories] ignore` から RUSTSEC-2026-0192（ttf-parser の unmaintained）を外した。cargo-deny 0.22.0（2026-11-19）で `advisories.unmaintained` の既定が `all` から `workspace` に変わり、ワークスペースの直接依存でない ttf-parser（pdf_oxide 経由）は検査されなくなった。検査されない advisory は ignore にも一致しないので、CI の deny ジョブに `advisory-not-detected` の警告が出ていた。CI は `cargo-deny-action@v2` の浮動タグで新しい cargo-deny を使うため、こちらの変更なしに挙動が変わった。直接依存の chrono（RUSTSEC-2026-0543）は引き続き検査されるので、その ignore は残した。
+
+**確認済み:** 既定値の変更と、スコープ外の advisory が ignore の一致を記録する前に飛ばされることは、cargo-deny 0.22.0 のソース（`src/advisories/cfg.rs`・`src/advisories.rs`）と CHANGELOG（PR#924）で確かめた。変更後の `cargo deny --all-features --workspace check advisories` で `advisory-not-detected` が出ないこと。
+
+**影響:** 推移依存が新たに unmaintained になっても、CI は検知しない。
 
 ---
 

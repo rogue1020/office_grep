@@ -1036,6 +1036,12 @@ fn compute_matched_terms(
         .collect()
 }
 
+/// テスト専用: この名前のファイルを `search_file` に渡すとパニックする。パニックを
+/// スキップに留める経路（`search_file_with_timeout`）を、外部クレートのバグに頼らず
+/// end-to-end で試すための注入口。`cfg(test)` なのでリリースビルドには入らない。
+#[cfg(test)]
+const PANIC_INJECTION_FILE_NAME: &str = "__office_grep_inject_panic__.txt";
+
 /// 1ファイルを拡張子で振り分けて検索する。
 /// 成功時は Ok((results, warnings))、スキップ/エラー時は Err(FileSearchError) を返す。
 /// warnings はヒットの有無にかかわらずスキップ一覧に載せる警告（PDF の読めなかったページなど）。
@@ -1047,6 +1053,14 @@ fn search_file(
     file_not_contains: Option<&OwnedPatternSet>,
     terms: &[TermPattern],
 ) -> Result<(Vec<MatchResult>, Vec<String>), FileSearchError> {
+    #[cfg(test)]
+    if file_path
+        .file_name()
+        .is_some_and(|name| name == PANIC_INJECTION_FILE_NAME)
+    {
+        panic!("テスト用の意図的な panic");
+    }
+
     let ext = crate::parser_registry::ext_key(file_path);
 
     let (mut results, warnings) = crate::parser_registry::dispatch_with_warnings(
@@ -1901,25 +1915,18 @@ mod tests {
 
     /// タイムアウト 0 でも、パニックするファイルはスキップ一覧に載り、
     /// 他のファイルの検索は続いて Done まで届く。
-    /// 切り詰めた `.xls` は calamine 0.38 でパニックする（上流の issue #764）。上流で直ると
-    /// 理由の検証で失敗するので、そのときは別のパニック源に差し替える。そうしないと
-    /// タイムアウト 0 の経路のパニックを守るテストが無くなる。
+    /// パニック源は `search_file` のテスト専用の注入口（`PANIC_INJECTION_FILE_NAME`）。
+    /// 以前は切り詰めた `.xls` で calamine 0.38 をパニックさせていたが、0.39 で直った。
+    /// 外部クレートのバグに頼ると上流の修正でテストが役目を失うので、注入口に替えた。
     #[test]
     fn search_without_timeout_skips_panicking_file_and_finishes() {
         let dir = tempfile::tempdir().unwrap();
-        let sample = std::fs::read(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/test_sample.xls"
-        ))
-        .unwrap();
-        let broken = dir.path().join("broken.xls");
-        std::fs::write(&broken, &sample[..4101]).unwrap();
+        std::fs::write(dir.path().join(PANIC_INJECTION_FILE_NAME), "語句\n").unwrap();
         std::fs::write(dir.path().join("other.txt"), "語句\n").unwrap();
 
         let criteria = SearchCriteria {
             folder_path: dir.path().to_path_buf(),
             search_pattern: "語句".to_string(),
-            target_excel: true,
             target_text: true,
             search_timeout_secs: 0,
             ..Default::default()
@@ -1941,7 +1948,7 @@ mod tests {
         assert_eq!(
             skipped,
             [(
-                "broken.xls".to_string(),
+                PANIC_INJECTION_FILE_NAME.to_string(),
                 "このファイルの処理中に異常終了しました".to_string()
             )]
         );

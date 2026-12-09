@@ -240,6 +240,7 @@ mod tests {
         bytes[32..34].copy_from_slice(&6u16.to_le_bytes()); // ミニセクタ 64 バイト
         bytes[44..48].copy_from_slice(&1u32.to_le_bytes()); // FAT のセクタ数
         bytes[48..52].copy_from_slice(&1u32.to_le_bytes()); // ディレクトリの開始セクタ
+        bytes[56..60].copy_from_slice(&4096u32.to_le_bytes()); // ミニストリームの上限（規定値）
         bytes[60..64].copy_from_slice(&ENDOFCHAIN.to_le_bytes()); // ミニ FAT なし
         bytes[68..72].copy_from_slice(&ENDOFCHAIN.to_le_bytes()); // DIFAT の続きなし
         bytes[76..80].copy_from_slice(&0u32.to_le_bytes()); // DIFAT[0] = FAT はセクタ 0
@@ -264,10 +265,15 @@ mod tests {
             ..Default::default()
         };
         let pattern = build_pattern("x", false, false, false).unwrap();
-        // エラーの種類まで見る（バイト列の組み立てを誤って手前で弾かれても通らないように）。
+        // エラーの種類まで見る（ヘッダーの組み立てを誤って手前の検証で弾かれても通らないように）。
+        // ただしこの文言は std の UnexpectedEof に共通なので、どこで読み切れなかったかまでは
+        // 区別しない。このフィクスチャで短いのはディレクトリ（100 バイト）だけにしてある。
         let err = super::search_xls_file(&path, &criteria, &pattern)
             .expect_err("途切れたディレクトリはエラーになる");
-        assert!(err.contains("Empty Root"), "想定外のエラー: {err}");
+        assert!(
+            err.contains("failed to fill whole buffer"),
+            "想定外のエラー: {err}"
+        );
     }
 
     /// CFB のヘッダー（512 バイト）。セクタは 512 バイトで、FAT は 1 セクタ。
@@ -280,6 +286,7 @@ mod tests {
         bytes[32..34].copy_from_slice(&6u16.to_le_bytes()); // ミニセクタ 64 バイト
         bytes[44..48].copy_from_slice(&1u32.to_le_bytes()); // FAT のセクタ数
         bytes[48..52].copy_from_slice(&dir_start.to_le_bytes());
+        bytes[56..60].copy_from_slice(&4096u32.to_le_bytes()); // ミニストリームの上限（規定値）
         bytes[60..64].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes()); // ミニ FAT なし
         bytes[68..72].copy_from_slice(&difat_start.to_le_bytes());
         for slot in bytes[76..512].chunks_mut(4) {
@@ -334,11 +341,23 @@ mod tests {
         const FATSECT: u32 = 0xFFFF_FFFD;
         const FREESECT: u32 = 0xFFFF_FFFF;
 
-        // calamine が読む欄（名前・開始セクタ・長さ）だけを書く。
-        let directory_entry = |name: &str, start: u32, len: u32| {
+        const NOSTREAM: u32 = 0xFFFF_FFFF;
+        const ROOT_STORAGE: u8 = 5;
+        const STREAM: u8 = 2;
+
+        // calamine 0.39 が使う cfb クレートは、エントリの種別と兄弟・子のリンクも検証する。
+        // ルートの子が唯一のストリーム（エントリ 1）で、兄弟は無い。
+        let directory_entry = |name: &str, object_type: u8, child: u32, start: u32, len: u32| {
             let mut entry = vec![0u8; 128];
-            let utf16: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let mut utf16: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            utf16.extend_from_slice(&[0, 0]); // 終端の NUL も名前の長さに含める
             entry[..utf16.len()].copy_from_slice(&utf16);
+            entry[64..66].copy_from_slice(&u16::try_from(utf16.len()).unwrap().to_le_bytes());
+            entry[66] = object_type;
+            entry[67] = 1; // 黒
+            entry[68..72].copy_from_slice(&NOSTREAM.to_le_bytes()); // 左の兄弟
+            entry[72..76].copy_from_slice(&NOSTREAM.to_le_bytes()); // 右の兄弟
+            entry[76..80].copy_from_slice(&child.to_le_bytes());
             entry[116..120].copy_from_slice(&start.to_le_bytes());
             entry[120..124].copy_from_slice(&len.to_le_bytes());
             entry
@@ -354,9 +373,17 @@ mod tests {
         fat.resize(128, FREESECT);
         bytes.extend(fat.iter().flat_map(|entry| entry.to_le_bytes()));
         // セクタ 1: ディレクトリ
-        bytes.extend(directory_entry("Root Entry", ENDOFCHAIN, 0));
+        bytes.extend(directory_entry(
+            "Root Entry",
+            ROOT_STORAGE,
+            1,
+            ENDOFCHAIN,
+            0,
+        ));
         bytes.extend(directory_entry(
             stream_name,
+            STREAM,
+            NOSTREAM,
             2,
             u32::try_from(stream.len()).unwrap(),
         ));
@@ -428,9 +455,9 @@ mod tests {
         let pattern = build_pattern("x", false, false, false).unwrap();
         let err = super::search_xls_file(&path, &criteria, &pattern)
             .expect_err("循環する DIFAT はエラーになる");
-        // セクタ 0 はファイルの中にあるので、これは範囲外の読み取りではなく鎖の長さの上限で出る。
+        // 範囲外の読み取りや鎖の長さの上限ではなく、循環そのものとして検出される。
         assert!(
-            err.contains("Sector 0 points past end of file"),
+            err.contains("DIFAT chain includes duplicate sector index 0"),
             "想定外のエラー: {err}"
         );
     }
