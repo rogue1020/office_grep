@@ -344,11 +344,13 @@ fn enumerate_target_files(
         });
     }
 
-    // S-7: グロブフィルタの長さ上限
-    if criteria.filename_filter.len() > 200
-        || criteria.exclude_filter.len() > 200
-        || criteria.exclude_folder_pattern.len() > 200
-        || criteria.file_not_contains.len() > 200
+    // S-7: グロブフィルタの長さ上限。バイト数ではなく文字数で数える
+    // （仕様とメッセージが「文字」。バイト数だと日本語 67 文字で止まっていた）
+    let too_long = |s: &str| s.chars().count() > 200;
+    if too_long(&criteria.filename_filter)
+        || too_long(&criteria.exclude_filter)
+        || too_long(&criteria.exclude_folder_pattern)
+        || too_long(&criteria.file_not_contains)
     {
         let _ = sender.send(SearchMsg::Error(
             "フィルタパターンが長すぎます（最大 200 文字）".to_string(),
@@ -1884,21 +1886,28 @@ mod tests {
             }),
             ("file_not_contains", |c, v| c.file_not_contains = v),
         ];
-        for (field, set) in setters {
-            let mut criteria = text_criteria(dir.path());
-            set(&mut criteria, "a".repeat(200));
-            let (files, msgs) = run_enumerate(&criteria);
-            assert!(files.is_some(), "{field}: 200 文字は通る");
-            assert!(msgs.errors.is_empty(), "{field}: 200 文字でエラーは出ない");
+        // 上限はバイト数ではなく文字数（docs/SECURITY.md S-7、メッセージも「文字」）。
+        // 「あ」は UTF-8 で 3 バイトなので、200 文字（600 バイト）が通ることで文字数で数えていると分かる
+        for unit in ["a", "あ"] {
+            for (field, set) in setters {
+                let mut criteria = text_criteria(dir.path());
+                set(&mut criteria, unit.repeat(200));
+                let (files, msgs) = run_enumerate(&criteria);
+                assert!(files.is_some(), "{field}/{unit}: 200 文字は通る");
+                assert!(
+                    msgs.errors.is_empty(),
+                    "{field}/{unit}: 200 文字でエラーは出ない"
+                );
 
-            set(&mut criteria, "a".repeat(201));
-            let (files, msgs) = run_enumerate(&criteria);
-            assert!(files.is_none(), "{field}: 201 文字は止まる");
-            assert_eq!(
-                msgs.errors,
-                ["フィルタパターンが長すぎます（最大 200 文字）"],
-                "{field}"
-            );
+                set(&mut criteria, unit.repeat(201));
+                let (files, msgs) = run_enumerate(&criteria);
+                assert!(files.is_none(), "{field}/{unit}: 201 文字は止まる");
+                assert_eq!(
+                    msgs.errors,
+                    ["フィルタパターンが長すぎます（最大 200 文字）"],
+                    "{field}/{unit}"
+                );
+            }
         }
     }
 

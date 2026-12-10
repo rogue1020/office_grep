@@ -10,7 +10,7 @@
 | S-4 | `matcher.rs: build_pattern()` / `build_combined_pattern()` | ReDoS 対策: パターン長 1000文字（パターン 1 本ごと）・DFA サイズ 10MB 上限（`file_not_contains` は結合後の 1 本にも適用） |
 | S-5 | `xlsx.rs` / `docx.rs` / `pptx.rs`: rels 解決 | 各形式の期待ディレクトリ（`xl/` / `word/` / `ppt/`）外へのパスを拒否（rels 経由の任意パス読み取り防止） |
 | S-6 | `searcher.rs: files.retain()` | ファイルサイズ上限（OS メタデータで判定し、本体は読まない。上限超過の未知拡張子ファイルに限り、対象外の理由を決めるため先頭 512 バイトだけ読む: `ARCHITECTURE.md` DP-PARSER-12） |
-| S-7 | `searcher.rs: glob フィルタ` | パターン長 200文字上限、無効パターンはエラー通知して続行 |
+| S-7 | `searcher.rs: glob フィルタ` | パターン長 200文字上限（バイト数ではなく文字数で数える）、無効パターンはエラー通知して続行 |
 | S-8 | `office_opener.rs` | AV誤検知リスク: `process::Command` で excel.exe/POWERPNT.EXE を直接起動（シェル経由でない）+ HKLM レジストリ読み取り専用アクセス。`windows` クレートはコメントアウトで回避済み |
 | S-9 | `app.rs: start_search()` | UNC パス拒否: `\\server\share` および `//server/share` 形式を検索開始前に拒否。先頭 2 文字が `\` か `/` であれば、`\/server/share` のような区切りの混在も拒否する（SMB 認証によるNTLMハッシュ漏洩防止） |
 | S-10 | `app.rs: apply_session()` | JSON ロード後に `max_search_threads` を CPU 数上限でクランプ（過大値による rayon プール枯渇防止） |
