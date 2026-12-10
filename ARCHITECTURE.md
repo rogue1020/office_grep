@@ -640,7 +640,7 @@ eframe::App::update() 毎フレーム
 - **`file_not_contains` の第2パス**: `search_file()` 内で主検索が非空のときのみ実行する。`;` 区切りの N パターンは `matcher::build_combined_pattern()` が `(?:pat1)|(?:pat2)|...` の形で 1 本の正規表現に結合し、`dispatch()` の再呼び出しは N によらず常に 1 回になる（旧実装はパターンごとに `dispatch()` を再呼び出しし、N パターン指定時は主検索+最大N回のパース呼び出しが発生していた）。結合にあたっては次の制約が効く。
   - 各パターンは個別に `matcher::build_pattern()` で検証してから結合するため、無効な正規表現に対するエラーメッセージの帰属（どのパターンが原因かの粒度）は変わらない
   - パターン長上限（`docs/SECURITY.md` S-4、1000文字）は「パターン1本ごと」にのみ適用し、結合後の文字列には再適用しない（N パターンで人為的に超過させないため）
-  - DFAサイズ上限（`docs/SECURITY.md` S-4）は結合前の各パターンに加えて「結合後の1本」に対しても適用される（個々のパターンが上限内でも、合計すると上限超過でエラーになりうる）
+  - コンパイル後サイズ上限（`docs/SECURITY.md` S-4）は結合前の各パターンに加えて「結合後の1本」に対しても適用される（個々のパターンが上限内でも、合計すると上限超過でエラーになりうる）
   - 結合が起きるのは `use_regex=false` のときだけ（`use_regex=true` は `;` で分割せず常に1語。DP-SEARCH-1）。`use_regex=false` の各語は `regex::escape` 済みでキャプチャグループを持たないため、結合による名前重複は起きない
 
   `exclude_pattern`（行レベル除外）は結合の対象外で独立して動作し、`exclude_pattern` でフィルター済みの行も第2パスの判定対象に含まれる（第2パスは生の `dispatch()` 結果を使う）。PDF は主検索・第2パスとも `parser_registry::PatternSet`（`general` + `pdf`）経由で渡され、`pdf_fuzzy_whitespace` 有効時は `pdf` 側に `matcher::build_combined_fuzzy_pdf_pattern()` の結果が乗る（DP-PDF-5 対応、詳細は同 DP 参照）。

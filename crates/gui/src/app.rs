@@ -467,7 +467,7 @@ impl AppState {
         let actual_pattern = self.form.search_pattern.clone(); // 生入力をそのまま格納（前後スペースも保持）
         // A2（複数キーワード一括検索）: 語ごとに個別検証する（非正規表現モードは
         // `;` 区切りの語ごと、正規表現モードは入力全体が1語。DP-SEARCH-1）。
-        // 語ごとの構文エラーはここで拾う。結合後にしか分からない DFA サイズ上限
+        // 語ごとの構文エラーはここで拾う。結合後にしか分からないコンパイル後サイズ上限
         // 〈`docs/SECURITY.md` S-4〉は検索側で報告する（`docs/KNOWN_LIMITATIONS.md` 参照）。
         let terms = office_grep::matcher::split_search_terms(&actual_pattern, self.form.use_regex);
         if terms.is_empty() {

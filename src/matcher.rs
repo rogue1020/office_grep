@@ -152,7 +152,9 @@ pub fn normalize_for_match(text: &str, ignore_width: bool) -> std::borrow::Cow<'
 
 /// パターン長バリデーション + 全角正規化を行い、処理済みパターン文字列を返す
 fn prepare_pattern(pattern: &str, ignore_width: bool) -> Result<String, regex::Error> {
-    if pattern.len() > 1000 {
+    // S-4: バイト数ではなく文字数で数える（仕様とメッセージが「文字」。バイト数だと日本語
+    // 334 文字で止まっていた）。コンパイル後の肥大化は compile_regex の size_limit で止める
+    if pattern.chars().count() > 1000 {
         return Err(regex::Error::Syntax(
             "パターンが長すぎます（最大 1000 文字）".into(),
         ));
@@ -168,7 +170,7 @@ fn prepare_pattern(pattern: &str, ignore_width: bool) -> Result<String, regex::E
 fn compile_regex(pat: &str, case_sensitive: bool) -> Result<Regex, regex::Error> {
     RegexBuilder::new(pat)
         .case_insensitive(!case_sensitive)
-        .size_limit(10 * 1024 * 1024) // コンパイル後 DFA 最大 10 MB
+        .size_limit(10 * 1024 * 1024) // コンパイル後の正規表現の大きさ最大 10 MB（DFA のキャッシュの上限ではない）
         .build()
 }
 
@@ -269,7 +271,7 @@ fn split_and_normalize_terms(raw: &str) -> Vec<String> {
 /// 同じ正規化（NFKC）・エスケープ・フラグ（`case_sensitive`）で個別に検証してから
 /// （エラー文言の帰属を保つため）、検証済みの `Regex::as_str()`（正規化・エスケープ後の
 /// 文字列。ビルダーのフラグでは書き換わらない）を `(?:pat1)|(?:pat2)|...` の形で
-/// 結合し、`compile_regex` の DFA サイズ上限（S-4）を結合後の 1 本に対して適用する。
+/// 結合し、`compile_regex` のコンパイル後サイズ上限（S-4）を結合後の 1 本に対して適用する。
 /// 個別バリデーション時のパターン長上限（1000文字/パターン）は結合前に既に
 /// 適用済みなので、結合文字列を再度 `prepare_pattern` に通してはならない
 /// （N パターンで人為的に上限超過するのを防ぐ）。
@@ -327,7 +329,7 @@ where
         let compiled = build_part(pat)?;
         parts.push(format!("(?:{})", compiled.as_str()));
     }
-    // 結合後の1本に対して DFA サイズ上限（S-4）を適用する。
+    // 結合後の1本に対してコンパイル後サイズ上限（S-4）を適用する。
     // parts は既に個別検証済みの文字列なので prepare_pattern（1000文字/パターン上限）
     // には再度通さない（N パターンで人為的に上限超過させないため）。
     compile_regex(&parts.join("|"), case_sensitive)
@@ -1328,13 +1330,31 @@ mod tests {
         assert_eq!(n.char_map, vec![0usize]);
     }
 
-    /// missed: src/matcher.rs:62 `pattern.len() > 1000` の `>`→`>=`。
+    /// 経緯: 当時の判定 `pattern.len() > 1000` の `>`→`>=` がミューテーション検査で missed だった
+    /// （現在の判定は `prepare_pattern` の `pattern.chars().count() > 1000`）。
     /// 既存の境界テストは 1001 文字（エラー）のみで、ちょうど 1000 文字が
     /// 許容されることを見ていなかった。
     #[test]
     fn build_pattern_boundary_1000_chars_is_ok() {
         let pattern = "a".repeat(1000);
         assert!(build_pattern(&pattern, true, true, false).is_ok());
+    }
+
+    /// S-4 のパターン長はバイト数ではなく文字数で数える（docs/SECURITY.md S-4、メッセージも「文字」）。
+    /// 「あ」は UTF-8 で 3 バイトなので、1000 文字（3000 バイト）が通ることで文字数で数えていると分かる。
+    /// 正規表現のコンパイル後の肥大化は、別に `size_limit`（10 MB）で止める。
+    #[test]
+    fn build_pattern_length_limit_counts_chars_not_bytes() {
+        for ignore_width in [false, true] {
+            assert!(
+                build_pattern(&"あ".repeat(1000), true, true, ignore_width).is_ok(),
+                "ignore_width={ignore_width}: 1000 文字は通る"
+            );
+            assert!(
+                build_pattern(&"あ".repeat(1001), true, true, ignore_width).is_err(),
+                "ignore_width={ignore_width}: 1001 文字は弾く"
+            );
+        }
     }
 
     /// missed: src/matcher.rs:78 `10 * 1024 * 1024` の2箇所の `*`→`+`。
