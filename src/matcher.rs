@@ -371,6 +371,20 @@ pub const MATCH_CONTEXT_CHARS: usize = 40;
 /// 上限を超える場合は中央を省略し、両端を残して何にマッチしたか分かるようにする。
 pub const MATCH_DISPLAY_MAX_CHARS: usize = 120;
 
+/// 本文に生で入っている `\x01`/`\x02` を U+FFFD に置き換える。
+///
+/// 抽出テキスト（XML に生で書かれた制御文字、テキストファイルなど）にこの 2 文字があると、
+/// マッチの印（`\x01…\x02`）と区別できなくなる。1 文字を 1 文字に置き換えるので char
+/// インデックスは変わらない。含まないとき（ほぼ全部）は借用のまま返し、確保しない
+/// （DP-PARSER-7）。
+pub fn escape_marker_chars(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains(['\x01', '\x02']) {
+        std::borrow::Cow::Owned(text.replace(['\x01', '\x02'], "\u{FFFD}"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
 /// テキストがパターンにマッチするか確認し、マッチ箇所を \x01...\x02 で囲んで返す。
 /// マッチしない場合は None を返す。
 pub fn highlight_match(
@@ -390,6 +404,8 @@ pub fn highlight_match(
 /// 終わりまで広げる（`end_map`。抜粋と同じ挙動。DP-PARSER-15）。前の印に含まれる一致には
 /// 印を付けない。
 pub fn mark_all_matches(text: &str, pattern: &Regex, ignore_width: bool) -> String {
+    let escaped = escape_marker_chars(text);
+    let text: &str = &escaped;
     let normalized = if ignore_width {
         normalize_text_with_map(text)
     } else {
@@ -495,6 +511,9 @@ pub fn highlight_match_from(
     // ここは全パーサーのマッチ経路（xlsx のセル単位など）が通るホットパスなので、
     // 最頻の from_char == 0 では一切アロケートせず元スライスをそのまま使う。
     // それ以外もバイトオフセットで借用スライスを取り、文字列の再構築は行わない。
+    // （生の `\x01`/`\x02` を含むときだけ置き換えた複製を使う。含まなければ借用のまま）
+    let escaped = escape_marker_chars(text);
+    let text: &str = &escaped;
     let text = if from_char == 0 {
         text
     } else {
@@ -827,6 +846,66 @@ mod tests {
     fn highlight_match_does_not_mark_zero_width_matches_after_the_first() {
         let re = build_pattern("x*", true, true, false).unwrap();
         assert_eq!(highlight_match("ab", &re, false, 40).unwrap(), "\x01\x02ab");
+    }
+
+    // ─── 生の \x01/\x02 とマーカーの衝突（DP-PARSER-7） ───
+
+    #[test]
+    fn highlight_match_replaces_raw_x01_before_the_match_with_replacement_char() {
+        let re = build_pattern("b", false, true, false).unwrap();
+        assert_eq!(
+            highlight_match("a\x01b", &re, false, 40).unwrap(),
+            "a\u{FFFD}\x01b\x02"
+        );
+    }
+
+    #[test]
+    fn highlight_match_replaces_raw_x02_before_the_match_with_replacement_char() {
+        let re = build_pattern("b", false, true, false).unwrap();
+        assert_eq!(
+            highlight_match("a\x02b", &re, false, 40).unwrap(),
+            "a\u{FFFD}\x01b\x02"
+        );
+    }
+
+    #[test]
+    fn highlight_match_replaces_raw_markers_after_the_match_and_keeps_char_positions() {
+        let re = build_pattern("b", false, true, false).unwrap();
+        let m = highlight_match_from("xb\x01\x02y", &re, false, 40, 0).unwrap();
+        assert_eq!(m.highlighted, "x\x01b\x02\u{FFFD}\u{FFFD}y");
+        assert_eq!((m.start, m.end), (1, 2));
+    }
+
+    #[test]
+    fn highlight_match_from_replaces_raw_markers_with_nonzero_from_char() {
+        let re = build_pattern("b", false, true, false).unwrap();
+        let m = highlight_match_from("\x01a\x02b", &re, false, 40, 1).unwrap();
+        assert_eq!(m.highlighted, "...a\u{FFFD}\x01b\x02");
+        assert_eq!((m.start, m.end), (3, 4));
+    }
+
+    #[test]
+    fn highlight_match_replaces_raw_markers_with_ignore_width() {
+        let re = build_pattern("ガイド", false, false, true).unwrap();
+        assert_eq!(
+            highlight_match("\x01ｶﾞｲﾄﾞ\x02", &re, true, 40).unwrap(),
+            "\u{FFFD}\x01ｶﾞｲﾄﾞ\x02\u{FFFD}"
+        );
+    }
+
+    #[test]
+    fn mark_all_matches_replaces_raw_markers_in_the_text() {
+        let re = build_pattern("b", false, true, false).unwrap();
+        assert_eq!(
+            mark_all_matches("a\x01b\x02c", &re, false),
+            "a\u{FFFD}\x01b\x02\u{FFFD}c"
+        );
+        // マッチが無くても、生の制御文字は残さない
+        let none = build_pattern("zzz", false, true, false).unwrap();
+        assert_eq!(
+            mark_all_matches("a\x01b\x02", &none, false),
+            "a\u{FFFD}b\u{FFFD}"
+        );
     }
 
     // ─── mark_all_matches ───

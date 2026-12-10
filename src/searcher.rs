@@ -1056,6 +1056,19 @@ fn compute_matched_terms(
 #[cfg(test)]
 const PANIC_INJECTION_FILE_NAME: &str = "__office_grep_inject_panic__.txt";
 
+/// 印を持たない文字列欄の生の `\x01`/`\x02` を U+FFFD に置き換える（結果の出口。DP-PARSER-7）。
+///
+/// `highlighted` は `matcher::highlight_match*` の入口で処理済みなので触らない。`matched_terms` は
+/// ユーザーが入力した語、`file_path`/`file_name` はファイルシステム由来（Windows のファイル名に
+/// 制御文字は使えない）なので対象外。
+fn escape_marker_chars_in_result(r: &mut MatchResult) {
+    for field in [&mut r.sheet_or_section, &mut r.location, &mut r.full_value] {
+        if let std::borrow::Cow::Owned(escaped) = crate::matcher::escape_marker_chars(field) {
+            *field = escaped;
+        }
+    }
+}
+
 /// 1ファイルを拡張子で振り分けて検索する。
 /// 成功時は Ok((results, warnings))、スキップ/エラー時は Err(FileSearchError) を返す。
 /// warnings はヒットの有無にかかわらずスキップ一覧に載せる警告（PDF の読めなかったページなど）。
@@ -1125,6 +1138,7 @@ fn search_file(
         r.file_name = relative.clone();
         r.matched_terms =
             compute_matched_terms(&r.full_value, terms, is_pdf, criteria.ignore_width());
+        escape_marker_chars_in_result(r);
     }
 
     Ok((results, warnings))
@@ -1685,6 +1699,314 @@ mod tests {
             vec![dir.path().join("keep").join("b.txt")],
             "有効なパターン（backup）は効き、keep だけが残る"
         );
+    }
+
+    // ─── enumerate_target_files の境界値（ミューテーション検査は lib テストだけで判定するので、
+    // tests/integration/ にある同種の検証とは別に、ここで直接呼んで固定する） ───
+
+    /// `enumerate_target_files` が送った通知を種別ごとにまとめたもの。
+    #[derive(Default)]
+    struct EnumMsgs {
+        errors: Vec<String>,
+        skipped: Vec<(String, String)>,
+        not_target: Vec<(String, String)>,
+    }
+
+    fn run_enumerate(criteria: &SearchCriteria) -> (Option<Vec<PathBuf>>, EnumMsgs) {
+        let (tx, rx) = mpsc::channel();
+        let files = enumerate_target_files(criteria, &tx);
+        drop(tx);
+        let mut msgs = EnumMsgs::default();
+        for m in rx.iter() {
+            match m {
+                SearchMsg::Error(e) => msgs.errors.push(e),
+                SearchMsg::Skipped(p, r) => msgs.skipped.push((p, r)),
+                SearchMsg::NotTarget(p, r) => msgs.not_target.push((p, r)),
+                _ => {}
+            }
+        }
+        (files, msgs)
+    }
+
+    /// パスの末尾のファイル名だけを（列挙順のまま）取り出す。
+    fn file_names(files: &[PathBuf]) -> Vec<String> {
+        files
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn text_criteria(dir: &Path) -> SearchCriteria {
+        SearchCriteria {
+            folder_path: dir.to_path_buf(),
+            search_pattern: "x".to_string(),
+            target_text: true,
+            include_subfolders: true,
+            ..Default::default()
+        }
+    }
+
+    /// S-6: 上限ちょうどのファイルは通し、1 バイト超えたものだけを「サイズ超過」にする。
+    /// `0` は無制限。
+    #[test]
+    fn enumerate_size_limit_includes_exactly_the_limit_and_skips_one_byte_over() {
+        const MB: usize = 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("small.txt"), "x").unwrap();
+        std::fs::write(dir.path().join("exact.txt"), vec![b'a'; MB]).unwrap();
+        std::fs::write(dir.path().join("over.txt"), vec![b'a'; MB + 1]).unwrap();
+
+        let mut criteria = text_criteria(dir.path());
+        criteria.max_file_size_mb = 1;
+        let (files, msgs) = run_enumerate(&criteria);
+        assert_eq!(file_names(&files.unwrap()), ["exact.txt", "small.txt"]);
+        assert_eq!(
+            msgs.skipped,
+            [("over.txt".to_string(), "サイズ超過 (1.0 MB)".to_string())]
+        );
+        assert!(msgs.not_target.is_empty());
+
+        // 0 = 無制限
+        criteria.max_file_size_mb = 0;
+        let (files, msgs) = run_enumerate(&criteria);
+        assert_eq!(
+            file_names(&files.unwrap()),
+            ["exact.txt", "over.txt", "small.txt"]
+        );
+        assert!(msgs.skipped.is_empty());
+    }
+
+    /// 上限超過のファイルの分類（DP-PARSER-12）: 先頭が NUL を含む「未知拡張子」だけが
+    /// 「バイナリ」として対象外になる。既知拡張子（`.txt`）は中身が何でも「サイズ超過」、
+    /// 未知拡張子でも中身がテキストなら「サイズ超過」。
+    #[test]
+    fn enumerate_oversize_is_not_target_only_for_unknown_extension_with_binary_head() {
+        const MB: usize = 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("known_nul.txt"), vec![0u8; MB + 1]).unwrap();
+        std::fs::write(dir.path().join("unknown_nul.zzz"), vec![0u8; MB + 1]).unwrap();
+        std::fs::write(dir.path().join("unknown_text.zzz"), vec![b'a'; MB + 1]).unwrap();
+
+        let mut criteria = text_criteria(dir.path());
+        criteria.max_file_size_mb = 1;
+        let (files, mut msgs) = run_enumerate(&criteria);
+        assert!(files.unwrap().is_empty());
+        msgs.skipped.sort();
+        assert_eq!(
+            msgs.skipped,
+            [
+                (
+                    "known_nul.txt".to_string(),
+                    "サイズ超過 (1.0 MB)".to_string()
+                ),
+                (
+                    "unknown_text.zzz".to_string(),
+                    "サイズ超過 (1.0 MB)".to_string()
+                ),
+            ]
+        );
+        assert_eq!(
+            msgs.not_target,
+            [(
+                "unknown_nul.zzz".to_string(),
+                crate::parser_registry::BINARY_CONTENT_REASON.to_string()
+            )]
+        );
+    }
+
+    /// 更新日時フィルタは「日付」で比べ、`modified_after` / `modified_before` の当日を含む。
+    /// どちらか片方だけの指定でも効く。
+    #[test]
+    fn enumerate_modified_filter_includes_boundary_days_and_works_with_one_side_only() {
+        use chrono::TimeZone;
+        let day = chrono::NaiveDate::from_ymd_opt(2024, 6, 10).unwrap();
+        let at = |d: chrono::NaiveDate, h: u32, m: u32, s: u32| -> std::time::SystemTime {
+            chrono::Local
+                .from_local_datetime(&d.and_hms_opt(h, m, s).unwrap())
+                .earliest()
+                .unwrap()
+                .into()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let stamps = [
+            ("prev_end.txt", at(day.pred_opt().unwrap(), 23, 59, 59)),
+            ("day_start.txt", at(day, 0, 0, 0)),
+            ("day_end.txt", at(day, 23, 59, 59)),
+            ("next_start.txt", at(day.succ_opt().unwrap(), 0, 0, 0)),
+        ];
+        for (name, t) in stamps {
+            let p = dir.path().join(name);
+            std::fs::write(&p, "x").unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        }
+
+        let found = |after, before| {
+            let mut criteria = text_criteria(dir.path());
+            criteria.modified_after = after;
+            criteria.modified_before = before;
+            let mut names = file_names(&run_enumerate(&criteria).0.unwrap());
+            names.sort();
+            names
+        };
+        assert_eq!(
+            found(Some(day), None),
+            ["day_end.txt", "day_start.txt", "next_start.txt"]
+        );
+        assert_eq!(
+            found(None, Some(day)),
+            ["day_end.txt", "day_start.txt", "prev_end.txt"]
+        );
+        assert_eq!(
+            found(Some(day), Some(day)),
+            ["day_end.txt", "day_start.txt"]
+        );
+        assert_eq!(found(None, None).len(), 4);
+    }
+
+    /// S-7: グロブ系 4 欄の長さ上限は 200 文字ちょうどまで通り、201 文字で全体を止める。
+    /// 欄ごとに単独で確かめる（どれか 1 欄だけが超えても止まる）。
+    #[test]
+    fn enumerate_s7_glob_length_limit_is_200_chars_for_each_of_four_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+
+        type Setter = fn(&mut SearchCriteria, String);
+        let setters: [(&str, Setter); 4] = [
+            ("filename_filter", |c, v| c.filename_filter = v),
+            ("exclude_filter", |c, v| c.exclude_filter = v),
+            ("exclude_folder_pattern", |c, v| {
+                c.exclude_folder_pattern = v
+            }),
+            ("file_not_contains", |c, v| c.file_not_contains = v),
+        ];
+        for (field, set) in setters {
+            let mut criteria = text_criteria(dir.path());
+            set(&mut criteria, "a".repeat(200));
+            let (files, msgs) = run_enumerate(&criteria);
+            assert!(files.is_some(), "{field}: 200 文字は通る");
+            assert!(msgs.errors.is_empty(), "{field}: 200 文字でエラーは出ない");
+
+            set(&mut criteria, "a".repeat(201));
+            let (files, msgs) = run_enumerate(&criteria);
+            assert!(files.is_none(), "{field}: 201 文字は止まる");
+            assert_eq!(
+                msgs.errors,
+                ["フィルタパターンが長すぎます（最大 200 文字）"],
+                "{field}"
+            );
+        }
+    }
+
+    /// フォルダ除外: 検索ルート自体（深さ 0）は、名前がパターンに合っても除外しない。
+    /// 除外の対象はサブフォルダだけで、パターンに名前が合うファイルは除外しない。
+    #[test]
+    fn enumerate_exclude_folder_skips_matching_subfolders_but_not_root_or_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("skiproot");
+        std::fs::create_dir_all(root.join("skipdir")).unwrap();
+        std::fs::create_dir_all(root.join("keep")).unwrap();
+        std::fs::write(root.join("skip.txt"), "x").unwrap();
+        std::fs::write(root.join("skipdir").join("in.txt"), "x").unwrap();
+        std::fs::write(root.join("keep").join("ok.txt"), "x").unwrap();
+
+        let mut criteria = text_criteria(&root);
+        criteria.exclude_folder_pattern = "skip*".to_string();
+        let (files, msgs) = run_enumerate(&criteria);
+        assert_eq!(
+            files.unwrap(),
+            [root.join("keep").join("ok.txt"), root.join("skip.txt")]
+        );
+        assert!(msgs.errors.is_empty());
+    }
+
+    /// ファイル名フィルタ（`filename_filter`）と除外フィルタ（`exclude_filter`）は、
+    /// それぞれ単独でも効く。無効な除外パターンは通知し、有効なパターンでは除外を続ける。
+    #[test]
+    fn enumerate_filename_filters_work_alone_and_report_invalid_exclude_patterns() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a_keep.txt", "b_skip.txt", "c.txt"] {
+            std::fs::write(dir.path().join(name), "x").unwrap();
+        }
+        let found = |include: &str, exclude: &str| {
+            let mut criteria = text_criteria(dir.path());
+            criteria.filename_filter = include.to_string();
+            criteria.exclude_filter = exclude.to_string();
+            let (files, msgs) = run_enumerate(&criteria);
+            (file_names(&files.unwrap()), msgs.errors)
+        };
+        assert_eq!(found("", "").0, ["a_keep.txt", "b_skip.txt", "c.txt"]);
+        assert_eq!(found("*KEEP*", "").0, ["a_keep.txt"]);
+        assert_eq!(found("", "*SKIP*").0, ["a_keep.txt", "c.txt"]);
+        assert_eq!(found("*.txt", "*skip*").0, ["a_keep.txt", "c.txt"]);
+        let (names, errors) = found("", "[unclosed;*skip*");
+        assert_eq!(names, ["a_keep.txt", "c.txt"]);
+        assert_eq!(
+            errors,
+            ["除外フィルタに無効なパターンがあります: [unclosed"]
+        );
+    }
+
+    /// 本文に生の `\x01`/`\x02` があっても、UI へ届く結果で印として読まれるのは
+    /// `highlighted` の対になった 1 組だけにする（DP-PARSER-7）。印を持たない `full_value` は
+    /// 出口（`search_file`）で U+FFFD に置き換える。
+    #[test]
+    fn start_search_replaces_raw_marker_chars_in_results() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("raw.txt"), "a\x01b\x02c語句d\n").unwrap();
+
+        let criteria = SearchCriteria {
+            folder_path: dir.path().to_path_buf(),
+            search_pattern: "語句".to_string(),
+            target_text: true,
+            search_timeout_secs: 0,
+            ..Default::default()
+        };
+        let (tx, rx) = mpsc::channel();
+        start_search(criteria, tx, Arc::new(AtomicBool::new(false)));
+
+        let mut hits = Vec::new();
+        loop {
+            match rx.recv().expect("Done が届く前に検索スレッドが終了した") {
+                SearchMsg::Result(r) => hits.push(r),
+                SearchMsg::Done => break,
+                _ => {}
+            }
+        }
+        assert_eq!(hits.len(), 1);
+        let r = &hits[0];
+        assert_eq!(r.full_value, "a\u{FFFD}b\u{FFFD}c語句d");
+        assert_eq!(r.highlighted, "a\u{FFFD}b\u{FFFD}c\x01語句\x02d");
+        assert_eq!(r.highlighted.matches('\x01').count(), 1);
+        assert_eq!(r.highlighted.matches('\x02').count(), 1);
+    }
+
+    /// 出口の置き換えは、印を持たない文字列欄（`sheet_or_section`・`location`・`full_value`）
+    /// すべてに掛かる。印を持つ `highlighted` と、ユーザー入力由来の `matched_terms` には触れない。
+    #[test]
+    fn escape_marker_chars_in_result_covers_every_markerless_text_field() {
+        use crate::result::ItemType;
+
+        let mut r = MatchResult {
+            file_path: "C:\\p\\f.xlsx".to_string(),
+            file_name: "f.xlsx".to_string(),
+            sheet_or_section: "s\x01t\x02u".to_string(),
+            location: "l\x01m\x02n".to_string(),
+            item_type: ItemType::TextLine,
+            highlighted: "h\x01i\x02j".to_string(),
+            full_value: "v\x01w\x02x".to_string(),
+            matched_terms: vec!["t\x01".to_string()],
+        };
+        escape_marker_chars_in_result(&mut r);
+        assert_eq!(r.sheet_or_section, "s\u{FFFD}t\u{FFFD}u");
+        assert_eq!(r.location, "l\u{FFFD}m\u{FFFD}n");
+        assert_eq!(r.full_value, "v\u{FFFD}w\u{FFFD}x");
+        assert_eq!(r.highlighted, "h\x01i\x02j");
+        assert_eq!(r.matched_terms, vec!["t\x01".to_string()]);
     }
 
     /// 正規表現モードでは `;` で分割せず入力全体を1語として渡す。regex クレートが
