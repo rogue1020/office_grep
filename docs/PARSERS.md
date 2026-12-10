@@ -34,6 +34,8 @@
 - `.doc` / `.ppt` は COM 自動化未実装。意図的な対象外（理由: `docs/KNOWN_LIMITATIONS.md`）。
 - `.xls` は H&F・コメント・図形非対応（calamine が BIFF メタデータを公開していないため）。
 - docx・pptx・xlsx・ODF の XML が途中で壊れていたパートは、読めたところまでを検索し、警告にする。重要なパートが壊れたファイルは、ファイルごとスキップする（理由: `docs/KNOWN_LIMITATIONS.md`、仕組み: `ARCHITECTURE.md` DP-XML-9）。
+- docx に本文のパート（`word/document.xml`）が無いときは、ヘッダー・コメントなど他のパートを検索し、警告にする（`ARCHITECTURE.md` DP-PARSER-16）。
+- 本文・属性の数値文字参照（`&#12354;`）は文字に戻して検索する。未定義の実体参照と、制御文字を指す参照は書かれたままの形で残す。CDATA の中身も検索する（`ARCHITECTURE.md` DP-XML-10）。
 - PDF はテキストベースのみ（スキャン PDF の扱いは上表参照）。一部ページの抽出に失敗した場合は読み飛ばして残りを検索し、読み飛ばしたページ番号をスキップ一覧に出す。壊れ方によっては空のページとして扱われ通知されない（`docs/KNOWN_LIMITATIONS.md`、仕組み: `ARCHITECTURE.md` DP-PDF-4）。
 - xlsx の H&F は書式コードを除き、左・中央・右の区画ごとに照合する（仕組みと未検証の限界: `ARCHITECTURE.md` DP-XLSX-5）。
 - xlsx の数式・条件付き書式・名前付き範囲・入力規則検索は `include_formulas` オプションが ON のときのみ有効。`.xls` は非対応（calamine の制約）。条件付き書式・入力規則の場所列は `sqref` 形式（例: `A1:A10`）で表示される。

@@ -4,11 +4,31 @@ use std::io::Read;
 
 use crate::xml_util::{Truncated, XmlParseHandler, finish, run_xml_loop, run_xml_loop_with};
 
-/// quick-xml 0.39 では `&entity;` が `Event::GeneralRef` として分離される。
-/// 定義済みエンティティ名（`lt`, `gt`, `amp`, `quot`, `apos`）を解決して文字列を返す。
-/// 数値文字参照（`#65` 等）は未対応（通常オフィス XML には現れない）。
-pub(crate) fn resolve_ref(e: &BytesRef) -> Option<String> {
-    quick_xml::escape::resolve_predefined_entity(e).map(|s| s.to_owned())
+/// quick-xml 0.39 では `&entity;` / `&#NN;` が `Event::GeneralRef` として分離される。
+/// 本文に戻す文字列を返す。解決できない参照は黙って捨てず原文のまま返す
+/// （検索漏れと、結果に残るはずの語の消失を避けるため）。
+///
+/// - 定義済みエンティティ（`lt`, `gt`, `amp`, `quot`, `apos`）は対応する文字
+/// - 数値文字参照（`&#12354;` `&#x3042;`）は文字。ただし XML 1.0 で不正な C0 制御文字
+///   （U+0001〜U+001F のうち `\t` `\n` `\r` 以外）は、マッチマーカー `\x01` `\x02` と
+///   衝突するので文字に戻さず原文のまま返す。`&#0;` や桁あふれなど解決に失敗する参照も原文
+/// - 未定義の実体参照（`&foo;`）は原文
+pub(crate) fn resolve_ref(e: &BytesRef) -> String {
+    if e.is_char_ref() {
+        return match e.resolve_char_ref() {
+            Ok(Some(c)) if !is_forbidden_c0(c) => c.to_string(),
+            _ => format!("&{};", &**e),
+        };
+    }
+    match quick_xml::escape::resolve_predefined_entity(e) {
+        Some(s) => s.to_owned(),
+        None => format!("&{};", &**e),
+    }
+}
+
+/// XML 1.0 で不正な C0 制御文字（`\t` `\n` `\r` を除く U+0001〜U+001F）
+fn is_forbidden_c0(c: char) -> bool {
+    matches!(c, '\u{1}'..='\u{1f}') && !matches!(c, '\t' | '\n' | '\r')
 }
 
 /// S-2: ZIP エントリの最大展開サイズ（50 MB）

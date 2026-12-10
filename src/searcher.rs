@@ -200,13 +200,27 @@ fn enumerate_target_files(
         };
 
         // フォルダ除外パターンをビルド（exclude_filter と同じグロブ構文・大文字小文字同一視）
+        // 無効なパターンは黙って捨てず通知し、有効なパターンで続ける（`exclude_filter` と同じ）
+        let mut invalid_excl_folders: Vec<String> = Vec::new();
         let excl_folder_pats: Vec<glob::Pattern> = criteria
             .exclude_folder_pattern
             .split(';')
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
-            .filter_map(|p| glob::Pattern::new(&p.to_lowercase()).ok())
+            .filter_map(|p| match glob::Pattern::new(&p.to_lowercase()) {
+                Ok(pat) => Some(pat),
+                Err(_) => {
+                    invalid_excl_folders.push(p.to_string());
+                    None
+                }
+            })
             .collect();
+        if !invalid_excl_folders.is_empty() {
+            let _ = sender.send(SearchMsg::Error(format!(
+                "フォルダ除外に無効なパターンがあります: {}",
+                invalid_excl_folders.join(", ")
+            )));
+        }
 
         let mut found: Vec<PathBuf> = Vec::new();
         for entry in walker
@@ -1627,6 +1641,50 @@ mod tests {
         );
         assert_eq!(results[0].full_value, "x;y");
         assert_eq!(results[0].matched_terms, vec!["x;y"]);
+    }
+
+    /// フォルダ除外の無効なグロブは、黙って捨てずに Error で通知し、有効なパターンでは除外を続ける。
+    /// `enumerate_target_files` を直接呼ぶ（ミューテーション検査は lib テストだけで判定するので、
+    /// 同じ内容の結合テスト `exclude_folder_invalid_pattern_sends_error_and_keeps_valid_patterns`
+    /// だけでは、この分岐の変異が missed になる）。
+    #[test]
+    fn exclude_folder_invalid_pattern_is_reported_and_valid_pattern_still_excludes() {
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir(dir.path().join("backup")).unwrap();
+        std::fs::create_dir(dir.path().join("keep")).unwrap();
+        std::fs::write(dir.path().join("backup").join("a.txt"), "x").unwrap();
+        std::fs::write(dir.path().join("keep").join("b.txt"), "x").unwrap();
+
+        let criteria = SearchCriteria {
+            folder_path: dir.path().to_path_buf(),
+            search_pattern: "x".to_string(),
+            target_text: true,
+            include_subfolders: true,
+            exclude_folder_pattern: "[unclosed;backup".to_string(),
+            search_timeout_secs: 5,
+            ..Default::default()
+        };
+        let (tx, rx) = mpsc::channel();
+        let files = enumerate_target_files(&criteria, &tx).expect("列挙は続く");
+        drop(tx);
+        let errors: Vec<String> = rx
+            .iter()
+            .filter_map(|m| match m {
+                SearchMsg::Error(e) => Some(e),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            errors,
+            vec!["フォルダ除外に無効なパターンがあります: [unclosed".to_string()]
+        );
+        assert_eq!(
+            files,
+            vec![dir.path().join("keep").join("b.txt")],
+            "有効なパターン（backup）は効き、keep だけが残る"
+        );
     }
 
     /// 正規表現モードでは `;` で分割せず入力全体を1語として渡す。regex クレートが

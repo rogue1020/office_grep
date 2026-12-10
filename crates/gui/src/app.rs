@@ -151,6 +151,35 @@ struct FolderFilterKey {
     filter: String,
 }
 
+/// 詳細条件の入力欄の不正な値を、ステータスバーに出す警告にする。なければ `None`。
+///
+/// `build_criteria` は不正な値を既定値に倒す（セッション復元などで使う）ので、
+/// 検索開始時の入力検証はここで別に行う。トリムして空の欄は「制限なし・既定値」で許可する。
+fn advanced_value_error(form: &office_grep::session::FormState) -> Option<String> {
+    use office_grep::app_logic::parse_naive_date;
+    for value in [&form.modified_after_str, &form.modified_before_str] {
+        let v = value.trim();
+        if !v.is_empty() && parse_naive_date(v).is_none() {
+            return Some(format!(
+                "⚠ 更新日時は YYYY-MM-DD の形式で入力してください（入力: {v}）"
+            ));
+        }
+    }
+    let v = form.max_file_size_mb_str.trim();
+    if !v.is_empty() && v.parse::<u64>().is_err() {
+        return Some(format!(
+            "⚠ サイズ上限は 0 以上の整数（MB）で入力してください（入力: {v}）"
+        ));
+    }
+    let v = form.search_timeout_str.trim();
+    if !v.is_empty() && v.parse::<u64>().is_err() {
+        return Some(format!(
+            "⚠ タイムアウトは 0 以上の整数（秒）で入力してください（入力: {v}）"
+        ));
+    }
+    None
+}
+
 /// 既定の「開く」処理（OS の関連付け）。失敗は無視する。
 fn default_open_path(p: &std::path::Path) {
     let _ = open::that(p.as_os_str());
@@ -461,6 +490,13 @@ impl AppState {
             }
         }
         self.regex_error = None;
+
+        // 詳細条件の不正な値は、黙って既定値（制限なし・50 MB・60 秒）に倒さず
+        // 検索を始めずに知らせる。空（トリム後）は「制限なし・既定値」として許可する。
+        if let Some(message) = advanced_value_error(&self.form) {
+            self.search.status_message = message;
+            return;
+        }
 
         let actual_exclude = self.form.exclude_pattern.trim().to_string(); // 生入力をそのまま格納
 
@@ -1523,6 +1559,77 @@ mod tests {
         s.start_search();
         assert_eq!(s.input_error, None);
         s.search.cancel();
+    }
+
+    /// 検索が始められる最小のフォーム（`dir` は呼び出し側が保持する）
+    fn startable_state(dir: &tempfile::TempDir) -> AppState {
+        let mut s = AppState::default();
+        s.form.folder_path = dir.path().to_string_lossy().into_owned();
+        s.form.search_pattern = "x".into();
+        s
+    }
+
+    #[test]
+    fn start_search_rejects_an_invalid_advanced_value_instead_of_using_the_default() {
+        type Setter = fn(&mut AppState);
+        let cases: [(&str, Setter, &str); 4] = [
+            (
+                "modified_after",
+                |s| s.form.modified_after_str = "2026/01/01".into(),
+                "⚠ 更新日時は YYYY-MM-DD の形式で入力してください（入力: 2026/01/01）",
+            ),
+            (
+                "modified_before",
+                |s| s.form.modified_before_str = "not-a-date".into(),
+                "⚠ 更新日時は YYYY-MM-DD の形式で入力してください（入力: not-a-date）",
+            ),
+            (
+                "max_file_size_mb",
+                |s| s.form.max_file_size_mb_str = "abc".into(),
+                "⚠ サイズ上限は 0 以上の整数（MB）で入力してください（入力: abc）",
+            ),
+            (
+                "search_timeout",
+                |s| s.form.search_timeout_str = "-5".into(),
+                "⚠ タイムアウトは 0 以上の整数（秒）で入力してください（入力: -5）",
+            ),
+        ];
+        for (label, set, message) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let mut s = startable_state(&dir);
+            set(&mut s);
+            s.start_search();
+            assert!(!s.search.is_running(), "{label}: 検索が始まらないこと");
+            assert_eq!(s.search.status_message, message, "{label}");
+        }
+    }
+
+    #[test]
+    fn start_search_accepts_empty_and_valid_advanced_values() {
+        type Setter = fn(&mut AppState);
+        let cases: [(&str, Setter); 3] = [
+            ("empty (default)", |_| {}),
+            ("blank", |s| {
+                s.form.modified_after_str = "  ".into();
+                s.form.modified_before_str = "".into();
+                s.form.max_file_size_mb_str = " ".into();
+                s.form.search_timeout_str = "".into();
+            }),
+            ("valid", |s| {
+                s.form.modified_after_str = "2026-01-01".into();
+                s.form.modified_before_str = " 2026-12-31 ".into();
+                s.form.max_file_size_mb_str = "50".into();
+                s.form.search_timeout_str = "0".into();
+            }),
+        ];
+        for (label, set) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let mut s = startable_state(&dir);
+            set(&mut s);
+            s.start_search();
+            assert!(s.search.is_running(), "{label}: 検索が始まること");
+            s.search.cancel();
+        }
     }
 
     #[test]

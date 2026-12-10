@@ -851,6 +851,33 @@ fn exclude_folder_empty_pattern_skips_nothing() {
     );
 }
 
+/// 無効なグロブは黙って捨てず `SearchMsg::Error` で通知し、有効なパターンで検索を続ける
+/// （`exclude_filter_invalid_pattern_sends_error_and_completes` と同じ形）
+#[test]
+fn exclude_folder_invalid_pattern_sends_error_and_keeps_valid_patterns() {
+    let dir = tempfile::tempdir().unwrap();
+    make_nested_txt(&dir, "backup", "old.txt", "keyword_in_backup");
+    make_named_txt(&dir, "root.txt", "keyword_in_root");
+    let (results, errors) = run_search_collect_errors(dir.path().to_path_buf(), |c| {
+        c.search_pattern = "keyword".to_string();
+        c.include_subfolders = true;
+        c.exclude_folder_pattern = "[unclosed;backup".to_string();
+    });
+    assert!(
+        errors
+            .iter()
+            .any(|e| e == "フォルダ除外に無効なパターンがあります: [unclosed"),
+        "無効パターンのエラーが通知されること: {:?}",
+        errors
+    );
+    assert_eq!(
+        results.len(),
+        1,
+        "有効なパターン（backup）は効き、検索は最後まで進むこと: {:?}",
+        results
+    );
+}
+
 // ─── 更新日時フィルタ ───────────────────────────────────────────────
 
 /// ファイルの更新日時を過去に設定するヘルパー

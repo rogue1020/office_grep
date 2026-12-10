@@ -520,6 +520,15 @@ pub fn search_docx_file_with_warnings(
     }
 
     // --- 本文 ---
+    // `PartFailures::read` は不在を記録しない。本文が無いまま黙って 0 件にならないよう、
+    // ここで警告にする（読み取りの失敗は `read` が記録するので二重にしない）。
+    // ヘッダー・コメントなど他のパートの検索は続ける（DP-PARSER-16）。
+    if !names_set.contains("word/document.xml") {
+        failures.record(
+            "word/document.xml",
+            "本文のパート（word/document.xml）がありません".to_string(),
+        );
+    }
     if let Some(doc_xml) = failures.read(&mut zf, "word/document.xml") {
         for (i, para) in failures
             .absorb("word/document.xml", extract_paragraphs(&doc_xml, filter))

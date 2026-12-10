@@ -234,7 +234,7 @@ UI フォーム入力・表示制御・ファイル保存通知のみを保持�
 | `form` | `FormState` | 検索フォームの全入力値（永続化可能なスナップショット）。詳細は `session.rs` 参照 |
 | `drilldown_files` | `Vec<PathBuf>` | ドリルダウン対象ファイルリスト（空=通常検索）。結果ツールバーの「この N ファイルで再検索」が `cached_drilldown_files` から設定し、その場で再検索する（`start_drilldown_search`） |
 | `regex_error` | `Option<String>` | 正規表現のコンパイルエラー文言（`input_panel::regex_error_band` が表示） |
-| `input_error` | `Option<InputErrorField>` | 検索開始の検証で弾かれた欄（`Folder` / `Pattern`）。該当欄の枠を警告色にする。その欄を編集するか検索が始まるとクリア |
+| `input_error` | `Option<InputErrorField>` | 検索開始の検証で弾かれた欄（`Folder` / `Pattern`）。該当欄の枠を警告色にする。その欄を編集するか検索が始まるとクリア。詳細条件（更新日時・サイズ上限・タイムアウト）の不正な値も検索開始時に弾くが、枠は付けず `status_message` だけで知らせる（`advanced_value_error`。`build_criteria` は不正な値を既定値に倒すので、その前で止める） |
 | `view_mode` | `ViewMode` | 結果の表示形式の希望（`Grouped` が既定 / `List`）。実際に描く表示は `results_view::effective_view`（DP-SORT-10） |
 | `selected` | `Option<usize>` | 選択中のヒット（`results` のインデックス）。絞り込み・折りたたみで見えなくなっても保持し、新しい検索でクリア（DP-UI-6） |
 | `collapsed` / `collapsed_rev` | `HashSet<String>` / `u64` | 折りたたんだグループの `file_path`、およびその変更のたびに増やす版番号（第3段キャッシュのキー）。ランタイムのみ・新しい検索でクリア |
@@ -1237,7 +1237,7 @@ ods は `<text:p>` の表示文字列を読むため、この項目の対象外�
 **結論**: XML 処理の共通部品は `xml_util.rs` に集約する。**OOXML 共通のものを `excel/xlsx_xml.rs` に置かない**。
 **壊れ方**: OOXML 共通のヘルパーを `excel/xlsx_xml.rs` に置くと、`word/ → excel/` と `powerpoint/ → excel/` という依存グラフに無い辺が実装側にだけ生まれる（実際に発生していた）。
 
-ST_OnOff 属性判定（`wml_is_on()` — `<w:strike>` / `<w:vanish>` 共通の ON/OFF 判定）/ DrawingML 取り消し線判定（`dml_is_strike()`）/ run-level テキスト収集（`WmlRunState` / `DmlRunState`）/ XML 初期化共通化（`make_xml_reader()`: `trim_text=false` を設定）/ テキストバッファ抽象化（`TextBuffer`: push/take/clear）/ 属性値デコード（`attr_str(value: &str)`）/ イベントループ共通化（`XmlParseHandler` trait + `run_xml_loop()` / `run_xml_loop_with()`（`trim_text` を指定する版）。既定実装の扱いは DP-XML-6、打ち切りの検知と戻り値は DP-XML-9 参照）/ 属性値収集（`collect_attr_values(xml, tag_names: &[&str], attr_name: &str)`: 指定したローカルタグ名のいずれかを持つ要素から属性値を集める汎用ヘルパー。xlsx テーブル名・スライサー名、3形式共通の図形代替テキスト、pptx セクション名の実装で共用）/ タグテキスト収集（`collect_tag_texts(xml, local_name)`）/ グラフテキスト抽出（`extract_chart_texts()`: DrawingML `a:t` + 数値以外の `c:v`）/ SmartArt テキスト抽出（`extract_diagram_texts()`）を定義。後者3つは OOXML 共通で、xlsx / docx / pptx が使う（**Excel 固有ではないので `excel/xlsx_xml.rs` には置かない**。以前ここにあったため `word/ → excel/` と `powerpoint/ → excel/` という、上の依存グラフに無い辺が実装側にだけ存在していた）。PowerPoint 専用の `extract_pptx_comment_texts()` は `powerpoint/pptx.rs` が持つ。全フォーマット（docx/pptx/xlsx/odf）が `run_xml_loop` 経由でイベントループを共通化。ODF 固有の取り消し線スタイル収集は `odf/mod.rs::collect_strike_styles()` が別途担当。`trim_text(true)` に依存するパース（rels・`parse_workbook_sheets` / `parse_strike_xf_indices` / `parse_date_xf_indices`・ODF の `collect_strike_styles`）は `run_xml_loop_with(xml, handler, true)` を使う。docProps の 2 ハンドラー（`LabeledPropsHandler`・`CustomPropsHandler`）は実体参照を扱うため `run_xml_loop` で読み、トリムをハンドラー側で行う（DP-XML-8）。例外: `parse_date1904`（xlsx_xml.rs）は最初の `workbookPr` で、`is_slide_hidden`（pptx.rs）は最初に現れる要素で、それぞれ判定して打ち切るため、直接ループを維持。
+ST_OnOff 属性判定（`wml_is_on()` — `<w:strike>` / `<w:vanish>` 共通の ON/OFF 判定）/ DrawingML 取り消し線判定（`dml_is_strike()`）/ run-level テキスト収集（`WmlRunState` / `DmlRunState`）/ XML 初期化共通化（`make_xml_reader()`: `trim_text=false` を設定）/ テキストバッファ抽象化（`TextBuffer`: push/take/clear）/ 属性値デコード（`attr_str(value: &str)`。参照の解決規則は DP-XML-10）/ イベントループ共通化（`XmlParseHandler` trait + `run_xml_loop()` / `run_xml_loop_with()`（`trim_text` を指定する版）。既定実装の扱いは DP-XML-6、打ち切りの検知と戻り値は DP-XML-9 参照）/ 属性値収集（`collect_attr_values(xml, tag_names: &[&str], attr_name: &str)`: 指定したローカルタグ名のいずれかを持つ要素から属性値を集める汎用ヘルパー。xlsx テーブル名・スライサー名、3形式共通の図形代替テキスト、pptx セクション名の実装で共用）/ タグテキスト収集（`collect_tag_texts(xml, local_name)`）/ グラフテキスト抽出（`extract_chart_texts()`: DrawingML `a:t` + 数値以外の `c:v`）/ SmartArt テキスト抽出（`extract_diagram_texts()`）を定義。後者3つは OOXML 共通で、xlsx / docx / pptx が使う（**Excel 固有ではないので `excel/xlsx_xml.rs` には置かない**。以前ここにあったため `word/ → excel/` と `powerpoint/ → excel/` という、上の依存グラフに無い辺が実装側にだけ存在していた）。PowerPoint 専用の `extract_pptx_comment_texts()` は `powerpoint/pptx.rs` が持つ。全フォーマット（docx/pptx/xlsx/odf）が `run_xml_loop` 経由でイベントループを共通化。ODF 固有の取り消し線スタイル収集は `odf/mod.rs::collect_strike_styles()` が別途担当。`trim_text(true)` に依存するパース（rels・`parse_workbook_sheets` / `parse_strike_xf_indices` / `parse_date_xf_indices`・ODF の `collect_strike_styles`）は `run_xml_loop_with(xml, handler, true)` を使う。docProps の 2 ハンドラー（`LabeledPropsHandler`・`CustomPropsHandler`）は実体参照を扱うため `run_xml_loop` で読み、トリムをハンドラー側で行う（DP-XML-8）。例外: `parse_date1904`（xlsx_xml.rs）は最初の `workbookPr` で、`is_slide_hidden`（pptx.rs）は最初に現れる要素で、それぞれ判定して打ち切るため、直接ループを維持。
 
 #### DP-XML-2: **`RunFilter`（xml_util.rs）は run 単位のテキスト除外条件を集約する構造体**
 
@@ -1271,7 +1271,7 @@ ODF 3パーサー共通の「trim → `highlight_match` → `results.push`」ヘ
 
 **壊れ方**: `trim_text(true)` は、リーダーが `Text` ノードごとにトリムする。実体参照は `Event::GeneralRef` として `Text` を割る（`A &amp; B` は `A ` / `&amp;` / ` B` の 3 イベント）ので、リーダーのトリムのまま参照を拾うと `A&B` になり、空白が消える。まとまりごとにハンドラー側でトリムすると、参照・コメント・処理命令・CDATA を含まない入力の出力は従来と同じで、参照を含むまとまりは中の空白が保たれる。DP-XML-6 と組み合わせて使う（参照を `on_text` に流したうえで、トリムを境界に移す）。属性しか読まないハンドラーは、トリムの影響を受けない。
 
-**既知の差**: コメント・処理命令・CDATA のイベントは `run_xml_loop` が捨てるので、要素境界にならない。その隣の空白は、従来は落ちたが、まとまりに残る（例: `A <!--c--> B` は従来 `AB`、現在 `A  B`）。頻度は低く、検索への影響は小さいと見ている（実ファイルでの頻度は未確認）。
+**既知の差**: コメント・処理命令のイベントは `run_xml_loop` が捨てるので、要素境界にならない（CDATA の中身は `on_text` に渡るので、テキストとしてまとまりに入る。DP-XML-10）。その隣の空白は、従来は落ちたが、まとまりに残る（例: `A <!--c--> B` は従来 `AB`、現在 `A  B`）。頻度は低く、検索への影響は小さいと見ている（実ファイルでの頻度は未確認）。
 
 #### DP-XML-9: **XML の打ち切りは `Result<T, Truncated<T>>` で運び、パートの重要度で `absorb` と `require` を使い分ける**
 
@@ -1279,8 +1279,15 @@ ODF 3パーサー共通の「trim → `highlight_match` → `results.push`」ヘ
 **壊れ方**: 以前は `Eof | Err(_) => break` で打ち切りを黙って捨て、前半だけが「成功」として返った（ヒット 0 件・スキップ 0 件に見える）。quick-xml は、要素の途中で切れた入力や閉じタグの欠落を `Err` にせず `Eof` で返す（0.42.0 を実測）ので、`Err` だけを見ても検知できない。
 **トレードオフ**: 整形式かどうかを確かめる別のパースは足さず、既存のループの深さカウンタだけで検知する。整形式の入力では、処理時間が増えるのはカウンタの加減算だけ。代わりに、検知できるのは構文として壊れたものに限る。
 **書き方の規則**: `?` で途中で返すと、後ろの子の部分結果が通知なしで捨てられる。複数の子を呼ぶ補助関数は、`concat_partial` で全部を最後まで実行して合成し、最初の原因を返す。この `Result` を `unwrap_or_default()`・`.ok()`・`let _ =` で捨てない。型の別名（`Parsed<T>` など）にはしない: cargo-mutants は戻り値が `Result` と書かれていないと「本体を `Ok(...)` に差し替える」変異を作れず、別名にした版では 516 件中 454 件が判定不能になった。clippy の `type_complexity` は、該当する署名ごとに理由つきの `#[allow]` で受けている。`run_xml_loop()` に渡すのは完全なパートで、断片を渡すと深さ ≠ 0 で終わって誤判定する（本番の呼び出し 30 か所に断片が無いことは、2026-12-07 に `rg` で確認した）。
-**残る限界**: (1) 引用符なし属性・二重属性は quick-xml が `Err` にしないので検知しない。(2) 未定義の実体参照（`&foo;`）と数値文字参照は捨てられる（`resolve_ref` が解決するのは定義済みの 5 つだけ）。(3) CDATA の中身は捨てられる。(4) odt・ods は、`skip_strikethrough` でなければ `styles.xml` を解析しないので、壊れていても通知しない（検索で失うものは無い）。(5) 0 バイトのパートや、XML 宣言だけのパートは、深さ 0 の `Eof` で `Ok`（空の結果）になり、警告は出ない（ODF の `styles.xml` が無いとき空文字列を渡す都合もあり、空入力は打ち切りとしない）。(6) 偽陽性（正しい XML を壊れていると判定すること）の確認は、`tests/fixtures/` の docx・xlsx・pptx の 50 ファイルを 2 つの条件で通して 0 件だった。ODF の実ファイルはリポジトリに無く、合成した ZIP のテストだけ。
+**残る限界**: (1) 引用符なし属性・二重属性は quick-xml が `Err` にしないので検知しない。(2)(3) 実体参照・数値文字参照と CDATA の中身が捨てられていた件は、2026-12-10 に解消した（DP-XML-10）。(4) odt・ods は、`skip_strikethrough` でなければ `styles.xml` を解析しないので、壊れていても通知しない（検索で失うものは無い）。(5) 0 バイトのパートや、XML 宣言だけのパートは、深さ 0 の `Eof` で `Ok`（空の結果）になり、警告は出ない（ODF の `styles.xml` が無いとき空文字列を渡す都合もあり、空入力は打ち切りとしない）。(6) 偽陽性（正しい XML を壊れていると判定すること）の確認は、`tests/fixtures/` の docx・xlsx・pptx の 50 ファイルを 2 つの条件で通して 0 件だった。ODF の実ファイルはリポジトリに無く、合成した ZIP のテストだけ。
 **回帰テスト**: `xml_util.rs` の `truncation_tests`（契約。表駆動）、`zip_util.rs` の `truncation_failure_tests`（`absorb` / `require`）と `doc_props_truncation_tests`、各形式（`xlsx.rs`・`docx.rs`・`pptx.rs`・`odf/`）の `truncation_tests`。
+
+#### DP-XML-10: **参照は解決できたものだけ文字に戻し、それ以外は原文のまま残す（本文も属性も同じ規則）**
+
+**結論**: 本文の `Event::GeneralRef` は `zip_util::resolve_ref()` で文字列にする。定義済みの 5 実体は対応する文字に、数値文字参照（`&#12354;`・`&#x3042;`）は文字に戻す。ただし、XML 1.0 で不正な C0 制御文字（U+0001〜U+001F のうち `\t` `\n` `\r` 以外）になる参照と、解決に失敗する参照（`&#0;`・桁あふれ・`&#xZZ;`）、未定義の実体参照（`&foo;`）は、原文（`&…;`）のまま返す。CDATA（`Event::CData`）の中身は `on_text` に渡す。属性の値を読む `xml_util::attr_str()` も、値の中の `&名前;` をそれぞれ `resolve_ref()` に通し、`;` で閉じない `&` はそのまま残す。
+**壊れ方**: 以前は `resolve_ref()` が定義済みの 5 つしか解決せず、それ以外の参照を捨てていた（`東京&#12354;大阪` は `東京大阪` として検索された）。CDATA は `_ => {}` で捨てていた。`attr_str()` は `quick_xml::escape::unescape()` の失敗を `unwrap_or_default()` で潰していたので、未定義の参照や裸の `&` が 1 つあると、代替テキストなどの値全体が空になった。
+**理由**: 原文のまま残すと、テキストが消えず、前後の文字もつながらない。C0 制御文字を戻さないのは、`\x01` `\x02` が検索結果のマッチマーカー（「主要な型・構造体」）と衝突するため。抽出したテキストからマーカー文字を取り除く処理は上流に無いので、参照経由のものはここで止める（XML に生で書かれた制御文字は対象外で、Text・CDATA のどちらでもそのまま抽出テキストに入る。quick-xml の Reader は文字を検証しない。ソースを読んで確認しただけで、実験はしていない）。本文と属性で規則を分けないのは、片方だけ直すと同じ取りこぼしが残るため（判定は `resolve_ref()` の 1 か所）。
+**回帰テスト**: `xml_util.rs` の `run_xml_loop_resolves_*`・`run_xml_loop_keeps_*`・`run_xml_loop_delivers_cdata_as_text`・`attr_str_resolves_references_like_body_text`、`tests/integration/xml_references.rs`。
 
 ### Excel 固有
 

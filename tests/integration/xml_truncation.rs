@@ -169,6 +169,40 @@ fn docx_truncated_document_keeps_earlier_hit_and_warns() {
     }
 }
 
+const DOCX_HEADER: &str = r#"<?xml version="1.0" encoding="UTF-8"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>XMLCUTHITWORD</w:t></w:r></w:p></w:hdr>"#;
+
+const MISSING_BODY_REASON: &str = "本文のパート（word/document.xml）がありません";
+
+/// 本文のパートが ZIP に無いときは、黙って 0 件にせず警告を出す。
+/// 他のパート（ヘッダー）の検索は続き、ヒットは残る。
+#[test]
+fn docx_missing_document_part_warns_and_keeps_header_hit() {
+    let out = search("a.docx", &build_zip(&[("word/header1.xml", DOCX_HEADER)]));
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(out.hits.len(), 1, "ヘッダーのヒットは残ること");
+    assert_eq!(out.hits[0].sheet_or_section, "ヘッダー");
+    assert_eq!(out.skipped.len(), 1, "警告 1 行: {:?}", out.skipped);
+    assert!(
+        out.skipped[0].contains(MISSING_BODY_REASON),
+        "本文が無いことが分かること: {}",
+        out.skipped[0]
+    );
+}
+
+/// document.xml だけが無い最小の docx でも警告が出る（ヒットは 0 件）
+#[test]
+fn docx_missing_document_part_alone_warns() {
+    let out = search("a.docx", &build_zip(&[("word/styles.xml", "<w:styles/>")]));
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert!(out.hits.is_empty());
+    assert_eq!(out.skipped.len(), 1, "警告 1 行: {:?}", out.skipped);
+    assert!(
+        out.skipped[0].contains(MISSING_BODY_REASON),
+        "{}",
+        out.skipped[0]
+    );
+}
+
 // ─── pptx ──────────────────────────────────────────────────────────
 
 const PPTX_PREFIX: &str = r#"<?xml version="1.0" encoding="UTF-8"?><p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>XMLCUTHITWORD</a:t></a:r></a:p>"#;

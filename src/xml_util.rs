@@ -6,10 +6,37 @@ use quick_xml::events::{BytesEnd, BytesStart};
 /// quick-xml 0.40 で非推奨。Reader がある箇所は `normalized_value` を使用する）。
 ///
 /// quick-xml 0.42 で `Attribute::value` が `Cow<str>` になったため UTF-8 検証は不要になった。
+///
+/// `&名前;` の参照は本文と同じ規則（[`crate::zip_util::resolve_ref`]）で戻す。
+/// 未定義の参照は原文のまま、不正な C0 の数値文字参照も原文のまま（マッチマーカー `\x01`
+/// への化けを避ける）。`;` で閉じない `&` はそのまま残す。`quick_xml::escape::unescape` は
+/// こうした入力で `Err` になり、値全体が空になって検索漏れになるため使わない。
 pub(crate) fn attr_str(value: &str) -> String {
-    quick_xml::escape::unescape(value)
-        .map(|s| s.into_owned())
-        .unwrap_or_default()
+    if !value.contains('&') {
+        return value.to_string();
+    }
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        // 参照は次の `;` で閉じる。その前に別の `&` が来たら、最初の `&` は裸の `&`
+        match after.find([';', '&']) {
+            Some(end) if after.as_bytes()[end] == b';' => {
+                let name = &after[..end];
+                out.push_str(&crate::zip_util::resolve_ref(
+                    &quick_xml::events::BytesRef::new(name),
+                ));
+                rest = &after[end + 1..];
+            }
+            _ => {
+                out.push('&');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// WordprocessingML の ST_OnOff 属性を持つ要素（`<w:strike>` / `<w:vanish>` 等）から
@@ -595,9 +622,11 @@ impl TextBuffer {
 pub(crate) trait XmlParseHandler {
     fn on_start(&mut self, e: &BytesStart<'_>);
     fn on_empty(&mut self, e: &BytesStart<'_>);
+    /// テキストノードを受け取る。CDATA セクションの中身もここへ来る。
     fn on_text(&mut self, text: &str);
     fn on_end(&mut self, e: &BytesEnd<'_>);
-    /// XML 実体参照（`&amp;` 等）をデコードした文字列を受け取る。
+    /// XML 実体参照（`&amp;` `&#12354;` 等）をデコードした文字列を受け取る。
+    /// 未定義の実体参照や不正な数値文字参照は原文（`&foo;`）のまま来る。
     ///
     /// デフォルトは `on_text` へ委譲する（安全側）。`quick-xml` は実体参照を
     /// `Event::Text` ではなく `Event::GeneralRef` として独立に配るため、何もしない
@@ -828,7 +857,8 @@ pub(crate) fn concat_partial<T>(
 
 /// 統一XMLイベントループ（属性対応版）。`XmlParseHandler` の実装を受け取ってXMLを処理する。
 ///
-/// `on_general_ref` は `zip_util::resolve_ref()` でデコードした文字列として渡す。
+/// `on_general_ref` は `zip_util::resolve_ref()` でデコードした文字列として渡す
+/// （解決できない参照は原文のまま）。`Event::CData` は `on_text` へ渡す。
 /// `trim_text(false)` で初期化するため、テキストノードの先頭/末尾空白は保持される。
 ///
 /// 打ち切りは `Err` で返す（[`XmlTruncated`]）。それまでのイベントは通常どおり
@@ -868,11 +898,9 @@ pub(crate) fn run_xml_loop_with(
                 depth = depth.saturating_sub(1);
                 handler.on_end(&e);
             }
-            Ok(Event::GeneralRef(e)) => {
-                if let Some(s) = crate::zip_util::resolve_ref(&e) {
-                    handler.on_general_ref(&s);
-                }
-            }
+            Ok(Event::GeneralRef(e)) => handler.on_general_ref(&crate::zip_util::resolve_ref(&e)),
+            // CDATA の中身も本文テキストとして渡す（`<` `&` はそのまま）
+            Ok(Event::CData(e)) => handler.on_text(&e),
             Ok(Event::Eof) => {
                 return if depth == 0 {
                     Ok(())
@@ -1018,7 +1046,118 @@ mod text_buffer_tests {
         );
     }
 
+    /// `<t>{inner}</t>` を `EventCollector` に通したイベント列を返す
+    fn collect_events_of(inner: &str) -> Vec<String> {
+        let xml = format!("<t>{inner}</t>");
+        let mut h = EventCollector { events: Vec::new() };
+        run_xml_loop(&xml, &mut h).unwrap();
+        h.events
+    }
+
+    /// 数値文字参照（10 進）は文字に戻って `on_text` に届く。
+    /// `resolve_ref` の `is_char_ref` 分岐を外すと `text:A` `text:B` の間が空になって RED。
+    #[test]
+    fn run_xml_loop_resolves_decimal_char_ref() {
+        let events = collect_events_of("A&#12354;B");
+        assert_eq!(
+            events,
+            vec!["start:t", "text:A", "text:あ", "text:B", "end:t"]
+        );
+    }
+
+    #[test]
+    fn run_xml_loop_resolves_hex_char_ref() {
+        let events = collect_events_of("&#x3042;");
+        assert_eq!(events, vec!["start:t", "text:あ", "end:t"]);
+    }
+
+    /// 未定義の実体参照は原文のまま残る（黙って消えない）
+    #[test]
+    fn run_xml_loop_keeps_unknown_entity_verbatim() {
+        let events = collect_events_of("&foo;");
+        assert_eq!(events, vec!["start:t", "text:&foo;", "end:t"]);
+    }
+
+    /// XML 1.0 で不正な C0 制御文字（`\x01` はマッチマーカーと衝突する）は文字に戻さない
+    #[test]
+    fn run_xml_loop_keeps_c0_control_char_ref_verbatim() {
+        for (src, want) in [
+            ("&#1;", "text:&#1;"),
+            ("&#x2;", "text:&#x2;"),
+            ("&#31;", "text:&#31;"),
+        ] {
+            let events = collect_events_of(src);
+            assert_eq!(events, vec!["start:t", want, "end:t"], "{src}");
+        }
+    }
+
+    /// 許可される C0（`\t` `\n` `\r`）は文字に戻る
+    #[test]
+    fn run_xml_loop_resolves_allowed_c0_char_refs() {
+        let events = collect_events_of("&#9;&#10;&#13;");
+        assert_eq!(
+            events,
+            vec!["start:t", "text:\t", "text:\n", "text:\r", "end:t"]
+        );
+    }
+
+    /// `resolve_char_ref` が失敗する参照（`&#0;`・不正な 16 進・桁あふれ）は原文のまま残る
+    #[test]
+    fn run_xml_loop_keeps_unresolvable_char_ref_verbatim() {
+        for src in ["&#0;", "&#xZZ;", "&#99999999999;"] {
+            let events = collect_events_of(src);
+            assert_eq!(
+                events,
+                vec![
+                    "start:t".to_string(),
+                    format!("text:{src}"),
+                    "end:t".to_string()
+                ],
+                "{src}"
+            );
+        }
+    }
+
+    /// 定義済み 5 実体は今までどおり解決される（回帰）
+    #[test]
+    fn run_xml_loop_still_resolves_predefined_entities() {
+        let events = collect_events_of("&lt;&gt;&amp;&quot;&apos;");
+        assert_eq!(
+            events,
+            vec![
+                "start:t", "text:<", "text:>", "text:&", "text:\"", "text:'", "end:t"
+            ]
+        );
+    }
+
+    /// CDATA の中身は `on_text` に届く（`<` `&` もそのまま）
+    #[test]
+    fn run_xml_loop_delivers_cdata_as_text() {
+        let events = collect_events_of("<![CDATA[A & B]]>");
+        assert_eq!(events, vec!["start:t", "text:A & B", "end:t"]);
+    }
+
     // ─── collect_attr_values ────────────────────────────────
+
+    /// 属性値の参照は本文と同じ規則（`resolve_ref`）で戻す。
+    /// 未定義の参照や `;` の無い `&` で値全体が空にならず、不正な C0 はマーカー `\x01` に戻らない。
+    #[test]
+    fn attr_str_resolves_references_like_body_text() {
+        let cases = [
+            ("A&#12354;B", "AあB"),
+            ("A&foo;B&amp;C", "A&foo;B&C"),
+            ("&#1;", "&#1;"),
+            ("a & b", "a & b"),
+            ("&lt;&gt;&quot;&apos;&amp;", "<>\"'&"),
+            ("", ""),
+            // 直前の `&` は裸の `&`。後ろの参照は戻す
+            ("&amp&lt;", "&amp<"),
+            ("x &", "x &"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(attr_str(input), expected, "入力: {input:?}");
+        }
+    }
 
     #[test]
     fn collect_attr_values_single_tag() {

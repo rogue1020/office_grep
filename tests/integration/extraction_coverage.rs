@@ -986,22 +986,28 @@ fn xlsx_comment_hit_via_rels() {
 
 #[test]
 fn xlsx_comment_s5_path_traversal_rejected() {
-    // S-5: xl/ 外を指すコメント rels は無視される（パニックしない）
+    // S-5: xl/ 外を指すコメント rels は無視される（パニックしない）。
+    // `../../malicious_comments.xml` は sheet rels から正規化すると ZIP ルートの
+    // `malicious_comments.xml` になる。そこにヒットする中身を実際に置くので、S-5 のガードが
+    // 外れると読まれてヒットし、落ちる（置かないと読むものが無く、ガードの有無にかかわらず
+    // 空になる＝恒真）。名前に `comments` を含めるのは、コメントの rels かどうかを Target の
+    // 部分一致で見ており、含まないとガードに届く前に読み飛ばされるため。
     const MALICIOUS_RELS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1"
     Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments"
-    Target="../../malicious.xml"/>
+    Target="../../malicious_comments.xml"/>
 </Relationships>"#;
     let data = build_zip(&[
         ("xl/workbook.xml", WORKBOOK_NORMAL),
         ("xl/_rels/workbook.xml.rels", WORKBOOK_RELS),
         ("xl/worksheets/sheet1.xml", SHEET_EMPTY),
         ("xl/worksheets/_rels/sheet1.xml.rels", MALICIOUS_RELS),
+        ("malicious_comments.xml", COMMENTS_XML),
     ]);
     let (dir, path) = write_tempfile(data, "xlsx");
     let criteria = base_criteria();
-    let pattern = build_pattern("anything", true, false, true).unwrap();
+    let pattern = build_pattern("xlsx_comment_text", true, false, true).unwrap();
     // パニックせず Ok([]) を返すこと
     let results = search_xlsx_file(&path, &criteria, &pattern).unwrap();
     assert!(results.is_empty(), "xl/ 外パスへの rels は無視される");
