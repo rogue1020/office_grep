@@ -989,6 +989,9 @@ UI コンポーネント境界 3:1）。半透明色は `blend_over()` で背景
 
 - `ime_composing: bool` — IME変換中フラグ（Enter誤起動防止 / Tab抑制）
 - `ime_committed_this_frame: bool` — 確定フレームのみ検索トリガー
+- `OfficeGrepApp::ime_text_filter: ImeTextFilter` — 変換中に二重に届く `Text` を捨てるための状態（下記）。`AppState::ime_composing` とは独立で、`raw_input_hook` だけが触る
+
+**変換中に二重に届く `Text` の除去**: 変換を始めたキーの直後に次のキーをすばやく打つと、そのキーが IME の Preedit に入ると同時に `Event::Text` としても届くことがある（非力なノートPCの実機ログで確認。1 つの RawInput に `Ime(Preedit "ｑ")`・`Key(W down)`・`Text("w")` が並び、IME 側の Preedit はその後 `"くぇ"` になる）。egui-winit 0.37 は IME が処理したキーを `VK_PROCESSKEY`（winit の `NamedKey::Process`）で見分けて除くが、このキーには印が付かずすり抜ける。TextEdit は `Text` を受けると変換中の範囲を消してから挿入するので、表示が「wくぇｒｔｙ」のように崩れる。対策として `eframe::App::raw_input_hook` で `drop_text_during_ime_composition`（`app.rs`）を通し、変換中（空でない Preedit から、`Commit`・空の Preedit・`WindowFocused(false)` まで。非推奨で egui-winit 0.37 は発行しない `Disabled` も防御のため終了扱い）に届いた `Text` だけを取り除く。日本語 IME は変換中の文字キーをすべて受けるので、変換中の `Text` は二重入力とみなせる。`Ime`・`Key` などほかのイベントは消さず、順序も変えない。変換中フラグが残ると以後の英字入力がすべて捨てられるため、バッチの先頭で直前フレームのフォーカス（`ctx.memory().focused()`）が変換開始時と違えば解除する。`raw_input_hook` を使うのは、ウィジェットの描画順と関係なく、フレームごとに 1 回、届いたイベントの並びのまま判定でき、状態も `AppState` の外に置けるため（TextEdit が読むのは `InputState.events` なので、TextEdit より前に `ctx.input_mut` で消しても効きはする。下の Tab 抑制で `ctx.input_mut` が効かないのは、フォーカス処理が Key を `begin_pass` で先に読むから）。修正版で同じ競合が起きたとき、`Text("w")` が捨てられて `Commit("くぇｒｔｙ")` だけが残り、IME オフの英字入力は全部届くことを実機ログで確かめた（2026-12-14）。
 
 **Tab抑制の仕組み**: TextEdit に `.lock_focus(ime_composing)` を設定。IME変換中は `EventFilter { tab: true }` が有効になり、egui の `Focus::begin_pass()` が Tab をフォーカス移動として処理しなくなる。`ctx.input_mut` による InputState 操作は RawInput に届かないため無効（2026-04-08 根本修正済み）。
 

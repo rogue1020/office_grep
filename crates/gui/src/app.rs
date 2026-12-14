@@ -804,6 +804,7 @@ fn enforce_min_window_size(ctx: &egui::Context, state: &mut AppState) {
 /// egui アプリ本体
 pub struct OfficeGrepApp {
     state: AppState,
+    ime_text_filter: ImeTextFilter,
 }
 
 impl OfficeGrepApp {
@@ -813,6 +814,7 @@ impl OfficeGrepApp {
 
         Self {
             state: AppState::default(),
+            ime_text_filter: ImeTextFilter::default(),
         }
     }
 }
@@ -951,9 +953,70 @@ pub(crate) fn draw_app(ui: &mut egui::Ui, state: &mut AppState) {
 }
 
 impl eframe::App for OfficeGrepApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        let focused = ctx.memory(|m| m.focused());
+        drop_text_during_ime_composition(&mut raw_input.events, &mut self.ime_text_filter, focused);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         draw_app(ui, &mut self.state);
     }
+}
+
+/// `drop_text_during_ime_composition` がフレームをまたいで持つ状態。
+/// `AppState::ime_composing`（`draw_app` 内で更新）とは独立で、`raw_input_hook` だけが触る。
+#[derive(Default)]
+pub(crate) struct ImeTextFilter {
+    composing: bool,
+    /// 変換開始時にフォーカスのあった欄（`ctx.memory().focused()`＝直前フレームの値）。
+    focus_at_start: Option<egui::Id>,
+}
+
+/// IME 変換中に二重に届く `Event::Text` を取り除く。
+///
+/// 非力な機で変換開始直後に次のキーを打つと、そのキーが IME の Preedit に入ると同時に
+/// `Text` としても届く。egui-winit は `VK_PROCESSKEY` のキーを除外するが、この瞬間は
+/// 印が付かずすり抜ける。`TextEdit` は `Text` で preedit の範囲を消してから挿入するので、
+/// 表示が崩れる（実機ログで確認）。日本語 IME は変換中の文字キーをすべて受けるため、
+/// 変換中に届く `Text` は二重入力とみなして捨てる。`Text` 以外のイベントは消さず、順序も変えない。
+///
+/// 変換中フラグの残留（別の欄をクリックした後に英字がすべて捨てられる事故）を防ぐため、
+/// バッチの先頭で `focused` が変換開始時と違っていれば解除する。
+pub(crate) fn drop_text_during_ime_composition(
+    events: &mut Vec<egui::Event>,
+    state: &mut ImeTextFilter,
+    focused: Option<egui::Id>,
+) {
+    if state.composing && state.focus_at_start != focused {
+        state.composing = false;
+    }
+    events.retain(|event| match event {
+        egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
+            if text.is_empty() {
+                state.composing = false;
+            } else if !state.composing {
+                state.composing = true;
+                state.focus_at_start = focused;
+            }
+            true
+        }
+        egui::Event::Ime(egui::ImeEvent::Commit(_)) => {
+            state.composing = false;
+            true
+        }
+        // 非推奨だが、将来のバックエンドが発行しても変換中フラグが残留しないための防御。
+        #[allow(deprecated)]
+        egui::Event::Ime(egui::ImeEvent::Disabled) => {
+            state.composing = false;
+            true
+        }
+        egui::Event::WindowFocused(false) => {
+            state.composing = false;
+            true
+        }
+        egui::Event::Text(_) => !state.composing,
+        _ => true,
+    });
 }
 
 // ─── ユーティリティ ───
@@ -1172,6 +1235,148 @@ mod skipped_panel_tests {
             large < small * 3,
             "エラータブの行仮想化が失われている: 100件={small} → 10000件={large}"
         );
+    }
+}
+
+#[cfg(test)]
+mod ime_text_filter_tests {
+    use super::*;
+    use egui::{Event, ImeEvent};
+
+    fn preedit(s: &str) -> Event {
+        Event::Ime(ImeEvent::Preedit {
+            text: s.to_string(),
+            active_range_chars: None,
+        })
+    }
+
+    fn text(s: &str) -> Event {
+        Event::Text(s.to_string())
+    }
+
+    fn key(k: egui::Key, pressed: bool) -> Event {
+        Event::Key {
+            key: k,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn run(
+        state: &mut ImeTextFilter,
+        mut events: Vec<Event>,
+        focus: Option<egui::Id>,
+    ) -> Vec<Event> {
+        drop_text_during_ime_composition(&mut events, state, focus);
+        events
+    }
+
+    #[test]
+    fn real_device_log_batch_drops_only_the_duplicate_text() {
+        let mut st = ImeTextFilter::default();
+        let batch = vec![
+            preedit("ｑ"),
+            key(egui::Key::Q, false),
+            key(egui::Key::W, true),
+            text("w"),
+        ];
+        let out = run(&mut st, batch, None);
+        assert_eq!(
+            out,
+            vec![
+                preedit("ｑ"),
+                key(egui::Key::Q, false),
+                key(egui::Key::W, true)
+            ]
+        );
+    }
+
+    #[test]
+    fn text_outside_composition_is_kept() {
+        let mut st = ImeTextFilter::default();
+        let out = run(&mut st, vec![text("a")], None);
+        assert_eq!(out, vec![text("a")]);
+    }
+
+    #[test]
+    fn text_after_commit_in_the_same_batch_is_kept() {
+        let mut st = ImeTextFilter::default();
+        let batch = vec![
+            preedit("あ"),
+            Event::Ime(ImeEvent::Commit("あ".into())),
+            text("b"),
+        ];
+        let out = run(&mut st, batch.clone(), None);
+        assert_eq!(out, batch);
+    }
+
+    #[test]
+    fn composition_continues_across_batches() {
+        let mut st = ImeTextFilter::default();
+        let first = run(&mut st, vec![preedit("ｑ")], None);
+        assert_eq!(first, vec![preedit("ｑ")]);
+        let second = run(&mut st, vec![text("w")], None);
+        assert!(
+            second.is_empty(),
+            "2 回目のバッチの Text が残った: {second:?}"
+        );
+    }
+
+    #[test]
+    fn empty_preedit_ends_composition() {
+        let mut st = ImeTextFilter::default();
+        let batch = vec![preedit("あ"), preedit(""), text("b")];
+        let out = run(&mut st, batch.clone(), None);
+        assert_eq!(out, batch);
+    }
+
+    #[test]
+    fn window_unfocus_ends_composition() {
+        let mut st = ImeTextFilter::default();
+        run(&mut st, vec![preedit("あ")], None);
+        let batch = vec![Event::WindowFocused(false), text("b")];
+        let out = run(&mut st, batch.clone(), None);
+        assert_eq!(out, batch);
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn ime_disabled_ends_composition() {
+        let mut st = ImeTextFilter::default();
+        run(&mut st, vec![preedit("あ")], None);
+        let batch = vec![Event::Ime(ImeEvent::Disabled), text("b")];
+        let out = run(&mut st, batch.clone(), None);
+        assert_eq!(out, batch);
+    }
+
+    #[test]
+    fn focus_change_ends_composition() {
+        let a = Some(egui::Id::unique("field_a"));
+        let b = Some(egui::Id::unique("field_b"));
+        let mut st = ImeTextFilter::default();
+        run(&mut st, vec![preedit("あ")], a);
+        // 同じ欄にいる間は変換中のまま
+        assert!(run(&mut st, vec![text("x")], a).is_empty());
+        // 別の欄に移った後の Text は残る
+        let out = run(&mut st, vec![text("c")], b);
+        assert_eq!(out, vec![text("c")]);
+        // 解除は残留しない（元の欄に戻っても変換中には戻らない）
+        let out = run(&mut st, vec![text("d")], a);
+        assert_eq!(out, vec![text("d")]);
+    }
+
+    #[test]
+    fn preedit_in_a_new_field_starts_composition_there() {
+        let a = Some(egui::Id::unique("field_a"));
+        let b = Some(egui::Id::unique("field_b"));
+        let mut st = ImeTextFilter::default();
+        run(&mut st, vec![preedit("あ")], a);
+        // 欄 b に移った直後のバッチに Preedit が来たら、b での変換として扱う
+        let out = run(&mut st, vec![preedit("い"), text("w")], b);
+        assert_eq!(out, vec![preedit("い")]);
+        assert!(run(&mut st, vec![text("x")], b).is_empty());
     }
 }
 
