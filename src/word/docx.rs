@@ -7,7 +7,7 @@ use crate::criteria::SearchCriteria;
 use crate::matcher::{MATCH_CONTEXT_CHARS, highlight_match};
 use crate::result::{ItemType, MatchResult};
 use crate::xml_util::{
-    RunFilter, TextBuffer, Truncated, WmlRunState, XmlParseHandler, collect_attr_values,
+    RunFilter, TextBuffer, Truncated, WmlRunState, XmlParseHandler, collect_shape_attr_values,
     collect_tag_texts, extract_chart_texts, extract_diagram_texts, finish, map_partial,
     run_xml_loop,
 };
@@ -560,13 +560,13 @@ pub fn search_docx_file_with_warnings(
         }
         for descr in failures.absorb(
             "word/document.xml",
-            collect_attr_values(&doc_xml, &["docPr"], "descr"),
+            collect_shape_attr_values(&doc_xml, &["docPr"], "descr", criteria.exclude_hidden),
         ) {
             add("本文", "図形(代替テキスト)", ItemType::AltText, &descr);
         }
         for name in failures.absorb(
             "word/document.xml",
-            collect_attr_values(&doc_xml, &["docPr"], "name"),
+            collect_shape_attr_values(&doc_xml, &["docPr"], "name", criteria.exclude_hidden),
         ) {
             add("本文", "図形", ItemType::ShapeName, &name);
         }
@@ -965,6 +965,13 @@ mod truncation_tests {
     }
 
     fn run(parts: &[(&str, String)]) -> (Vec<MatchResult>, Vec<String>) {
+        run_with(parts, &SearchCriteria::default())
+    }
+
+    fn run_with(
+        parts: &[(&str, String)],
+        criteria: &SearchCriteria,
+    ) -> (Vec<MatchResult>, Vec<String>) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.docx");
         let mut zip = ZipWriter::new(std::fs::File::create(&path).unwrap());
@@ -973,12 +980,52 @@ mod truncation_tests {
             zip.write_all(body.as_bytes()).unwrap();
         }
         zip.finish().unwrap();
-        search_docx_file_with_warnings(
-            &path,
-            &SearchCriteria::default(),
-            &Regex::new("zz").unwrap(),
+        search_docx_file_with_warnings(&path, criteria, &Regex::new("zz").unwrap()).unwrap()
+    }
+
+    /// `mc:Choice` と `mc:Fallback` に同じ図形を置いた本文（合成の形。実ファイルでの確認はしていない）と、非表示の図形 1 つ
+    fn shapes_doc() -> String {
+        format!(
+            concat!(
+                r#"<w:document {} xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">"#,
+                r#"<w:body><w:p><w:r><mc:AlternateContent>"#,
+                r#"<mc:Choice><w:drawing><wp:docPr id="1" name="zzdup" descr="zzdupalt"/></w:drawing></mc:Choice>"#,
+                r#"<mc:Fallback><w:pict><wp:docPr id="2" name="zzdup" descr="zzdupalt"/></w:pict></mc:Fallback>"#,
+                r#"</mc:AlternateContent></w:r></w:p>"#,
+                r#"<w:p><w:r><w:drawing><wp:docPr id="3" name="zzhid" descr="zzhidalt" hidden="1"/></w:drawing></w:r></w:p>"#,
+                r#"</w:body></w:document>"#,
+            ),
+            NS
         )
-        .unwrap()
+    }
+
+    fn count(results: &[MatchResult], item_type: ItemType, text: &str) -> usize {
+        results
+            .iter()
+            .filter(|r| r.item_type == item_type && r.full_value == text)
+            .count()
+    }
+
+    #[test]
+    fn shape_name_and_alt_text_in_fallback_are_not_duplicated() {
+        let (results, _) = run(&[("word/document.xml", shapes_doc())]);
+        assert_eq!(count(&results, ItemType::ShapeName, "zzdup"), 1);
+        assert_eq!(count(&results, ItemType::AltText, "zzdupalt"), 1);
+    }
+
+    #[test]
+    fn hidden_shape_is_excluded_only_when_exclude_hidden_is_set() {
+        let parts = [("word/document.xml", shapes_doc())];
+        let on = SearchCriteria {
+            exclude_hidden: true,
+            ..Default::default()
+        };
+        let (results, _) = run_with(&parts, &on);
+        assert_eq!(count(&results, ItemType::ShapeName, "zzhid"), 0);
+        assert_eq!(count(&results, ItemType::AltText, "zzhidalt"), 0);
+        let (results, _) = run_with(&parts, &SearchCriteria::default());
+        assert_eq!(count(&results, ItemType::ShapeName, "zzhid"), 1);
+        assert_eq!(count(&results, ItemType::AltText, "zzhidalt"), 1);
     }
 
     fn has(results: &[MatchResult], item_type: ItemType, text: &str) -> bool {

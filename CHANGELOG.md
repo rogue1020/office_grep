@@ -2,6 +2,18 @@
 
 ---
 
+## 2026-12-15 図形名・代替テキストが二重にヒットする問題と、非表示の図形が除外されない問題を直した
+
+**修正:** xlsx・docx・pptx の図形名（`cNvPr` / `docPr` の `name`）と代替テキスト（`descr`）の収集に、2 つの欠陥があった。(1) `mc:AlternateContent` の `mc:Choice` と `mc:Fallback` の両方に同じ図形があると、同じ名前・代替テキストが 2 回ヒットした。(2) 「非表示…を除く」を ON にしても、`hidden="1"` の図形がヒットした。図形専用の `collect_shape_attr_values` を `xml_util.rs` に新設し、`mc:Fallback` の中は読まず、`exclude_hidden` のときは `hidden="1"`／`"true"` の図形を除くようにした（`ARCHITECTURE.md` DP-XML-11）。呼び出し元 6 か所（3 形式 × 名前・代替テキスト）を差し替えた。表名・スライサー名・セクション名の汎用 `collect_attr_values` は変えていない。
+
+**経緯:** 旧履歴の図形名追加（A3）を `/eval-builder` で `/code-review` にかけたときの指摘（3 回中 3 回、ユーザーが real と判定）。直し方は、汎用関数に判定を足す案と、専用ハンドラーに分ける案があり、後者を選んだ（ユーザー決定）。
+
+**確認済み:** 合成 XML のテスト 15 件を足した（`xml_util.rs` に単体 9 件、3 形式の `truncation_tests` に各 2 件）。先に旧挙動のスタブで流して、図形名・代替テキストの重複と非表示の除外を見るテスト 11 件が落ちることを確かめた。Fallback の深さの加算、`hidden` の判定、`exclude_hidden` の条件、自己閉じの `Fallback` の扱いを、それぞれ壊してテストが落ちることも確かめた。`cargo test --workspace`（lib 619・統合 414・gui 263）、`cargo lint`、`cargo fmt --check`。`cargo mutants --in-diff` は 37 件中 caught 28・missed 0・unviable 9（`MatchResult` が `Default` を持たず、入口関数を `vec![Default::default()]` に置き換える変異はコンパイルできない）。
+
+**未確認:** 実ファイルでの再現はしていない。`tests/fixtures/GIF/` の Office ファイル 37 件には、Fallback 内の名前付き図形も `hidden="1"` の図形も無かった。「Office が Choice と Fallback の両方に図形を書く」は一般知識で、裏を取っていない。次の 2 点は直していない（`docs/KNOWN_LIMITATIONS.md` に書いた）。非表示にしたグループの中の図形（図形自身に `hidden` が付いていないもの）と、docx の変更履歴で削除された `docPr`。
+
+---
+
 ## 2026-12-14 IME の変換を始めた直後のキーが英字としても入る問題を直した
 
 **修正:** 非力なノートPCで、日本語入力で変換を始めたキーの直後に次のキーをすばやく打つと、そのキーが IME に入ると同時に英字としても入り、表示が「wくぇｒｔｙ」のように崩れていた（`qwerty` と打った場合）。`eframe::App::raw_input_hook` で、変換中に届いた `Text` イベントを捨てるようにした（`drop_text_during_ime_composition`。仕組みと変換中の判定は `ARCHITECTURE.md`「IME 制御」）。

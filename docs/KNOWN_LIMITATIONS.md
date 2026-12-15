@@ -117,6 +117,15 @@
 **解消済み（2026-09-14）:** xlsx テーブル名・pptx セクション名・docx `word/glossary/` は本項目から除外した。Apache POI test-data / LibreOffice core qa の実ファイル（`tests/fixtures/external_corpus/`。出典・ライセンス・ファイル対応表は `docs/TESTING.md`「外部OSS実ファイル fixture（external_corpus/）」参照）に対して `search_xlsx_file` / `search_pptx_file` / `search_docx_file` を実行し、それぞれ想定どおりヒットすることを確認済み。
 **解消済み（2026-09-19）:** pptx / docx の図形代替テキストは本項目から除外した。`tests/fixtures/GIF/` の Microsoft Office 生成ファイル（`411_GIF説明資料.pptx` の `p:cNvPr descr`、`453-1_実装データモデル_金融.docx` の `wp:docPr descr`）で実際にヒットすることを `tests/integration/gif_realworld.rs` のスモークテストで確認済み。xlsx の代替テキストは GIF fixture の `xdr:cNvPr` に `descr` が無く未検証のまま。
 
+### 「非表示…を除く」は、非表示にした図形の名前・代替テキストだけを対象にする（Word / Excel / PowerPoint）
+
+**状況:** ON にすると、`hidden` が付いた図形の名前と代替テキストは検索されない。判定は図形ごとの `hidden` だけなので、次は除外されない（仕組みと実ファイル未確認の点: `ARCHITECTURE.md` DP-XML-11）。
+- 非表示にしたグループの中の図形のうち、図形自身に `hidden` が付いていないもの
+- 非表示にした図形の本文テキスト（図形名・代替テキストとは別に検索される）
+- docx で変更履歴により削除された図形の名前・代替テキスト（`exclude_hidden` とは無関係に、通常の図形としてヒットする）
+
+**回避策:** 不要なヒットは、ファイルを開いてその図形が非表示かどうかを確かめて判断する。
+
 ### docx `w:moveFrom`（変更履歴の移動）は移動元・移動先の両方でヒットする
 
 **状況:** 変更履歴で文章を移動すると、検索結果には同じ文が2箇所（移動元・移動先）でヒットする。Word 自体が変更履歴表示時に両方を表示する挙動と一致するため、意図的に挙動を変更していない（仕組みの詳細: `ARCHITECTURE.md`「DOCX（docx.rs）」）。

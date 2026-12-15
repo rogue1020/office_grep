@@ -8,8 +8,8 @@ use crate::matcher::{MATCH_CONTEXT_CHARS, highlight_match};
 use crate::result::{ItemType, MatchResult};
 use crate::xml_util::{
     DmlRunState, TextBuffer, Truncated, XmlParseHandler, XmlTruncated, collect_attr_values,
-    collect_tag_texts, concat_partial, extract_chart_texts, extract_diagram_texts, finish,
-    map_partial, run_xml_loop,
+    collect_shape_attr_values, collect_tag_texts, concat_partial, extract_chart_texts,
+    extract_diagram_texts, finish, map_partial, run_xml_loop,
 };
 use crate::zip_util::{
     PartFailures, make_rels_path, normalize_zip_path, parse_rels, read_doc_props, zip_names,
@@ -505,7 +505,10 @@ pub fn search_pptx_file_with_warnings(
             }
         }
 
-        for descr in failures.absorb(slide_name, collect_attr_values(&xml, &["cNvPr"], "descr")) {
+        for descr in failures.absorb(
+            slide_name,
+            collect_shape_attr_values(&xml, &["cNvPr"], "descr", criteria.exclude_hidden),
+        ) {
             if let Some(h) = highlight_match(
                 &descr,
                 pattern,
@@ -523,7 +526,10 @@ pub fn search_pptx_file_with_warnings(
             }
         }
 
-        for name in failures.absorb(slide_name, collect_attr_values(&xml, &["cNvPr"], "name")) {
+        for name in failures.absorb(
+            slide_name,
+            collect_shape_attr_values(&xml, &["cNvPr"], "name", criteria.exclude_hidden),
+        ) {
             if let Some(h) =
                 highlight_match(&name, pattern, criteria.ignore_width(), MATCH_CONTEXT_CHARS)
             {
@@ -984,6 +990,51 @@ mod truncation_tests {
             (SLIDE, slide_xml),
             (SLIDE_RELS, SLIDE_RELS_BODY.to_string()),
         ]
+    }
+
+    /// `mc:Choice` と `mc:Fallback` に同じ図形を置いた（合成の形。実ファイルでの確認はしていない）スライドと、非表示の図形 1 つ
+    fn shapes_slide() -> String {
+        part(
+            "sld",
+            concat!(
+                r#"<p:cSld><p:spTree>"#,
+                r#"<mc:AlternateContent xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">"#,
+                r#"<mc:Choice><p:sp><p:nvSpPr><p:cNvPr id="2" name="zzdup" descr="zzdupalt"/></p:nvSpPr></p:sp></mc:Choice>"#,
+                r#"<mc:Fallback><p:sp><p:nvSpPr><p:cNvPr id="3" name="zzdup" descr="zzdupalt"/></p:nvSpPr></p:sp></mc:Fallback>"#,
+                r#"</mc:AlternateContent>"#,
+                r#"<p:sp><p:nvSpPr><p:cNvPr id="4" name="zzhid" descr="zzhidalt" hidden="1"/></p:nvSpPr></p:sp>"#,
+            ),
+            "</p:spTree></p:cSld>",
+            false,
+        )
+    }
+
+    fn count(results: &[MatchResult], item_type: ItemType, text: &str) -> usize {
+        results
+            .iter()
+            .filter(|r| r.item_type == item_type && r.full_value == text)
+            .count()
+    }
+
+    #[test]
+    fn shape_name_and_alt_text_in_fallback_are_not_duplicated() {
+        let (results, _) = run(&base_parts(shapes_slide()), &SearchCriteria::default());
+        assert_eq!(count(&results, ItemType::ShapeName, "zzdup"), 1);
+        assert_eq!(count(&results, ItemType::AltText, "zzdupalt"), 1);
+    }
+
+    #[test]
+    fn hidden_shape_is_excluded_only_when_exclude_hidden_is_set() {
+        let on = SearchCriteria {
+            exclude_hidden: true,
+            ..Default::default()
+        };
+        let (results, _) = run(&base_parts(shapes_slide()), &on);
+        assert_eq!(count(&results, ItemType::ShapeName, "zzhid"), 0);
+        assert_eq!(count(&results, ItemType::AltText, "zzhidalt"), 0);
+        let (results, _) = run(&base_parts(shapes_slide()), &SearchCriteria::default());
+        assert_eq!(count(&results, ItemType::ShapeName, "zzhid"), 1);
+        assert_eq!(count(&results, ItemType::AltText, "zzhidalt"), 1);
     }
 
     #[test]

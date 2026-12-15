@@ -12,7 +12,7 @@ use super::xlsx_xml::{
 use crate::criteria::SearchCriteria;
 use crate::matcher::{MATCH_CONTEXT_CHARS, highlight_match};
 use crate::result::{ItemType, MatchResult};
-use crate::xml_util::{collect_attr_values, extract_chart_texts};
+use crate::xml_util::{collect_shape_attr_values, extract_chart_texts};
 use crate::zip_util::{
     PartFailures, make_rels_path, normalize_zip_path, parse_rels, read_doc_props,
     read_zip_entry_result, require,
@@ -444,7 +444,12 @@ pub fn search_xlsx_file_with_warnings(
                         // 代替テキスト（cNvPr の descr 属性）
                         for descr in failures.absorb(
                             &abs_path,
-                            collect_attr_values(&drw_xml, &["cNvPr"], "descr"),
+                            collect_shape_attr_values(
+                                &drw_xml,
+                                &["cNvPr"],
+                                "descr",
+                                criteria.exclude_hidden,
+                            ),
                         ) {
                             if let Some(h) = highlight_match(
                                 &descr,
@@ -463,9 +468,15 @@ pub fn search_xlsx_file_with_warnings(
                             }
                         }
                         // 図形名（cNvPr の name 属性）
-                        for name in failures
-                            .absorb(&abs_path, collect_attr_values(&drw_xml, &["cNvPr"], "name"))
-                        {
+                        for name in failures.absorb(
+                            &abs_path,
+                            collect_shape_attr_values(
+                                &drw_xml,
+                                &["cNvPr"],
+                                "name",
+                                criteria.exclude_hidden,
+                            ),
+                        ) {
                             if let Some(h) = highlight_match(
                                 &name,
                                 pattern,
@@ -835,6 +846,58 @@ mod truncation_tests {
                 && warnings[0].contains("XML が途中で壊れています"),
             "{warnings:?}"
         );
+    }
+
+    /// `mc:Choice` と `mc:Fallback` に同じ図形がある図形シートと、非表示の図形 1 つ
+    const DRAWING_SHAPES: &str = concat!(
+        r#"<xdr:wsDr xmlns:xdr="x" xmlns:a="y" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">"#,
+        r#"<mc:AlternateContent>"#,
+        r#"<mc:Choice><xdr:twoCellAnchor><xdr:sp><xdr:nvSpPr><xdr:cNvPr id="2" name="zzdup" descr="zzdupalt"/></xdr:nvSpPr></xdr:sp></xdr:twoCellAnchor></mc:Choice>"#,
+        r#"<mc:Fallback><xdr:twoCellAnchor><xdr:sp><xdr:nvSpPr><xdr:cNvPr id="3" name="zzdup" descr="zzdupalt"/></xdr:nvSpPr></xdr:sp></xdr:twoCellAnchor></mc:Fallback>"#,
+        r#"</mc:AlternateContent>"#,
+        r#"<xdr:twoCellAnchor><xdr:sp><xdr:nvSpPr><xdr:cNvPr id="4" name="zzhid" descr="zzhidalt" hidden="1"/></xdr:nvSpPr></xdr:sp></xdr:twoCellAnchor>"#,
+        r#"</xdr:wsDr>"#,
+    );
+
+    fn count(results: &[MatchResult], item_type: ItemType, text: &str) -> usize {
+        results
+            .iter()
+            .filter(|r| r.item_type == item_type && r.full_value == text)
+            .count()
+    }
+
+    fn run_shapes(criteria: &SearchCriteria) -> Vec<MatchResult> {
+        run(
+            &[
+                ("xl/worksheets/_rels/sheet1.xml.rels", SHEET_RELS),
+                ("xl/drawings/drawing1.xml", DRAWING_SHAPES),
+            ],
+            criteria,
+            "zz",
+        )
+        .unwrap()
+        .0
+    }
+
+    #[test]
+    fn shape_name_and_alt_text_in_fallback_are_not_duplicated() {
+        let results = run_shapes(&SearchCriteria::default());
+        assert_eq!(count(&results, ItemType::ShapeName, "zzdup"), 1);
+        assert_eq!(count(&results, ItemType::AltText, "zzdupalt"), 1);
+    }
+
+    #[test]
+    fn hidden_shape_is_excluded_only_when_exclude_hidden_is_set() {
+        let on = SearchCriteria {
+            exclude_hidden: true,
+            ..Default::default()
+        };
+        let results = run_shapes(&on);
+        assert_eq!(count(&results, ItemType::ShapeName, "zzhid"), 0);
+        assert_eq!(count(&results, ItemType::AltText, "zzhidalt"), 0);
+        let results = run_shapes(&SearchCriteria::default());
+        assert_eq!(count(&results, ItemType::ShapeName, "zzhid"), 1);
+        assert_eq!(count(&results, ItemType::AltText, "zzhidalt"), 1);
     }
 
     #[test]

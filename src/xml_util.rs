@@ -674,9 +674,11 @@ impl XmlParseHandler for CollectAttrValuesHandler<'_> {
 
 /// 指定したローカルタグ名（複数可）のいずれかを持つ要素から、指定属性の値を収集する。
 /// 例: xlsx テーブル名 `<table name="...">`、スライサー名 `<slicer name="...">`、
-/// 図形の代替テキスト（xlsx `xdr:cNvPr` / docx `wp:docPr` / pptx `p:cNvPr` の `descr` 属性）、
 /// pptx セクション名 `<p:section name="...">`。
 /// 空文字列の属性値は結果から除外する。
+///
+/// 図形の名前・代替テキスト（`cNvPr` / `docPr`）には使わない。`mc:Fallback` の二重ヒットと
+/// `hidden` の図形を避けるため、専用の `collect_shape_attr_values` を使う（`ARCHITECTURE.md` DP-XML-11）。
 ///
 /// 打ち切りは `Err(Truncated)` で返し、`partial` に打ち切りまでに集めた分を持つ。
 pub(crate) fn collect_attr_values(
@@ -691,6 +693,73 @@ pub(crate) fn collect_attr_values(
     };
     let r = run_xml_loop(xml, &mut handler);
     finish(r, handler.results)
+}
+
+/// 図形メタデータ（`cNvPr` / `docPr` の `name`・`descr`）専用の収集。
+/// 汎用の `collect_attr_values` に加えて次の 2 点を扱う。
+/// - `mc:Fallback` の内側にある要素は集めない（`mc:Choice` と同じ図形の二重ヒットを避ける）
+/// - `exclude_hidden` のとき、`hidden="1"` / `hidden="true"` の要素は集めない
+///
+/// 打ち切りの扱いは `collect_attr_values` と同じ。
+pub(crate) fn collect_shape_attr_values(
+    xml: &str,
+    tag_names: &[&str],
+    attr_name: &str,
+    exclude_hidden: bool,
+) -> Result<Vec<String>, Truncated<Vec<String>>> {
+    let mut handler = CollectShapeAttrValuesHandler {
+        inner: CollectAttrValuesHandler {
+            tag_names,
+            attr_name,
+            results: Vec::new(),
+        },
+        exclude_hidden,
+        fallback_depth: 0,
+    };
+    let r = run_xml_loop(xml, &mut handler);
+    finish(r, handler.inner.results)
+}
+
+struct CollectShapeAttrValuesHandler<'a> {
+    inner: CollectAttrValuesHandler<'a>,
+    exclude_hidden: bool,
+    /// `mc:Fallback` の入れ子の深さ。0 より大きい間は集めない
+    fallback_depth: usize,
+}
+
+impl CollectShapeAttrValuesHandler<'_> {
+    fn is_hidden(e: &BytesStart<'_>) -> bool {
+        e.attributes()
+            .flatten()
+            .find(|a| a.key.local_name().as_ref() == "hidden")
+            .is_some_and(|a| matches!(attr_str(&a.value).as_str(), "1" | "true"))
+    }
+
+    fn maybe_collect(&mut self, e: &BytesStart<'_>) {
+        if self.fallback_depth > 0 || (self.exclude_hidden && Self::is_hidden(e)) {
+            return;
+        }
+        self.inner.maybe_collect(e);
+    }
+}
+
+impl XmlParseHandler for CollectShapeAttrValuesHandler<'_> {
+    fn on_start(&mut self, e: &BytesStart<'_>) {
+        if e.local_name().as_ref() == "Fallback" {
+            self.fallback_depth += 1;
+            return;
+        }
+        self.maybe_collect(e);
+    }
+    fn on_empty(&mut self, e: &BytesStart<'_>) {
+        self.maybe_collect(e);
+    }
+    fn on_text(&mut self, _text: &str) {}
+    fn on_end(&mut self, e: &BytesEnd<'_>) {
+        if e.local_name().as_ref() == "Fallback" {
+            self.fallback_depth = self.fallback_depth.saturating_sub(1);
+        }
+    }
 }
 
 struct CollectTagTextsHandler<'a> {
@@ -1186,6 +1255,133 @@ mod text_buffer_tests {
         </root>"#;
         let result = collect_attr_values(xml, &["slicer"], "name").unwrap();
         assert_eq!(result, vec!["Slicer_Region".to_string()]);
+    }
+
+    // ─── collect_shape_attr_values ──────────────────────────
+
+    const MC_NS: &str = r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006""#;
+
+    #[test]
+    fn collect_shape_attr_values_skips_fallback_duplicates() {
+        let xml = format!(
+            r#"<root {MC_NS}><mc:AlternateContent>
+                <mc:Choice><cNvPr id="2" name="Shape A" descr="Alt A"/></mc:Choice>
+                <mc:Fallback><cNvPr id="3" name="Shape A" descr="Alt A"/></mc:Fallback>
+            </mc:AlternateContent></root>"#
+        );
+        let names = collect_shape_attr_values(&xml, &["cNvPr"], "name", false).unwrap();
+        assert_eq!(names, vec!["Shape A".to_string()]);
+        let descrs = collect_shape_attr_values(&xml, &["cNvPr"], "descr", false).unwrap();
+        assert_eq!(descrs, vec!["Alt A".to_string()]);
+    }
+
+    #[test]
+    fn collect_shape_attr_values_keeps_same_name_outside_fallback() {
+        let xml = format!(
+            r#"<root {MC_NS}>
+                <cNvPr name="Same"/>
+                <mc:AlternateContent>
+                    <mc:Choice><cNvPr name="Same"/></mc:Choice>
+                    <mc:Fallback><cNvPr name="Same"/></mc:Fallback>
+                </mc:AlternateContent>
+            </root>"#
+        );
+        let names = collect_shape_attr_values(&xml, &["cNvPr"], "name", false).unwrap();
+        assert_eq!(names, vec!["Same".to_string(), "Same".to_string()]);
+    }
+
+    #[test]
+    fn collect_shape_attr_values_collects_again_after_fallback_closes() {
+        let xml = format!(
+            r#"<root {MC_NS}>
+                <mc:AlternateContent>
+                    <mc:Choice><cNvPr name="In choice"/></mc:Choice>
+                    <mc:Fallback><cNvPr name="In fallback"/></mc:Fallback>
+                </mc:AlternateContent>
+                <cNvPr name="After"/>
+            </root>"#
+        );
+        let names = collect_shape_attr_values(&xml, &["cNvPr"], "name", false).unwrap();
+        assert_eq!(names, vec!["In choice".to_string(), "After".to_string()]);
+    }
+
+    #[test]
+    fn collect_shape_attr_values_nested_fallback_keeps_skipping_until_outer_closes() {
+        let xml = format!(
+            r#"<root {MC_NS}>
+                <mc:Fallback>
+                    <mc:Fallback><cNvPr name="inner"/></mc:Fallback>
+                    <cNvPr name="still skipped"/>
+                </mc:Fallback>
+                <cNvPr name="After"/>
+            </root>"#
+        );
+        let names = collect_shape_attr_values(&xml, &["cNvPr"], "name", false).unwrap();
+        assert_eq!(names, vec!["After".to_string()]);
+    }
+
+    #[test]
+    fn collect_shape_attr_values_self_closing_fallback_does_not_change_depth() {
+        let xml = format!(
+            r#"<root {MC_NS}>
+                <mc:AlternateContent>
+                    <mc:Choice><cNvPr name="A"/></mc:Choice>
+                    <mc:Fallback/>
+                </mc:AlternateContent>
+                <cNvPr name="B"/>
+            </root>"#
+        );
+        let names = collect_shape_attr_values(&xml, &["cNvPr"], "name", false).unwrap();
+        assert_eq!(names, vec!["A".to_string(), "B".to_string()]);
+    }
+
+    #[test]
+    fn collect_shape_attr_values_excludes_hidden_when_requested() {
+        let xml = r#"<root>
+            <cNvPr name="one" descr="d1" hidden="1"/>
+            <cNvPr name="true" descr="d2" hidden="true"/>
+            <cNvPr name="zero" descr="d3" hidden="0"/>
+            <cNvPr name="false" descr="d4" hidden="false"/>
+            <cNvPr name="none" descr="d5"/>
+        </root>"#;
+        let names = collect_shape_attr_values(xml, &["cNvPr"], "name", true).unwrap();
+        assert_eq!(
+            names,
+            vec!["zero".to_string(), "false".to_string(), "none".to_string()]
+        );
+        let descrs = collect_shape_attr_values(xml, &["cNvPr"], "descr", true).unwrap();
+        assert_eq!(
+            descrs,
+            vec!["d3".to_string(), "d4".to_string(), "d5".to_string()]
+        );
+    }
+
+    #[test]
+    fn collect_shape_attr_values_keeps_hidden_when_not_excluding() {
+        let xml = r#"<root>
+            <cNvPr name="one" hidden="1"/>
+            <cNvPr name="true" hidden="true"/>
+            <cNvPr name="none"/>
+        </root>"#;
+        let names = collect_shape_attr_values(xml, &["cNvPr"], "name", false).unwrap();
+        assert_eq!(
+            names,
+            vec!["one".to_string(), "true".to_string(), "none".to_string()]
+        );
+    }
+
+    #[test]
+    fn collect_shape_attr_values_skips_empty_values() {
+        let xml = r#"<root><cNvPr name=""/><cNvPr/><cNvPr name="x"/></root>"#;
+        let names = collect_shape_attr_values(xml, &["cNvPr"], "name", false).unwrap();
+        assert_eq!(names, vec!["x".to_string()]);
+    }
+
+    #[test]
+    fn collect_shape_attr_values_returns_partial_on_truncation() {
+        let t = collect_shape_attr_values(r#"<r><p n="x"/><p n="y"/>"#, &["p"], "n", false)
+            .unwrap_err();
+        assert_eq!(t.partial, vec!["x".to_string(), "y".to_string()]);
     }
 
     // ─── extract_chart_texts / extract_diagram_texts ────────

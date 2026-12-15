@@ -379,8 +379,8 @@ search_xlsx(path)
       ハイパーリンク除外
       コメント xl/comments/commentN.xml
       図形テキスト xl/drawings/drawingN.xml
-        図形の代替テキスト（<xdr:cNvPr descr="...">）→ collect_attr_values() → ItemType::AltText（location: "図形(代替テキスト)"）
-        図形名（<xdr:cNvPr name="...">）→ collect_attr_values() → ItemType::ShapeName（location: "図形"）
+        図形の代替テキスト（<xdr:cNvPr descr="...">）→ collect_shape_attr_values() → ItemType::AltText（location: "図形(代替テキスト)"）
+        図形名（<xdr:cNvPr name="...">）→ collect_shape_attr_values() → ItemType::ShapeName（location: "図形"）
       シート rels の Target に "tables/table" を含む → xl/tables/tableN.xml → parse_table_name() → ItemType::TableName（location: "(テーブル名)"）
       シート rels の Target に "slicers/slicer" を含む → xl/slicers/slicerN.xml → parse_slicer_names() → ItemType::Slicer（location: "(スライサー名)"）
       [include_formulas=true のとき]
@@ -401,8 +401,8 @@ search_xlsx(path)
 ```
 search_docx(path)
   → word/document.xml → 本文段落・表セル
-      図形の代替テキスト（<wp:docPr descr="...">）→ collect_attr_values() → ItemType::AltText（location: "図形(代替テキスト)"）
-      図形名（<wp:docPr name="...">）→ collect_attr_values() → ItemType::ShapeName（location: "図形"）
+      図形の代替テキスト（<wp:docPr descr="...">）→ collect_shape_attr_values() → ItemType::AltText（location: "図形(代替テキスト)"）
+      図形名（<wp:docPr name="...">）→ collect_shape_attr_values() → ItemType::ShapeName（location: "図形"）
       ※ docx は `docPr`（外側のDrawing要素）のみ対象。内側の `pic:cNvPr` は対象外（同一図形で descr/name が重複しうるため二重ヒット回避。xlsx/pptx は逆に `cNvPr` のみが descr/name を持つため対称的に正しい）
   → word/header*.xml, footer*.xml → H&F
   → word/comments.xml → コメント
@@ -450,8 +450,8 @@ search_pptx(path)
   → ppt/slides/slideN.xml → スライド本文（ファイル名の番号順ソート）
       exclude_hidden=true のとき <p:sld show="0"|"false"> のスライドを除外（is_slide_hidden()）
       除外したスライド番号を hidden_slides に記録
-      図形の代替テキスト（<p:cNvPr descr="...">）→ collect_attr_values() → ItemType::AltText（location: "図形(代替テキスト)"）
-      図形名（<p:cNvPr name="...">）→ collect_attr_values() → ItemType::ShapeName（location: "図形"）
+      図形の代替テキスト（<p:cNvPr descr="...">）→ collect_shape_attr_values() → ItemType::AltText（location: "図形(代替テキスト)"）
+      図形名（<p:cNvPr name="...">）→ collect_shape_attr_values() → ItemType::ShapeName（location: "図形"）
       → 各スライドの rels（ppt/slides/_rels/slideN.xml.rels）の Target を走査（既存のグラフ配線を拡張）:
           Target に "chart" を含む → extract_chart_texts() → ItemType::Chart（location: "グラフ"）
           Target に "diagrams/data" を含む → extract_diagram_texts() → ItemType::Diagram（location: "図表"、SmartArt）
@@ -1242,7 +1242,7 @@ ods は `<text:p>` の表示文字列を読むため、この項目の対象外�
 **結論**: XML 処理の共通部品は `xml_util.rs` に集約する。**OOXML 共通のものを `excel/xlsx_xml.rs` に置かない**。
 **壊れ方**: OOXML 共通のヘルパーを `excel/xlsx_xml.rs` に置くと、`word/ → excel/` と `powerpoint/ → excel/` という依存グラフに無い辺が実装側にだけ生まれる（実際に発生していた）。
 
-ST_OnOff 属性判定（`wml_is_on()` — `<w:strike>` / `<w:vanish>` 共通の ON/OFF 判定）/ DrawingML 取り消し線判定（`dml_is_strike()`）/ run-level テキスト収集（`WmlRunState` / `DmlRunState`）/ XML 初期化共通化（`make_xml_reader()`: `trim_text=false` を設定）/ テキストバッファ抽象化（`TextBuffer`: push/take/clear）/ 属性値デコード（`attr_str(value: &str)`。参照の解決規則は DP-XML-10）/ イベントループ共通化（`XmlParseHandler` trait + `run_xml_loop()` / `run_xml_loop_with()`（`trim_text` を指定する版）。既定実装の扱いは DP-XML-6、打ち切りの検知と戻り値は DP-XML-9 参照）/ 属性値収集（`collect_attr_values(xml, tag_names: &[&str], attr_name: &str)`: 指定したローカルタグ名のいずれかを持つ要素から属性値を集める汎用ヘルパー。xlsx テーブル名・スライサー名、3形式共通の図形代替テキスト、pptx セクション名の実装で共用）/ タグテキスト収集（`collect_tag_texts(xml, local_name)`）/ グラフテキスト抽出（`extract_chart_texts()`: DrawingML `a:t` + 数値以外の `c:v`）/ SmartArt テキスト抽出（`extract_diagram_texts()`）を定義。後者3つは OOXML 共通で、xlsx / docx / pptx が使う（**Excel 固有ではないので `excel/xlsx_xml.rs` には置かない**。以前ここにあったため `word/ → excel/` と `powerpoint/ → excel/` という、上の依存グラフに無い辺が実装側にだけ存在していた）。PowerPoint 専用の `extract_pptx_comment_texts()` は `powerpoint/pptx.rs` が持つ。全フォーマット（docx/pptx/xlsx/odf）が `run_xml_loop` 経由でイベントループを共通化。ODF 固有の取り消し線スタイル収集は `odf/mod.rs::collect_strike_styles()` が別途担当。`trim_text(true)` に依存するパース（rels・`parse_workbook_sheets` / `parse_strike_xf_indices` / `parse_date_xf_indices`・ODF の `collect_strike_styles`）は `run_xml_loop_with(xml, handler, true)` を使う。docProps の 2 ハンドラー（`LabeledPropsHandler`・`CustomPropsHandler`）は実体参照を扱うため `run_xml_loop` で読み、トリムをハンドラー側で行う（DP-XML-8）。例外: `parse_date1904`（xlsx_xml.rs）は最初の `workbookPr` で、`is_slide_hidden`（pptx.rs）は最初に現れる要素で、それぞれ判定して打ち切るため、直接ループを維持。
+ST_OnOff 属性判定（`wml_is_on()` — `<w:strike>` / `<w:vanish>` 共通の ON/OFF 判定）/ DrawingML 取り消し線判定（`dml_is_strike()`）/ run-level テキスト収集（`WmlRunState` / `DmlRunState`）/ XML 初期化共通化（`make_xml_reader()`: `trim_text=false` を設定）/ テキストバッファ抽象化（`TextBuffer`: push/take/clear）/ 属性値デコード（`attr_str(value: &str)`。参照の解決規則は DP-XML-10）/ イベントループ共通化（`XmlParseHandler` trait + `run_xml_loop()` / `run_xml_loop_with()`（`trim_text` を指定する版）。既定実装の扱いは DP-XML-6、打ち切りの検知と戻り値は DP-XML-9 参照）/ 属性値収集（`collect_attr_values(xml, tag_names: &[&str], attr_name: &str)`: 指定したローカルタグ名のいずれかを持つ要素から属性値を集める汎用ヘルパー。xlsx テーブル名・スライサー名、pptx セクション名の実装で共用）/ 図形メタデータの収集（`collect_shape_attr_values(xml, tag_names, attr_name, exclude_hidden)`: 図形の名前・代替テキスト（`cNvPr` / `docPr`）専用。`mc:Fallback` の中を読まず、`exclude_hidden` のとき `hidden` の図形を除く。DP-XML-11）/ タグテキスト収集（`collect_tag_texts(xml, local_name)`）/ グラフテキスト抽出（`extract_chart_texts()`: DrawingML `a:t` + 数値以外の `c:v`）/ SmartArt テキスト抽出（`extract_diagram_texts()`）を定義。後者3つは OOXML 共通で、xlsx / docx / pptx が使う（**Excel 固有ではないので `excel/xlsx_xml.rs` には置かない**。以前ここにあったため `word/ → excel/` と `powerpoint/ → excel/` という、上の依存グラフに無い辺が実装側にだけ存在していた）。PowerPoint 専用の `extract_pptx_comment_texts()` は `powerpoint/pptx.rs` が持つ。全フォーマット（docx/pptx/xlsx/odf）が `run_xml_loop` 経由でイベントループを共通化。ODF 固有の取り消し線スタイル収集は `odf/mod.rs::collect_strike_styles()` が別途担当。`trim_text(true)` に依存するパース（rels・`parse_workbook_sheets` / `parse_strike_xf_indices` / `parse_date_xf_indices`・ODF の `collect_strike_styles`）は `run_xml_loop_with(xml, handler, true)` を使う。docProps の 2 ハンドラー（`LabeledPropsHandler`・`CustomPropsHandler`）は実体参照を扱うため `run_xml_loop` で読み、トリムをハンドラー側で行う（DP-XML-8）。例外: `parse_date1904`（xlsx_xml.rs）は最初の `workbookPr` で、`is_slide_hidden`（pptx.rs）は最初に現れる要素で、それぞれ判定して打ち切るため、直接ループを維持。
 
 #### DP-XML-2: **`RunFilter`（xml_util.rs）は run 単位のテキスト除外条件を集約する構造体**
 
@@ -1293,6 +1293,14 @@ ODF 3パーサー共通の「trim → `highlight_match` → `results.push`」ヘ
 **壊れ方**: 以前は `resolve_ref()` が定義済みの 5 つしか解決せず、それ以外の参照を捨てていた（`東京&#12354;大阪` は `東京大阪` として検索された）。CDATA は `_ => {}` で捨てていた。`attr_str()` は `quick_xml::escape::unescape()` の失敗を `unwrap_or_default()` で潰していたので、未定義の参照や裸の `&` が 1 つあると、代替テキストなどの値全体が空になった。
 **理由**: 原文のまま残すと、テキストが消えず、前後の文字もつながらない。C0 制御文字を戻さないのは、`\x01` `\x02` が検索結果のマッチマーカー（「主要な型・構造体」）と衝突するため。参照経由のものはここで原文のまま残す。XML に生で書かれた制御文字は、Text・CDATA のどちらでもそのまま抽出テキストに入る（quick-xml の Reader は文字を検証しない）ので、マッチと結果の出口で置き換える（DP-PARSER-7）。本文と属性で規則を分けないのは、片方だけ直すと同じ取りこぼしが残るため（判定は `resolve_ref()` の 1 か所）。
 **回帰テスト**: `xml_util.rs` の `run_xml_loop_resolves_*`・`run_xml_loop_keeps_*`・`run_xml_loop_delivers_cdata_as_text`・`attr_str_resolves_references_like_body_text`、`tests/integration/xml_references.rs`。
+
+#### DP-XML-11: **図形の名前・代替テキストは `mc:Fallback` の中を読まず、`exclude_hidden` のときは `hidden` の図形を除く**（`xml_util.rs::collect_shape_attr_values`）
+
+**結論**: 図形の名前（`name`）と代替テキスト（`descr`）を `cNvPr` / `docPr` から集める xlsx・docx・pptx の 6 か所は、汎用の `collect_attr_values` ではなく `collect_shape_attr_values` を使う。(1) `mc:Fallback` の内側にある要素は集めず、`mc:Choice` 側だけを読む。(2) `exclude_hidden` が真のとき、`hidden="1"` または `hidden="true"` の要素は集めない。偽のときは `hidden` を見ない。
+**壊れ方**: 汎用の `collect_attr_values` はタグ名と属性名しか見ない。`mc:Choice` と `mc:Fallback` の両方に同じ図形があると同じ名前が 2 回ヒットし、`hidden` の図形も `exclude_hidden` の ON で除外されなかった。
+**理由**: 汎用関数に判定を足すと、表名・スライサー名・セクション名の用途にも影響が及ぶので、図形専用のハンドラーに分けた（2026-12-15 ユーザー決定）。Fallback は入れ子の深さで数える。自己閉じの `<mc:Fallback/>` は中身がないので深さを変えない。
+**残る限界**: (1) 判定は各図形自身の `hidden` 属性だけで、非表示にしたグループの中の図形は、図形自身に `hidden` が付いていなければ除外されない。(2) docx の `w:del`（変更履歴で削除）内の `docPr` は除外しない。(3) 実ファイルでの再現は未確認。`tests/fixtures/GIF/` の Office ファイルには、Fallback 内の名前付き図形も `hidden="1"` の図形も無く、テストは合成 XML による。
+**回帰テスト**: `xml_util.rs` の `collect_shape_attr_values_*`、`xlsx.rs`・`docx.rs`・`pptx.rs` の `truncation_tests` 内 `shape_name_and_alt_text_in_fallback_are_not_duplicated`・`hidden_shape_is_excluded_only_when_exclude_hidden_is_set`。
 
 ### Excel 固有
 
