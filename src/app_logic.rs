@@ -610,7 +610,7 @@ impl ChipSummary {
 }
 
 /// 文字列欄が既定から変わっているか。前後の空白は無視する（空白だけ＝既定の空）。
-fn text_changed(value: &str, default: &str) -> bool {
+pub fn text_changed(value: &str, default: &str) -> bool {
     value.trim() != default.trim()
 }
 

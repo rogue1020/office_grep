@@ -1,6 +1,8 @@
 //! 入力部: フォルダ行・パターン行・条件チップ行とポップオーバー、☰ メニュー（spec §1）。
 use egui::{RichText, Ui};
-use office_grep::app_logic::{ChipState, apply_regex_toggle, chip_summary, reset_chip_groups};
+use office_grep::app_logic::{
+    ChipState, apply_regex_toggle, chip_summary, reset_chip_groups, text_changed,
+};
 use office_grep::session::FormState;
 
 use crate::app::{
@@ -301,18 +303,13 @@ fn on_off(v: bool) -> &'static str {
     if v { "オン" } else { "オフ" }
 }
 
-/// 文字列欄が既定から変わっているか（前後の空白は無視。`chip_summary` と同じ基準）。
-fn text_differs(value: &str, default: &str) -> bool {
-    value.trim() != default.trim()
-}
-
 /// 既定から変わった欄の横に出す、weak な「既定: …」。
 fn default_note(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(format!("既定: {text}")).weak().small());
 }
 
 fn text_default_note(ui: &mut Ui, value: &str, default: &str) {
-    if text_differs(value, default) {
+    if text_changed(value, default) {
         default_note(
             ui,
             if default.trim().is_empty() {
@@ -621,8 +618,8 @@ fn advanced_popover(ui: &mut Ui, state: &mut AppState) {
                         );
                 handle_input_field_enter(ui, &before, state);
             });
-            if text_differs(&state.form.modified_after_str, &d.modified_after_str)
-                || text_differs(&state.form.modified_before_str, &d.modified_before_str)
+            if text_changed(&state.form.modified_after_str, &d.modified_after_str)
+                || text_changed(&state.form.modified_before_str, &d.modified_before_str)
             {
                 default_note(ui, "空");
             }

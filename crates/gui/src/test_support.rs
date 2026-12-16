@@ -172,8 +172,6 @@ pub fn state_with_hits(files: &[(&str, usize)]) -> AppState {
 }
 
 /// 指定位置での左クリック（kittest の Node にない「要素の外側」のクリック用）。
-// T6/T8 で使う。
-#[allow(dead_code)]
 pub fn click_at(h: &egui_kittest::Harness<'static, AppState>, pos: egui::Pos2) {
     h.event(egui::Event::PointerMoved(pos));
     for pressed in [true, false] {

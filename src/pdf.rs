@@ -85,7 +85,7 @@ pub fn search_pdf_file_with_warnings(
         .to_string_lossy()
         .to_string();
 
-    let results = search_pdf_text(&text, &file_path_str, &file_name, criteria, pattern)?;
+    let results = search_pdf_text(&text, &file_path_str, &file_name, criteria, pattern);
     Ok((
         results,
         partial_failure_warning(&failed_pages).into_iter().collect(),
@@ -227,7 +227,7 @@ pub(crate) fn search_pdf_text(
     file_name: &str,
     criteria: &SearchCriteria,
     pattern: &Regex,
-) -> Result<Vec<MatchResult>, String> {
+) -> Vec<MatchResult> {
     let mut results = Vec::new();
     let effective_pattern = pattern;
 
@@ -317,7 +317,7 @@ pub(crate) fn search_pdf_text(
         }
     }
 
-    Ok(results)
+    results
 }
 
 pub(crate) struct PdfParser;
@@ -378,8 +378,7 @@ mod tests {
         };
         let pattern = build_pattern("hello", false, false, true).unwrap();
 
-        let results =
-            search_pdf_text(text, "/path/test.pdf", "test.pdf", &criteria, &pattern).unwrap();
+        let results = search_pdf_text(text, "/path/test.pdf", "test.pdf", &criteria, &pattern);
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].sheet_or_section, "");
@@ -398,8 +397,7 @@ mod tests {
         };
         let pattern = build_pattern("hello", false, false, true).unwrap();
 
-        let results =
-            search_pdf_text(text, "/path/test.pdf", "test.pdf", &criteria, &pattern).unwrap();
+        let results = search_pdf_text(text, "/path/test.pdf", "test.pdf", &criteria, &pattern);
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].sheet_or_section, "ページ2");
@@ -417,8 +415,7 @@ mod tests {
         };
         let pattern = build_pattern("hello", false, false, true).unwrap();
 
-        let results =
-            search_pdf_text(text, "/path/test.pdf", "test.pdf", &criteria, &pattern).unwrap();
+        let results = search_pdf_text(text, "/path/test.pdf", "test.pdf", &criteria, &pattern);
 
         // "hello" だけマッチ、空行や "world" はスキップ or 非マッチ
         assert_eq!(results.len(), 1);
@@ -435,8 +432,7 @@ mod tests {
         };
         let pattern = build_pattern("hello", false, false, true).unwrap();
 
-        let results =
-            search_pdf_text(text, "/path/test.pdf", "test.pdf", &criteria, &pattern).unwrap();
+        let results = search_pdf_text(text, "/path/test.pdf", "test.pdf", &criteria, &pattern);
 
         assert!(results.is_empty());
     }
@@ -457,8 +453,7 @@ mod tests {
         // （DP-PDF-5 対応）。
         let pattern = crate::matcher::build_fuzzy_pdf_pattern("hello", false, false, true).unwrap();
 
-        let results =
-            search_pdf_text(text, "/path/test.pdf", "test.pdf", &criteria, &pattern).unwrap();
+        let results = search_pdf_text(text, "/path/test.pdf", "test.pdf", &criteria, &pattern);
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].full_value, "h e l l o world");
@@ -480,8 +475,7 @@ mod tests {
         let pattern =
             crate::matcher::build_fuzzy_pdf_pattern("利用者情報", false, false, true).unwrap();
 
-        let results =
-            search_pdf_text(text, "/path/test.pdf", "test.pdf", &criteria, &pattern).unwrap();
+        let results = search_pdf_text(text, "/path/test.pdf", "test.pdf", &criteria, &pattern);
 
         assert_eq!(results.len(), 1);
     }
@@ -499,8 +493,7 @@ mod tests {
         let pattern =
             crate::matcher::build_fuzzy_pdf_pattern("利用者情報", false, false, true).unwrap();
 
-        let results =
-            search_pdf_text(text, "/path/test.pdf", "test.pdf", &criteria, &pattern).unwrap();
+        let results = search_pdf_text(text, "/path/test.pdf", "test.pdf", &criteria, &pattern);
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].location, "行3");
@@ -519,8 +512,7 @@ mod tests {
         let pattern =
             crate::matcher::build_fuzzy_pdf_pattern("利用者情報", false, false, true).unwrap();
 
-        let results =
-            search_pdf_text(text, "/path/test.pdf", "test.pdf", &criteria, &pattern).unwrap();
+        let results = search_pdf_text(text, "/path/test.pdf", "test.pdf", &criteria, &pattern);
 
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].location, "行1");
@@ -549,8 +541,7 @@ mod tests {
         )
         .unwrap();
 
-        let results =
-            search_pdf_text(text, "/path/test.pdf", "test.pdf", &criteria, &pattern).unwrap();
+        let results = search_pdf_text(text, "/path/test.pdf", "test.pdf", &criteria, &pattern);
 
         assert_eq!(
             results.len(),
@@ -573,8 +564,7 @@ mod tests {
         let pattern =
             crate::matcher::build_fuzzy_pdf_pattern("利用者情報", false, false, true).unwrap();
 
-        let results =
-            search_pdf_text(text, "/path/test.pdf", "test.pdf", &criteria, &pattern).unwrap();
+        let results = search_pdf_text(text, "/path/test.pdf", "test.pdf", &criteria, &pattern);
 
         assert_eq!(results.len(), 1);
         assert!(
@@ -597,8 +587,7 @@ mod tests {
         let pattern =
             crate::matcher::build_fuzzy_pdf_pattern("利用者情報", false, false, true).unwrap();
 
-        let results =
-            search_pdf_text(text, "/path/test.pdf", "test.pdf", &criteria, &pattern).unwrap();
+        let results = search_pdf_text(text, "/path/test.pdf", "test.pdf", &criteria, &pattern);
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].full_value, "利用者 情報ＩＤ");
@@ -619,8 +608,7 @@ mod tests {
         let pattern =
             crate::matcher::build_fuzzy_pdf_pattern("利用者情報", false, false, true).unwrap();
 
-        let results =
-            search_pdf_text(text, "/path/test.pdf", "test.pdf", &criteria, &pattern).unwrap();
+        let results = search_pdf_text(text, "/path/test.pdf", "test.pdf", &criteria, &pattern);
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].sheet_or_section, "ページ2");
@@ -644,8 +632,7 @@ mod tests {
         // pattern 引数は search_pattern と無関係な "zzz" から構築する
         let pattern = build_pattern("zzz", false, false, true).unwrap();
 
-        let results =
-            search_pdf_text(text, "/path/test.pdf", "test.pdf", &criteria, &pattern).unwrap();
+        let results = search_pdf_text(text, "/path/test.pdf", "test.pdf", &criteria, &pattern);
 
         assert_eq!(
             results.len(),
@@ -814,8 +801,7 @@ mod tests {
         };
         let pattern = build_pattern("hello", false, false, true).unwrap();
 
-        let results =
-            search_pdf_text(&text, "/path/test.pdf", "test.pdf", &criteria, &pattern).unwrap();
+        let results = search_pdf_text(&text, "/path/test.pdf", "test.pdf", &criteria, &pattern);
 
         assert_eq!(results.len(), 1);
         assert_eq!(
@@ -883,8 +869,7 @@ mod tests {
         // （呼び出し側の実際の構築経路に揃えるため build_fuzzy_pdf_pattern を使う）
         let pattern = crate::matcher::build_fuzzy_pdf_pattern("^情報", true, false, true).unwrap();
 
-        let results =
-            search_pdf_text(text, "/path/test.pdf", "test.pdf", &criteria, &pattern).unwrap();
+        let results = search_pdf_text(text, "/path/test.pdf", "test.pdf", &criteria, &pattern);
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].location, "行2");

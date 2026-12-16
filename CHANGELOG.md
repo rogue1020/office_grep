@@ -2,6 +2,14 @@
 
 ---
 
+## 2026-12-16 重複した関数と、要らなくなった指定を整理した
+
+**変更:** `input_panel.rs` の `text_differs` を削除し、同じ中身の `app_logic::text_changed` を公開して使う。使われるようになっていた `test_support.rs` の `click_at` から `#[allow(dead_code)]` を外した。失敗しない `pdf.rs` の `search_pdf_text` は、`Result` をやめて `Vec` を返す。挙動は変えていない。
+
+**確認済み:** `cargo test --workspace`、`cargo lint`、`cargo fmt --check`。
+
+---
+
 ## 2026-12-16 calamine を 0.40 に更新し、.xls のセル数に上限を設けた
 
 **変更:** calamine 0.39 → 0.40（`cfb` 0.16 → 0.17）。`.xls` を開くときに `XlsOptions::max_cells` で、ブック全体のセル数（空セルを含む。値の範囲と数式の範囲を別々に数えた合計）を 4,000 万に制限した。超えるファイルは、超えた時点のシートの配列を確保せずにエラーになり、スキップ一覧に載る。
