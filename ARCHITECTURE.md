@@ -71,7 +71,7 @@ office_grep/                  ← workspace root ＝ office_grep (lib)
   assets/                     埋め込みフォント
   crates/gui/src/             main.rs / app.rs / input_panel.rs / results_toolbar.rs /
                               results_view.rs / detail_pane.rs / theme.rs / widgets.rs /
-                              test_support.rs（#[cfg(test)]）
+                              startup_error.rs / test_support.rs（#[cfg(test)]）
 ```
 
 **分割の理由**（2026-08-28 実測、数値は今後の変更で増減する）: 分割前は `src/main.rs` が `src/lib.rs` と同じ全モジュールを `mod` で
@@ -165,7 +165,7 @@ main.rs
 | egui_inbox | UI スレッドへの非同期通知チャネル（CSV 保存結果の安全な受渡）。実体は mpsc + repaint 要求のラッパーで自前実装コストは低いが、置き換え動機は egui マイナー版結合の解消のみで緊急性なし（2026-07-23 検討・現状維持） |
 | egui-notify | トースト通知ウィジェット（保存成功・エラー・条件保存結果）。自前実装はアニメーション/スタッキング実装コストが高く、外部クレートに委ねる方が合理的（2026-07-23 検討・現状維持） |
 | egui_table | 仮想スクロールテーブル（rerun-io 製。結果テーブル・全件連続表示）。仮想スクロールの自作は高コストで代替クレートも実質デファクトのため代替なし（2026-07-23 検討・現状維持） |
-| rfd | ネイティブファイル/フォルダ選択ダイアログ |
+| rfd | ネイティブのファイル/フォルダ選択ダイアログと、起動失敗のメッセージ（DP-UI-13） |
 | walkdir | ディレクトリ再帰探索。並列版の `jwalk` を検討したが、crates.io の説明文が「`dua-core` を使うこと」に置き換わった事実上の非推奨クレートで、後継の `dua-core` も特定アプリ（dua CLI）専用の内部クレート（公開ドキュメントなし）のため不採用。`ignore`（ripgrep傘下、`WalkBuilder::build_parallel` で並列化可能）も検討した。ただし内部で walkdir 自体に依存しており「置き換え」にはならない。`crossbeam-deque`（rayon-core 経由）・`same-file`/`winapi-util`（walkdir 経由）は既にツリーに存在するため、実際の純増は `globset`（とその依存）のみに留まる。その効果もネットワーク共有等 I/O レイテンシが高い環境に限られ実測なしには見込めず、`enumerate_target_files`（`searcher.rs`）のコールバック方式への書き換えコストに見合わないため不採用（2026-09-14 検討） |
 | zip | ZIP展開（Office形式はすべてZIPベース） |
 | open | ファイル/URLを外部アプリで開く |
@@ -1580,6 +1580,18 @@ TextEdit の内側の余白は、0.36 ではウィジェット内の固定値 `(
 **トレードオフ**: フォントの設定はテーマ共通なので、ダークテーマの日本語も太くなり、Ubuntu-Light より重く見える。
 **太さを変えるとき**: 文字送りは太さで変わりうる（HVAR あり）。wght 100 → 400 で GUI のソースに現れる字の幅は変わらないことを確認済みだが、ベトナム語のラテン文字など文書側の一部の字は変わる。行の高さは変わらない（MVAR なし）。
 **回帰テスト**: `japanese_font_is_drawn_heavier_than_the_thin_default_weight`。
+
+#### DP-UI-13: **描画は `glow`（OpenGL 2.0 以上）のままにし、起動に失敗したらダイアログで知らせる**（`main.rs` / `startup_error.rs`）
+
+**結論**: `eframe` の描画は `glow`。OpenGL 2.0 を使えない環境では起動できない（2026-12-16、`vGPU` を無効にした Windows Sandbox で確認）。コンソールを持たない（DP-UI-2）ので、`run_native` が `Err` を返したら `rfd::MessageDialog` で知らせる。要件を添えるのは、アプリを作り始める前の描画の失敗（`OpenGL` / `Glutin` / `NoGlutinConfigs`）だけで、ほかの失敗は「エラーが起きたため終了します」にする。この 3 種類は毎フレームの描画でも返る（eframe 0.37.0 の `glow_integration.rs`）ので、種類だけでは起動の失敗か分からない。GL の初期化はアプリ生成より前に走るため、`run_native` に渡すクロージャが呼ばれたかで分ける。
+
+**壊れ方**: ダイアログを出さないと、ダブルクリックしても画面に何も出ない。
+
+**`wgpu` を見送った理由**（2026-12-16 の試作。`eframe` の feature を `glow` から `wgpu` に差し替えただけで、コミットしていない）: GPU の無い Sandbox でも起動し（WARP、DX12）、画面は同じだった。一方で、(1) 連続描画中は 16 論理コアのうち約 13 コアを使って 10.7fps（待機中の CPU は 0）。検索中は 100ms ごとに描き直すので検索と CPU を取り合うと考えられる（検索時間は未実測）。(2) exe が 29.1MB → 36.3MB。(3) `wgpu-hal` → `gpu-allocator` 経由で `windows` クレートが依存に入り、ウイルス対策の誤検知を避けるために除外しているという方針（`docs/SECURITY.md` S-8）と食い違う（検知への影響は未検証）。(4) GPU のある環境でも描画が Vulkan に変わり、待機中のメモリが約 107MB → 150〜160MB になる。
+
+**見直すとき**: GPU が使えない環境で使う必要が出たら。CPU 描画のときに描き直しを減らすことと、`windows` クレートの扱いを併せて決める。内蔵 GPU の実機では確かめていない。
+
+**回帰テスト**: `opengl_failure_states_the_requirement_and_the_cause` / `other_failure_does_not_blame_graphics` / `gl_error_after_start_does_not_state_the_requirement`（文面だけ。ダイアログの表示は Sandbox で目視）。
 
 ### ビルド・依存管理
 

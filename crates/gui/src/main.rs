@@ -5,6 +5,7 @@ mod detail_pane;
 mod input_panel;
 mod results_toolbar;
 mod results_view;
+mod startup_error;
 #[cfg(test)]
 mod test_support;
 mod theme;
@@ -22,12 +23,19 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
 
-    eframe::run_native(
+    // アプリを作り始めたか。作る前の描画の失敗だけを「起動できない」と知らせる（DP-UI-13）
+    let mut started = false;
+    let result = eframe::run_native(
         "OfficeGrep",
         options,
         Box::new(|cc| {
+            started = true;
             egui_extras::install_image_loaders(&cc.egui_ctx);
             Ok(Box::new(OfficeGrepApp::new(cc)))
         }),
-    )
+    );
+    if let Err(error) = &result {
+        startup_error::show(error, started);
+    }
+    result
 }

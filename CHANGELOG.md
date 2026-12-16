@@ -2,6 +2,18 @@
 
 ---
 
+## 2026-12-16 起動に失敗したら、ダイアログで知らせるようにした
+
+**変更:** `eframe::run_native` が失敗したら、`rfd` のメッセージダイアログを出して終了する（`startup_error.rs`）。アプリを作る前の描画の失敗には、OpenGL 2.0 以上が必要なことを添える。README と `docs/KNOWN_LIMITATIONS.md` に要件を書いた（`ARCHITECTURE.md` DP-UI-13）。依存は増やしていない。
+
+**経緯:** 仮想 GPU を無効にした Windows Sandbox で、終了コード 1 で終了し、画面には何も出ないことを確認した。CPU で描画できる `wgpu` への切り替えは試作して見送った（実測は DP-UI-13）。
+
+**確認済み:** 文面のテスト 3 件（実装前に失敗することを確認）。`cargo test --workspace`、`cargo lint`、`cargo fmt --check`。release ビルドで、仮想 GPU なしの Sandbox にはダイアログが出て、仮想 GPU ありでは起動すること。
+
+**未確認:** 物理 PC や、リモートデスクトップ越しでの失敗のしかた。
+
+---
+
 ## 2026-12-16 重複した関数と、要らなくなった指定を整理した
 
 **変更:** `input_panel.rs` の `text_differs` を削除し、同じ中身の `app_logic::text_changed` を公開して使う。使われるようになっていた `test_support.rs` の `click_at` から `#[allow(dead_code)]` を外した。失敗しない `pdf.rs` の `search_pdf_text` は、`Result` をやめて `Vec` を返す。挙動は変えていない。
