@@ -583,10 +583,6 @@ pub fn parse_naive_date(s: &str) -> Option<chrono::NaiveDate> {
     chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()
 }
 
-/// `AppState::background_mode` の既定値。`FormState` の外にある唯一のチップ対象
-/// （条件の保存対象外。`chip_summary` / `reset_chip_groups` が引数で受け取る）。
-pub const DEFAULT_BACKGROUND_MODE: bool = true;
-
 /// 条件チップ 1 つぶんの表示状態。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChipState {
@@ -647,7 +643,7 @@ fn option_defaults(use_regex: bool) -> (bool, bool) {
 /// フィールドとチップの対応は計画 D2 の表が正典。`FormState` を `..` なしで
 /// 分割代入しているので、フィールドを足すとここがコンパイルエラーになり、
 /// どのチップに属するか（あるいはどれにも属さないか）の判断を強制する。
-pub fn chip_summary(form: &FormState, background_mode: bool) -> ChipSummary {
+pub fn chip_summary(form: &FormState) -> ChipSummary {
     let FormState {
         // チップ外（行 1・行 2）
         folder_path: _,
@@ -751,7 +747,6 @@ pub fn chip_summary(form: &FormState, background_mode: bool) -> ChipSummary {
             text_changed(max_file_size_mb_str, &d.max_file_size_mb_str),
             text_changed(search_timeout_str, &d.search_timeout_str),
             *max_search_threads != d.max_search_threads,
-            background_mode != DEFAULT_BACKGROUND_MODE,
         ]
         .iter()
         .filter(|b| **b)
@@ -771,7 +766,7 @@ pub fn chip_summary(form: &FormState, background_mode: bool) -> ChipSummary {
 /// フォルダ・パターン・正規表現（行 1・行 2 の値）は保つ。正規表現 ON のままなら、
 /// case_sensitive / distinguish_width は正規表現モードの既定（true）にする
 /// （`apply_session` の補正と同じ不変条件）。
-pub fn reset_chip_groups(form: &mut FormState, background_mode: &mut bool) {
+pub fn reset_chip_groups(form: &mut FormState) {
     let folder_path = std::mem::take(&mut form.folder_path);
     let search_pattern = std::mem::take(&mut form.search_pattern);
     let use_regex = form.use_regex;
@@ -784,7 +779,6 @@ pub fn reset_chip_groups(form: &mut FormState, background_mode: &mut bool) {
     let (cs, dw) = option_defaults(use_regex);
     form.case_sensitive = cs;
     form.distinguish_width = dw;
-    *background_mode = DEFAULT_BACKGROUND_MODE;
 }
 
 /// `.*` トグルを押した直後に呼ぶ。`form.use_regex` はトグル後の値。
@@ -803,7 +797,6 @@ pub fn build_criteria(
     form: &FormState,
     actual_pattern: String,
     actual_exclude: String,
-    background_mode: bool,
     restrict_to_files: Vec<PathBuf>,
 ) -> SearchCriteria {
     SearchCriteria {
@@ -844,7 +837,6 @@ pub fn build_criteria(
         // max_search_threads のクランプは呼び出し元（apply_session）の責務。
         // build_criteria はフォーム値をそのまま渡す。
         max_search_threads: form.max_search_threads,
-        background_mode,
         restrict_to_files,
     }
 }
@@ -1664,7 +1656,7 @@ mod tests {
             search_timeout_str: "30".to_string(),
             ..FormState::default()
         };
-        let criteria = build_criteria(&form, "escaped".to_string(), "".to_string(), false, vec![]);
+        let criteria = build_criteria(&form, "escaped".to_string(), "".to_string(), vec![]);
 
         assert_eq!(criteria.folder_path, std::path::PathBuf::from("C:/work"));
         assert_eq!(criteria.search_pattern, "escaped");
@@ -1682,7 +1674,7 @@ mod tests {
             modified_before_str: "2024-12-31".to_string(),
             ..FormState::default()
         };
-        let criteria = build_criteria(&form, String::new(), String::new(), false, vec![]);
+        let criteria = build_criteria(&form, String::new(), String::new(), vec![]);
 
         assert_eq!(
             criteria.modified_after,
@@ -1700,7 +1692,7 @@ mod tests {
             modified_after_str: "not-a-date".to_string(),
             ..FormState::default()
         };
-        let criteria = build_criteria(&form, String::new(), String::new(), false, vec![]);
+        let criteria = build_criteria(&form, String::new(), String::new(), vec![]);
         assert_eq!(criteria.modified_after, None);
     }
 
@@ -1710,7 +1702,7 @@ mod tests {
             max_file_size_mb_str: "abc".to_string(),
             ..FormState::default()
         };
-        let criteria = build_criteria(&form, String::new(), String::new(), false, vec![]);
+        let criteria = build_criteria(&form, String::new(), String::new(), vec![]);
         assert_eq!(criteria.max_file_size_mb, 50);
     }
 
@@ -1720,7 +1712,7 @@ mod tests {
             max_file_size_mb_str: "99999999999999".to_string(),
             ..FormState::default()
         };
-        let criteria = build_criteria(&form, String::new(), String::new(), false, vec![]);
+        let criteria = build_criteria(&form, String::new(), String::new(), vec![]);
         assert_eq!(criteria.max_file_size_mb, 10_240);
     }
 
@@ -1730,15 +1722,8 @@ mod tests {
             search_timeout_str: "x".to_string(),
             ..FormState::default()
         };
-        let criteria = build_criteria(&form, String::new(), String::new(), false, vec![]);
+        let criteria = build_criteria(&form, String::new(), String::new(), vec![]);
         assert_eq!(criteria.search_timeout_secs, 60);
-    }
-
-    #[test]
-    fn test_build_criteria_background_mode_propagated() {
-        let form = FormState::default();
-        let criteria = build_criteria(&form, String::new(), String::new(), true, vec![]);
-        assert!(criteria.background_mode);
     }
 
     #[test]
@@ -1747,14 +1732,14 @@ mod tests {
             file_not_contains: "  sensitive  ".to_string(),
             ..FormState::default()
         };
-        let criteria = build_criteria(&form, String::new(), String::new(), false, vec![]);
+        let criteria = build_criteria(&form, String::new(), String::new(), vec![]);
         assert_eq!(criteria.file_not_contains, "sensitive");
     }
 
     #[test]
     fn test_build_criteria_file_not_contains_empty() {
         let form = FormState::default();
-        let criteria = build_criteria(&form, String::new(), String::new(), false, vec![]);
+        let criteria = build_criteria(&form, String::new(), String::new(), vec![]);
         assert_eq!(criteria.file_not_contains, "");
     }
 
@@ -2090,7 +2075,7 @@ mod tests {
 
     #[test]
     fn chip_summary_default_form_is_unmodified() {
-        let s = chip_summary(&FormState::default(), DEFAULT_BACKGROUND_MODE);
+        let s = chip_summary(&FormState::default());
         assert_eq!(flags(&s), [false; 4]);
         assert_eq!(s.types.summary, "すべて");
         assert_eq!(s.exclude.summary, "なし");
@@ -2166,16 +2151,9 @@ mod tests {
         for (name, mutate, want) in cases {
             let mut form = FormState::default();
             mutate(&mut form);
-            let got = flags(&chip_summary(&form, DEFAULT_BACKGROUND_MODE));
+            let got = flags(&chip_summary(&form));
             assert_eq!(&got, want, "{name}");
         }
-    }
-
-    #[test]
-    fn background_mode_off_marks_only_advanced() {
-        let s = chip_summary(&FormState::default(), false);
-        assert_eq!(flags(&s), [false, false, false, true]);
-        assert_eq!(s.advanced.summary, "1 件変更");
     }
 
     #[test]
@@ -2186,7 +2164,7 @@ mod tests {
             exclude_pattern: " ".into(),
             ..Default::default()
         };
-        let s = chip_summary(&form, DEFAULT_BACKGROUND_MODE);
+        let s = chip_summary(&form);
         assert_eq!(flags(&s), [false; 4]);
     }
 
@@ -2200,7 +2178,7 @@ mod tests {
             target_text: text,
             ..Default::default()
         };
-        let s = |f: FormState| chip_summary(&f, true).types.summary;
+        let s = |f: FormState| chip_summary(&f).types.summary;
         assert_eq!(s(only(true, false, false, true, false)), "Excel・PDF");
         assert_eq!(s(only(false, true, false, false, false)), "Word");
         assert_eq!(s(only(true, true, true, false, false)), "3 種");
@@ -2219,12 +2197,12 @@ mod tests {
             file_not_contains: "c".into(),
             ..Default::default()
         };
-        assert_eq!(chip_summary(&f, true).exclude.summary, "行 2・ファイル 1");
+        assert_eq!(chip_summary(&f).exclude.summary, "行 2・ファイル 1");
         let f = FormState {
             file_not_contains: "c".into(),
             ..Default::default()
         };
-        assert_eq!(chip_summary(&f, true).exclude.summary, "ファイル 1");
+        assert_eq!(chip_summary(&f).exclude.summary, "ファイル 1");
     }
 
     #[test]
@@ -2235,7 +2213,7 @@ mod tests {
             max_search_threads: 4,
             ..Default::default()
         };
-        let s = chip_summary(&f, true);
+        let s = chip_summary(&f);
         assert_eq!(s.options.summary, "2 件変更");
         assert_eq!(s.advanced.summary, "1 件変更");
     }
@@ -2250,7 +2228,7 @@ mod tests {
         };
         apply_regex_toggle(&mut f);
         assert!(f.case_sensitive && f.distinguish_width);
-        let s = chip_summary(&f, true);
+        let s = chip_summary(&f);
         assert_eq!(flags(&s), [false; 4]);
     }
 
@@ -2277,12 +2255,10 @@ mod tests {
             max_search_threads: 3,
             ..Default::default()
         };
-        let mut bg = false;
-        reset_chip_groups(&mut f, &mut bg);
+        reset_chip_groups(&mut f);
         assert_eq!(f.folder_path, "C:\\data");
         assert_eq!(f.search_pattern, "住所");
-        assert!(bg);
-        assert!(!chip_summary(&f, bg).any_modified());
+        assert!(!chip_summary(&f).any_modified());
     }
 
     /// D4: 正規表現 ON のままリセットしても distinguish_width=false に戻さない
@@ -2296,8 +2272,7 @@ mod tests {
             skip_strikethrough: true,
             ..Default::default()
         };
-        let mut bg = true;
-        reset_chip_groups(&mut f, &mut bg);
+        reset_chip_groups(&mut f);
         assert!(f.use_regex);
         assert!(f.case_sensitive && f.distinguish_width);
         assert!(!f.skip_strikethrough);

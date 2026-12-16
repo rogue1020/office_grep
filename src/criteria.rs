@@ -62,11 +62,8 @@ pub struct SearchCriteria {
     pub max_file_size_mb: u64,
     /// ファイルごとのタイムアウト (秒)。0 = 無制限
     pub search_timeout_secs: u64,
-    /// 並列検索スレッド数上限。0 = 自動（CPU数）
+    /// 並列検索スレッド数上限。0 = 自動（CPUコア数の半分、最小1）
     pub max_search_threads: usize,
-    /// バックグラウンドモード: true = 検索スレッドの CPU 優先度を下げる（セッション保存対象外）
-    #[serde(skip, default)]
-    pub background_mode: bool,
 
     // ── 共通: ドリルダウン ────────────────────────────────────
     /// ドリルダウン: このファイルリストのみを検索対象にする（空=制限なし）

@@ -1,8 +1,6 @@
 //! 入力部: フォルダ行・パターン行・条件チップ行とポップオーバー、☰ メニュー（spec §1）。
 use egui::{RichText, Ui};
-use office_grep::app_logic::{
-    ChipState, DEFAULT_BACKGROUND_MODE, apply_regex_toggle, chip_summary, reset_chip_groups,
-};
+use office_grep::app_logic::{ChipState, apply_regex_toggle, chip_summary, reset_chip_groups};
 use office_grep::session::FormState;
 
 use crate::app::{
@@ -260,7 +258,7 @@ fn popover(resp: &egui::Response, add: impl FnOnce(&mut Ui)) {
 
 fn chip_row(ui: &mut Ui, state: &mut AppState) {
     // 要約は 1 フレームに 1 回だけ求める（ポップオーバーの操作は次フレームに反映される）。
-    let summary = chip_summary(&state.form, state.background_mode);
+    let summary = chip_summary(&state.form);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         ui.add_space(CHIP_ROW_INDENT);
@@ -275,7 +273,7 @@ fn chip_row(ui: &mut Ui, state: &mut AppState) {
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if summary.any_modified() && ui.link(RESET_LABEL).clicked() {
-                reset_chip_groups(&mut state.form, &mut state.background_mode);
+                reset_chip_groups(&mut state.form);
             }
             if state.form.use_regex {
                 ui.label(RichText::new("ℹ 正規表現").small().weak())
@@ -638,7 +636,11 @@ fn advanced_popover(ui: &mut Ui, state: &mut AppState) {
                 handle_input_field_enter(ui, &resp, state);
                 ui.label("MB").on_hover_text("0 = 無制限");
             });
-            text_default_note(ui, &state.form.max_file_size_mb_str, &d.max_file_size_mb_str);
+            text_default_note(
+                ui,
+                &state.form.max_file_size_mb_str,
+                &d.max_file_size_mb_str,
+            );
             ui.end_row();
 
             // タイムアウト
@@ -660,9 +662,9 @@ fn advanced_popover(ui: &mut Ui, state: &mut AppState) {
             let max_threads = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(8);
-            let threads_label = ui.label("並列スレッド数").on_hover_text(
-                "0 = CPUコア数に自動設定（バックグラウンドモード時はコア数の半分）\nNASでは 2〜4 を推奨",
-            );
+            let threads_label = ui
+                .label("並列スレッド数")
+                .on_hover_text("0 = 自動（CPUコア数の半分）\nNASでは 2〜4 を推奨");
             ui.horizontal(|ui| {
                 ui.add(
                     egui::Slider::new(&mut state.form.max_search_threads, 0..=max_threads)
@@ -680,16 +682,6 @@ fn advanced_popover(ui: &mut Ui, state: &mut AppState) {
             }
             ui.end_row();
         });
-    ui.add_space(4.0);
-    check_row(
-        ui,
-        &mut state.background_mode,
-        "バックグラウンドモード（CPU優先度を下げる）",
-        DEFAULT_BACKGROUND_MODE,
-        true,
-        None,
-        None,
-    );
 }
 
 #[cfg(test)]
@@ -823,7 +815,7 @@ mod tests {
         for (name, state) in [("既定", AppState::default()), ("変更あり", modified)] {
             let mut h = app_harness(default_window(), state);
             h.run();
-            let summary = chip_summary(&h.state().form, h.state().background_mode);
+            let summary = chip_summary(&h.state().form);
             let chips = [
                 (CHIP_TYPES, &summary.types),
                 (CHIP_EXCLUDE, &summary.exclude),

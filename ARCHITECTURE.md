@@ -250,7 +250,6 @@ UI フォーム入力・表示制御・ファイル保存通知のみを保持�
 | `csv_inbox` | `egui_inbox::UiInbox<CsvResult>` | CSV 保存スレッドからの通知チャネル（成功/エラー/条件保存）。旧 `Arc<Mutex>` 2本を統合 |
 | `toasts` | `egui_notify::Toasts` | トースト通知ウィジェット（CSV保存成功・エラー、条件保存結果など） |
 | `office_opener` | `OfficeOpener` | Excel/PowerPoint 起動ヘルパー（起動時に初期化済み） |
-| `background_mode` | `bool` | バックグラウンドモード（CPU優先度低下）。毎起動 true・セッション保存なし |
 | `cached_sort_key` | `Option<SortOrderKey>` | 第1段（並べ替え）のキャッシュキー。ランタイムのみ・セッション保存なし |
 | `cached_sorted_order` | `Vec<usize>` | 第1段: 全結果をソートした並び順（絞り込み前） |
 | `cached_filter_key` | `Option<FilterOrderKey>` | 第2段（絞り込み）のキャッシュキー。`SortOrderKey` を構造として含む |
@@ -636,7 +635,7 @@ eframe::App::update() 毎フレーム
 - **チャネル**: `mpsc::channel`。バックグラウンドは `tx.send()` を逐次呼び出し（Rayon 内から並列送信）。
 - **ポーリング**: `update()` 冒頭で `try_recv()` をノンブロッキングに呼ぶ。
 - **中断**: `cancel_flag: Arc<AtomicBool>` を `true` にセット。searcher は `Ordering::Relaxed` でポーリングしてリターン。中断後も取得済みの結果は `results` に保持される。
-- **タイムアウト**: `search_file_with_timeout()` が `run_with_bounded_timeout()`（ワーカースレッド + `recv_timeout`）で実装。タイムアウト時はスレッドを放棄（join しない）。放棄されたスレッドはプロセス全体で共有する `static LEAKED_TIMEOUT_THREAD_COUNT`（`AtomicUsize`）でカウントされ、`MAX_LEAKED_TIMEOUT_THREADS`（既定 64、仮値）に達している間は放棄可能スレッドを増やさず、使い捨てのスレッドで完了を待つ（結果は失われないが、その呼び出しはタイムアウト保護を受けない）。カウンタの解放は spawn したスレッド内の `Drop` ガード（`std::mem::DropGuard`）で行うため、スレッドが実際に終了するまで枠は空かない。応答しないファイル I/O・外部クレート（`pdf_oxide`/`calamine`）の異常系が連続しても OS スレッドが際限なく増え続けないためのセーフティネット（詳細: `docs/KNOWN_LIMITATIONS.md`「タイムアウト時にスレッドが残留する可能性がある」）。完了を待つ経路（上限到達時とタイムアウト 0）も `run_on_scoped_thread` で別スレッドにする（呼び出し元の優先度を引き継ぐ）。パニックが rayon へ伝わると検索スレッドごと終わり、残りのファイルが検索されない。`catch_unwind` で同じワーカーを使い続けないのは、パーサーのスレッドローカルが次のファイルに残るため（pdf_oxide の `load_object` は再帰の深さと解決中の参照をパニック時に戻さない）。それ以外の理由で `Done` の前に検索スレッドが終わったときは、`SearchController::poll` が切断を検知してエラーを表示し、検索を終える。
+- **タイムアウト**: `search_file_with_timeout()` が `run_with_bounded_timeout()`（ワーカースレッド + `recv_timeout`）で実装。タイムアウト時はスレッドを放棄（join しない）。放棄されたスレッドはプロセス全体で共有する `static LEAKED_TIMEOUT_THREAD_COUNT`（`AtomicUsize`）でカウントされ、`MAX_LEAKED_TIMEOUT_THREADS`（既定 64、仮値）に達している間は放棄可能スレッドを増やさず、使い捨てのスレッドで完了を待つ（結果は失われないが、その呼び出しはタイムアウト保護を受けない）。カウンタの解放は spawn したスレッド内の `Drop` ガード（`std::mem::DropGuard`）で行うため、スレッドが実際に終了するまで枠は空かない。応答しないファイル I/O・外部クレート（`pdf_oxide`/`calamine`）の異常系が連続しても OS スレッドが際限なく増え続けないためのセーフティネット（詳細: `docs/KNOWN_LIMITATIONS.md`「タイムアウト時にスレッドが残留する可能性がある」）。完了を待つ経路（上限到達時とタイムアウト 0）も `run_on_scoped_thread` で別スレッドにする。パニックが rayon へ伝わると検索スレッドごと終わり、残りのファイルが検索されない。`catch_unwind` で同じワーカーを使い続けないのは、パーサーのスレッドローカルが次のファイルに残るため（pdf_oxide の `load_object` は再帰の深さと解決中の参照をパニック時に戻さない）。それ以外の理由で `Done` の前に検索スレッドが終わったときは、`SearchController::poll` が切断を検知してエラーを表示し、検索を終える。
 - **`file_not_contains` の第2パス**: `search_file()` 内で主検索が非空のときのみ実行する。`;` 区切りの N パターンは `matcher::build_combined_pattern()` が `(?:pat1)|(?:pat2)|...` の形で 1 本の正規表現に結合し、`dispatch()` の再呼び出しは N によらず常に 1 回になる（旧実装はパターンごとに `dispatch()` を再呼び出しし、N パターン指定時は主検索+最大N回のパース呼び出しが発生していた）。結合にあたっては次の制約が効く。
   - 各パターンは個別に `matcher::build_pattern()` で検証してから結合するため、無効な正規表現に対するエラーメッセージの帰属（どのパターンが原因かの粒度）は変わらない
   - パターン長上限（`docs/SECURITY.md` S-4、1000文字）は「パターン1本ごと」にのみ適用し、結合後の文字列には再適用しない（N パターンで人為的に超過させないため）
@@ -1034,9 +1033,11 @@ build_highlight_job()
 
 ドリルダウンはセッション保存の対象外。フォルダパス変更時に自動クリアする。
 
-#### DP-SESSION-2: **`background_mode` は `#[serde(skip, default)]`**
+#### DP-SESSION-2: **`background_mode` は廃止した**（欠番ではなく廃止の記録。ID は再利用しない）
 
-動作環境設定であり検索条件ではない。セッション保存なし・毎起動 ON（`background_mode: true` が初期値）。`SetThreadPriority(BELOW_NORMAL)` を外側スレッドと rayon `spawn_handler` の両方で呼ぶことで全スレッドに伝播。`windows-sys` クレート不使用（`extern "system"` 直接 FFI）。さらに `max_search_threads=0`（自動）のとき rayon スレッド数を `max(1, 論理コア数/2)` に制限し、他アプリへのCPU圧迫を緩和する。
+かつての「バックグラウンドモード」は、自動のスレッド数を半分にし、検索スレッドの CPU 優先度を下げる設定だった。既定の経路（タイムアウトあり）ではパースするスレッドに優先度が引き継がれず、実質の効果はスレッド数の制限だけだった。チェックボックスと「並列スレッド数」が同じもの（使うコアの数）を 2 か所で操作することになるので、2026-12-16 に廃止した。`max_search_threads=0`（自動）は常に `max(1, 論理コア数/2)`（`searcher.rs::auto_thread_count`）。セッションには元々保存していないので、旧セッションの読み込みに影響はない。
+
+CPU の優先度は下げない。タイムアウトは経過時間で測るので、パースを低い優先度で動かすと、ほかの処理がコアを使い切っている間に、読めるはずのファイルがタイムアウトでスキップされる（2026-11-06、未マージの実験コミットでの計測、16 論理コアの合成コーパス: 全コア使用中は 1000 ファイルの検索が 900 秒で終わらず、単独では 5 秒の PDF が 60 秒のタイムアウトになった）。優先度を下げる案を再検討するときは、タイムアウトの測り方を先に見直す。
 
 #### DP-SESSION-3: **`show_advanced` は廃止した**（欠番ではなく廃止の記録。ID は再利用しない）
 

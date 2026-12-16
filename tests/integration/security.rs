@@ -142,7 +142,7 @@ fn s11_empty_max_file_size_becomes_default_50() {
         max_file_size_mb_str: String::new(),
         ..FormState::default()
     };
-    let criteria = build_criteria(&form, String::new(), String::new(), false, vec![]);
+    let criteria = build_criteria(&form, String::new(), String::new(), vec![]);
     assert_eq!(
         criteria.max_file_size_mb, 50,
         "空文字列はデフォルト 50 MB になること"
@@ -156,7 +156,7 @@ fn s11_zero_max_file_size_is_unlimited() {
         max_file_size_mb_str: "0".to_string(),
         ..FormState::default()
     };
-    let criteria = build_criteria(&form, String::new(), String::new(), false, vec![]);
+    let criteria = build_criteria(&form, String::new(), String::new(), vec![]);
     assert_eq!(criteria.max_file_size_mb, 0, "0 は無制限として通ること");
 }
 
@@ -167,7 +167,7 @@ fn s11_huge_max_file_size_clamped_to_10240() {
         max_file_size_mb_str: u64::MAX.to_string(),
         ..FormState::default()
     };
-    let criteria = build_criteria(&form, String::new(), String::new(), false, vec![]);
+    let criteria = build_criteria(&form, String::new(), String::new(), vec![]);
     assert_eq!(
         criteria.max_file_size_mb, 10_240,
         "巨大値は 10240 MB にクランプされること"
@@ -181,7 +181,7 @@ fn s11_empty_timeout_becomes_default_60() {
         search_timeout_str: String::new(),
         ..FormState::default()
     };
-    let criteria = build_criteria(&form, String::new(), String::new(), false, vec![]);
+    let criteria = build_criteria(&form, String::new(), String::new(), vec![]);
     assert_eq!(
         criteria.search_timeout_secs, 60,
         "空文字列はデフォルト 60 秒になること"
@@ -195,7 +195,7 @@ fn s11_invalid_timeout_becomes_default_60() {
         search_timeout_str: "not_a_number".to_string(),
         ..FormState::default()
     };
-    let criteria = build_criteria(&form, String::new(), String::new(), false, vec![]);
+    let criteria = build_criteria(&form, String::new(), String::new(), vec![]);
     assert_eq!(
         criteria.search_timeout_secs, 60,
         "非数値はデフォルト 60 秒になること"
@@ -209,7 +209,7 @@ fn s11_huge_timeout_clamped_to_86400() {
         search_timeout_str: "9999999999".to_string(),
         ..FormState::default()
     };
-    let criteria = build_criteria(&form, String::new(), String::new(), false, vec![]);
+    let criteria = build_criteria(&form, String::new(), String::new(), vec![]);
     assert_eq!(
         criteria.search_timeout_secs, 86_400,
         "巨大値は 86400 秒（1日）にクランプされること"

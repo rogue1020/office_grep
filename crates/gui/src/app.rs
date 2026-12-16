@@ -285,9 +285,6 @@ pub struct AppState {
     /// Office ファイルを開く処理（テストで差し替える。引数は開く対象と read_only）。
     pub(crate) open_office: fn(&office_grep::office_opener::OfficeOpener, &std::path::Path, bool),
 
-    // ─── バックグラウンドモード（セッション保存なし）───
-    pub(crate) background_mode: bool,
-
     // ─── ファイル保存通知 ───
     csv_inbox: egui_inbox::UiInbox<CsvResult>,
     pub(crate) toasts: egui_notify::Toasts,
@@ -338,7 +335,6 @@ impl Default for AppState {
             text_edit_focused_at_frame_start: false,
             open_path: default_open_path,
             open_office: default_open_office,
-            background_mode: office_grep::app_logic::DEFAULT_BACKGROUND_MODE,
             csv_inbox: egui_inbox::UiInbox::new(),
             toasts: egui_notify::Toasts::default(),
             office_opener: office_grep::office_opener::OfficeOpener::new(),
@@ -523,7 +519,6 @@ impl AppState {
             &self.form,
             actual_pattern,
             actual_exclude,
-            self.background_mode,
             self.drilldown_files.clone(),
         );
         self.search.start(criteria);

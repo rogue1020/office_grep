@@ -89,8 +89,8 @@ fn is_target_extension(ext: &str, criteria: &SearchCriteria) -> bool {
     }
 }
 
-/// バックグラウンドモード時のスレッド数を計算する（CPU数の半分、最小1）
-pub(crate) fn background_thread_count(cpu_count: usize) -> usize {
+/// スレッド数が自動（0）のときの数を計算する（CPU数の半分、最小1）
+pub(crate) fn auto_thread_count(cpu_count: usize) -> usize {
     (cpu_count / 2).max(1)
 }
 
@@ -103,9 +103,6 @@ pub fn start_search(
     cancel: Arc<AtomicBool>,
 ) {
     std::thread::spawn(move || {
-        if criteria.background_mode {
-            set_thread_priority_below_normal();
-        }
         // pdf_oxide のフォントキャッシュは検索後もメモリを抱え込むため無効にする（DP-PDF-6）
         pdf_oxide::set_global_font_cache_capacity(0);
 
@@ -630,48 +627,24 @@ fn compile_patterns(
 
 /// 並列検索用の rayon スレッドプールを構築する。
 ///
-/// バックグラウンドモードではワーカースレッドの CPU 優先度を下げるため
-/// `spawn_handler` を差し替える。差し替えに失敗した場合は優先度設定なしの
-/// 標準スレッドで構築し直す（機能を落としてでも検索は続行する）。
+/// `max_search_threads` が 0（自動）のときは `auto_thread_count` の数にする。
 ///
 /// 構築できなければ `Error` を送って `None` を返す。`Done` は呼び出し側が送る。
 fn build_thread_pool(
     criteria: &SearchCriteria,
     sender: &mpsc::Sender<SearchMsg>,
 ) -> Option<rayon::ThreadPool> {
-    let background_mode = criteria.background_mode;
-    let num_threads = if criteria.background_mode && criteria.max_search_threads == 0 {
+    let num_threads = if criteria.max_search_threads == 0 {
         std::thread::available_parallelism()
-            .map(|n| background_thread_count(n.get()))
+            .map(|n| auto_thread_count(n.get()))
             .unwrap_or(1)
     } else {
         criteria.max_search_threads
     };
     match rayon::ThreadPoolBuilder::new()
         .num_threads(num_threads)
-        .spawn_handler(move |thread| {
-            let mut b = std::thread::Builder::new();
-            if let Some(name) = thread.name() {
-                b = b.name(name.to_owned());
-            }
-            if let Some(stack_size) = thread.stack_size() {
-                b = b.stack_size(stack_size);
-            }
-            b.spawn(move || {
-                if background_mode {
-                    set_thread_priority_below_normal();
-                }
-                thread.run();
-            })?; // io::Error をそのまま返す（クロージャ戻り値型は Result<(), std::io::Error>）
-            Ok(())
-        })
         .build()
-        .or_else(|_| {
-            // spawn_handler 失敗時のフォールバック（優先度設定なしの標準スレッド）
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(num_threads)
-                .build()
-        }) {
+    {
         Ok(p) => Some(p),
         Err(e) => {
             let _ = sender.send(SearchMsg::Error(format!("スレッドプール初期化失敗: {}", e)));
@@ -822,44 +795,6 @@ fn process_files(
     }
 }
 
-/// バックグラウンドモード用: 現在スレッドの CPU 優先度を BELOW_NORMAL に設定する。
-/// rayon ワーカー内から呼ぶことで並列検索スレッドの優先度を下げられる。
-#[cfg(target_os = "windows")]
-fn set_thread_priority_below_normal() {
-    const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
-    set_thread_priority(THREAD_PRIORITY_BELOW_NORMAL);
-}
-
-#[cfg(not(target_os = "windows"))]
-fn set_thread_priority_below_normal() {}
-
-#[cfg(target_os = "windows")]
-unsafe extern "system" {
-    fn GetCurrentThread() -> isize;
-    fn GetThreadPriority(hThread: isize) -> i32;
-    fn SetThreadPriority(hThread: isize, nPriority: i32) -> i32;
-}
-
-#[cfg(target_os = "windows")]
-fn current_thread_priority() -> i32 {
-    unsafe { GetThreadPriority(GetCurrentThread()) }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn current_thread_priority() -> i32 {
-    0
-}
-
-#[cfg(target_os = "windows")]
-fn set_thread_priority(priority: i32) {
-    unsafe {
-        SetThreadPriority(GetCurrentThread(), priority);
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn set_thread_priority(_priority: i32) {}
-
 /// `run_with_bounded_timeout()` の実行結果。
 #[derive(Debug)]
 enum BoundedRun<T> {
@@ -877,19 +812,14 @@ enum BoundedRun<T> {
 /// ファイルが検索されない。`catch_unwind` で受け止めて同じワーカーを使い続けると、パーサーの
 /// スレッドローカルが次のファイルに残る（pdf_oxide の `load_object` は再帰の深さと解決中の参照を
 /// パニック時に戻さない）。確保の失敗はパニックではなくプロセスの異常終了で、ここでは防げない
-/// （`docs/KNOWN_LIMITATIONS.md`）。ワーカーに設定したバックグラウンドモードの優先度を保つため、
-/// 呼び出し元の優先度を引き継ぐ。スレッドを作れないときも、そのファイルのスキップに留める。
+/// （`docs/KNOWN_LIMITATIONS.md`）。スレッドを作れないときも、そのファイルのスキップに留める。
 fn run_on_scoped_thread<F, T>(work: F) -> BoundedRun<T>
 where
     F: FnOnce() -> T + Send,
     T: Send,
 {
-    let priority = current_thread_priority();
     std::thread::scope(|s| {
-        let spawned = std::thread::Builder::new().spawn_scoped(s, move || {
-            set_thread_priority(priority);
-            work()
-        });
+        let spawned = std::thread::Builder::new().spawn_scoped(s, work);
         match spawned.map(|thread| thread.join()) {
             Ok(Ok(t)) => BoundedRun::Completed(t),
             _ => BoundedRun::Disconnected,
@@ -1231,23 +1161,40 @@ mod tests {
     }
 
     #[test]
-    fn background_thread_count_single_cpu() {
-        assert_eq!(background_thread_count(1), 1, "CPU 1個でも最低1スレッド");
+    fn auto_thread_count_single_cpu() {
+        assert_eq!(auto_thread_count(1), 1, "CPU 1個でも最低1スレッド");
     }
 
     #[test]
-    fn background_thread_count_dual_cpu() {
-        assert_eq!(background_thread_count(2), 1, "CPU 2個 → 1スレッド");
+    fn auto_thread_count_dual_cpu() {
+        assert_eq!(auto_thread_count(2), 1, "CPU 2個 → 1スレッド");
     }
 
     #[test]
-    fn background_thread_count_quad_cpu() {
-        assert_eq!(background_thread_count(4), 2, "CPU 4個 → 2スレッド");
+    fn auto_thread_count_quad_cpu() {
+        assert_eq!(auto_thread_count(4), 2, "CPU 4個 → 2スレッド");
     }
 
     #[test]
-    fn background_thread_count_eight_cpu() {
-        assert_eq!(background_thread_count(8), 4, "CPU 8個 → 4スレッド");
+    fn auto_thread_count_eight_cpu() {
+        assert_eq!(auto_thread_count(8), 4, "CPU 8個 → 4スレッド");
+    }
+
+    /// スレッド数 0（自動）の pool は、論理コア数の半分（最小 1）で作る。
+    #[test]
+    fn auto_thread_pool_uses_half_of_cores() {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        // 1 コアでは「半分」と「全コア」が同じ値になり、区別できない
+        if cores < 2 {
+            return;
+        }
+        let criteria = SearchCriteria {
+            max_search_threads: 0,
+            ..Default::default()
+        };
+        let (tx, _rx) = mpsc::channel();
+        let pool = build_thread_pool(&criteria, &tx).unwrap();
+        assert_eq!(pool.current_num_threads(), (cores / 2).max(1));
     }
 
     /// Test A: file_not_contains が空の場合、第2パスは走らず既存動作と同じこと。
@@ -2285,21 +2232,6 @@ mod tests {
 
         let second = run(|| DEPTH.with(|d| d.get()));
         assert_matches!(second, BoundedRun::Completed(0));
-    }
-
-    /// 使い捨てのスレッドは呼び出し元の優先度で動く。ワーカーに設定した
-    /// バックグラウンドモードの優先度を、完了を待つ経路でも保つため。
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn scoped_thread_keeps_priority_of_caller() {
-        let result = std::thread::spawn(|| {
-            set_thread_priority_below_normal();
-            run_on_scoped_thread(current_thread_priority)
-        })
-        .join()
-        .unwrap();
-
-        assert_matches!(result, BoundedRun::Completed(-1));
     }
 
     /// タイムアウト 0 でも、パニックするファイルはスキップ一覧に載り、

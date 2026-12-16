@@ -36,7 +36,7 @@ pub struct FormState {
     pub max_file_size_mb_str: String,
     /// ファイルごとのタイムアウト (秒) の文字列表現。"0" = 無制限
     pub search_timeout_str: String,
-    /// 並列検索スレッド数上限。0 = 自動（CPU数）
+    /// 並列検索スレッド数上限。0 = 自動（CPUコア数の半分、最小1）
     pub max_search_threads: usize,
 }
 

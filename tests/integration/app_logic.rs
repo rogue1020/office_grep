@@ -502,7 +502,7 @@ fn build_criteria_folder_path_trimmed() {
         folder_path: "  C:/work  ".to_string(),
         ..FormState::default()
     };
-    let c = build_criteria(&form, String::new(), String::new(), false, vec![]);
+    let c = build_criteria(&form, String::new(), String::new(), vec![]);
     assert_eq!(c.folder_path, std::path::PathBuf::from("C:/work"));
 }
 
@@ -514,7 +514,6 @@ fn build_criteria_pattern_and_exclude_passed_through() {
         &form,
         "search_pattern".to_string(),
         "exclude_pattern".to_string(),
-        false,
         vec![],
     );
     assert_eq!(c.search_pattern, "search_pattern");
@@ -535,7 +534,7 @@ fn build_criteria_flags_copied_from_form() {
         exclude_hidden: true,
         ..FormState::default()
     };
-    let c = build_criteria(&form, String::new(), String::new(), false, vec![]);
+    let c = build_criteria(&form, String::new(), String::new(), vec![]);
     assert!(c.use_regex);
     assert!(c.case_sensitive);
     assert!(c.distinguish_width);
@@ -557,7 +556,7 @@ fn build_criteria_target_flags_copied() {
         target_text: true,
         ..FormState::default()
     };
-    let c = build_criteria(&form, String::new(), String::new(), false, vec![]);
+    let c = build_criteria(&form, String::new(), String::new(), vec![]);
     assert!(c.target_excel);
     assert!(!c.target_word);
     assert!(c.target_powerpoint);
@@ -572,7 +571,7 @@ fn build_criteria_valid_max_file_size_parsed() {
         max_file_size_mb_str: "100".to_string(),
         ..FormState::default()
     };
-    let c = build_criteria(&form, String::new(), String::new(), false, vec![]);
+    let c = build_criteria(&form, String::new(), String::new(), vec![]);
     assert_eq!(c.max_file_size_mb, 100);
 }
 
@@ -583,7 +582,7 @@ fn build_criteria_invalid_max_file_size_defaults_to_50() {
         max_file_size_mb_str: "abc".to_string(),
         ..FormState::default()
     };
-    let c = build_criteria(&form, String::new(), String::new(), false, vec![]);
+    let c = build_criteria(&form, String::new(), String::new(), vec![]);
     assert_eq!(c.max_file_size_mb, 50);
 }
 
@@ -594,7 +593,7 @@ fn build_criteria_max_file_size_clamped_at_10240() {
         max_file_size_mb_str: "99999999".to_string(),
         ..FormState::default()
     };
-    let c = build_criteria(&form, String::new(), String::new(), false, vec![]);
+    let c = build_criteria(&form, String::new(), String::new(), vec![]);
     assert_eq!(c.max_file_size_mb, 10_240);
 }
 
@@ -605,7 +604,7 @@ fn build_criteria_valid_timeout_parsed() {
         search_timeout_str: "120".to_string(),
         ..FormState::default()
     };
-    let c = build_criteria(&form, String::new(), String::new(), false, vec![]);
+    let c = build_criteria(&form, String::new(), String::new(), vec![]);
     assert_eq!(c.search_timeout_secs, 120);
 }
 
@@ -616,7 +615,7 @@ fn build_criteria_invalid_timeout_defaults_to_60() {
         search_timeout_str: "x".to_string(),
         ..FormState::default()
     };
-    let c = build_criteria(&form, String::new(), String::new(), false, vec![]);
+    let c = build_criteria(&form, String::new(), String::new(), vec![]);
     assert_eq!(c.search_timeout_secs, 60);
 }
 
@@ -627,16 +626,8 @@ fn build_criteria_timeout_clamped_at_86400() {
         search_timeout_str: "99999999".to_string(),
         ..FormState::default()
     };
-    let c = build_criteria(&form, String::new(), String::new(), false, vec![]);
+    let c = build_criteria(&form, String::new(), String::new(), vec![]);
     assert_eq!(c.search_timeout_secs, 86_400);
-}
-
-/// background_mode が引数からそのまま伝播される
-#[test]
-fn build_criteria_background_mode_propagated() {
-    let form = FormState::default();
-    let c = build_criteria(&form, String::new(), String::new(), true, vec![]);
-    assert!(c.background_mode);
 }
 
 /// restrict_to_files が引数からそのまま伝播される
@@ -647,7 +638,7 @@ fn build_criteria_restrict_to_files_propagated() {
         std::path::PathBuf::from("C:/b.docx"),
     ];
     let form = FormState::default();
-    let c = build_criteria(&form, String::new(), String::new(), false, files.clone());
+    let c = build_criteria(&form, String::new(), String::new(), files.clone());
     assert_eq!(c.restrict_to_files, files);
 }
 
@@ -659,7 +650,7 @@ fn build_criteria_date_fields_parsed() {
         modified_before_str: "2024-12-31".to_string(),
         ..FormState::default()
     };
-    let c = build_criteria(&form, String::new(), String::new(), false, vec![]);
+    let c = build_criteria(&form, String::new(), String::new(), vec![]);
     assert_eq!(
         c.modified_after,
         Some(chrono::NaiveDate::from_ymd_opt(2024, 1, 1).unwrap())
@@ -678,7 +669,7 @@ fn build_criteria_invalid_date_becomes_none() {
         modified_before_str: "also-bad".to_string(),
         ..FormState::default()
     };
-    let c = build_criteria(&form, String::new(), String::new(), false, vec![]);
+    let c = build_criteria(&form, String::new(), String::new(), vec![]);
     assert_eq!(c.modified_after, None);
     assert_eq!(c.modified_before, None);
 }
@@ -692,7 +683,7 @@ fn build_criteria_filter_strings_trimmed() {
         exclude_folder_pattern: "  .git;backup  ".to_string(),
         ..FormState::default()
     };
-    let c = build_criteria(&form, String::new(), String::new(), false, vec![]);
+    let c = build_criteria(&form, String::new(), String::new(), vec![]);
     assert_eq!(c.filename_filter, "*.xlsx");
     assert_eq!(c.exclude_filter, "~$*");
     assert_eq!(c.exclude_folder_pattern, ".git;backup");
@@ -705,7 +696,7 @@ fn build_criteria_max_search_threads_copied() {
         max_search_threads: 4,
         ..FormState::default()
     };
-    let c = build_criteria(&form, String::new(), String::new(), false, vec![]);
+    let c = build_criteria(&form, String::new(), String::new(), vec![]);
     assert_eq!(c.max_search_threads, 4);
 }
 
@@ -716,7 +707,7 @@ fn build_criteria_max_search_threads_not_clamped() {
         max_search_threads: 9999,
         ..FormState::default()
     };
-    let criteria = build_criteria(&form, String::new(), String::new(), false, vec![]);
+    let criteria = build_criteria(&form, String::new(), String::new(), vec![]);
     assert_eq!(
         criteria.max_search_threads, 9999,
         "build_criteria は max_search_threads をクランプしない（apply_session の責務）"
