@@ -33,6 +33,7 @@
 
 - `.doc` / `.ppt` は COM 自動化未実装。意図的な対象外（理由: `docs/KNOWN_LIMITATIONS.md`）。
 - `.xls` は H&F・コメント・図形非対応（calamine が BIFF メタデータを公開していないため）。
+- `.xls` は、セル数（空セルを含むブック全体の合計。数式の範囲は値とは別に数える）が 4,000 万を超えるとスキップする（`docs/KNOWN_LIMITATIONS.md`）。
 - docx・pptx・xlsx・ODF の XML が途中で壊れていたパートは、読めたところまでを検索し、警告にする。重要なパートが壊れたファイルは、ファイルごとスキップする（理由: `docs/KNOWN_LIMITATIONS.md`、仕組み: `ARCHITECTURE.md` DP-XML-9）。
 - docx に本文のパート（`word/document.xml`）が無いときは、ヘッダー・コメントなど他のパートを検索し、警告にする（`ARCHITECTURE.md` DP-PARSER-16）。
 - xlsx / docx / pptx の図形名・図形の代替テキストは、`mc:Fallback` の中を読まない（`mc:Choice` と同じ図形の二重ヒットを避ける）。「非表示…を除く」が ON のときは、`hidden` が付いた図形も除く。非表示にしたグループの中の図形と docx の変更履歴で削除された図形は対象外（仕組みと限界: `ARCHITECTURE.md` DP-XML-11）。

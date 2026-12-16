@@ -1,5 +1,7 @@
-use calamine::{Data, Reader, Xls, open_workbook};
+use calamine::{Data, Reader, Xls, XlsError, XlsOptions};
 use regex::Regex;
+use std::fs::File;
+use std::io::BufReader;
 use std::path::Path;
 
 use super::date_text::{cell_texts, first_match};
@@ -30,6 +32,20 @@ fn cell_search_texts(cell: &Data, is_1904: bool) -> Option<Vec<String>> {
     Some(vec![text])
 }
 
+/// ブック全体で配列にするセル数（空セルを含む、値と数式の合計）の上限。
+///
+/// calamine は開く時点で全シートを配列にするので、離れた位置にセルがある小さなファイルでも
+/// メモリを大量に使う。calamine の既定（1 億）より下げる。値だけのシートなら、最大サイズの
+/// .xls のシート（65536 行 × 256 列）2 枚分は通る。数式のある範囲は、値とは別に数える。
+const MAX_XLS_CELLS: usize = 40_000_000;
+
+fn open_xls(file_path: &Path) -> Result<Xls<BufReader<File>>, XlsError> {
+    let reader = BufReader::new(File::open(file_path)?);
+    let mut options = XlsOptions::default();
+    options.max_cells = MAX_XLS_CELLS;
+    Xls::new_with_options(reader, options)
+}
+
 /// .xls ファイルを検索する（セル値・シート名のみ、図形/コメント非対応）
 pub fn search_xls_file(
     file_path: &Path,
@@ -44,8 +60,7 @@ pub fn search_xls_file(
         .into_owned();
     let fp = file_path.to_string_lossy().into_owned();
 
-    let mut wb: Xls<_> =
-        open_workbook(file_path).map_err(|e| format!("XLSを開けませんでした: {}", e))?;
+    let mut wb = open_xls(file_path).map_err(|e| format!("XLSを開けませんでした: {}", e))?;
 
     let is_1904 = wb.has_1904_epoch();
 
@@ -305,7 +320,8 @@ mod tests {
     }
 
     /// コードページ 932 の BIFF5 ブック。シート名と A1 の LABEL の両方を `text` にする。
-    fn biff5_cp932_stream(text: &[u8]) -> Vec<u8> {
+    /// `extra_cells`（行・列）にも、同じ `text` の LABEL を置く。
+    fn biff5_cp932_stream(text: &[u8], extra_cells: &[(u16, u16)]) -> Vec<u8> {
         const CODEPAGE_932: u16 = 932;
         let boundsheet = |sheet_pos: u32| {
             let mut data = sheet_pos.to_le_bytes().to_vec();
@@ -330,6 +346,11 @@ mod tests {
         label.extend_from_slice(&u16::try_from(text.len()).unwrap().to_le_bytes());
         label.extend_from_slice(text);
         stream.extend(biff_record(0x0204, &label));
+        for &(row, col) in extra_cells {
+            label[..2].copy_from_slice(&row.to_le_bytes());
+            label[2..4].copy_from_slice(&col.to_le_bytes());
+            stream.extend(biff_record(0x0204, &label));
+        }
         stream.extend_from_slice(&eof);
         stream
     }
@@ -401,7 +422,7 @@ mod tests {
     fn search_xls_file_finds_cp932_sheet_name_and_cell_in_biff5_workbook() {
         // cp932 の「日本abc」
         const TEXT: &[u8] = &[0x93, 0xFA, 0x96, 0x7B, b'a', b'b', b'c'];
-        let bytes = cfb_with_one_stream("Book", &biff5_cp932_stream(TEXT));
+        let bytes = cfb_with_one_stream("Book", &biff5_cp932_stream(TEXT, &[]));
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("biff5_cp932.xls");
@@ -431,6 +452,26 @@ mod tests {
                 (ItemType::Cell, "日本abc", "A1", "日本abc"),
             ]
         );
+    }
+
+    /// 離れた位置のセルで配列が上限を超える .xls は、配列を確保する前にエラーにする。
+    /// A1 と (65536 行, 701 列) で約 4,594 万セル。calamine の既定（1 億セル）では開けてしまう。
+    #[test]
+    fn search_xls_file_returns_error_when_cells_exceed_the_limit() {
+        let stream = biff5_cp932_stream(b"abc", &[(65535, 700)]);
+        let bytes = cfb_with_one_stream("Book", &stream);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("too_many_cells.xls");
+        std::fs::write(&path, bytes).unwrap();
+
+        let criteria = SearchCriteria {
+            ..Default::default()
+        };
+        let pattern = build_pattern("abc", false, false, false).unwrap();
+        let err = super::search_xls_file(&path, &criteria, &pattern)
+            .expect_err("上限を超えるブックはエラーになる");
+        assert!(err.contains("40000000"), "想定外のエラー: {err}");
     }
 
     /// RUSTSEC-2026-0436: DIFAT の鎖が循環する .xls を開いても、すぐにエラーを返す。

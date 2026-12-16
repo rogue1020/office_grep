@@ -27,7 +27,7 @@ repository   = "https://github.com/rogue1020/office_grep"
 # --- パーサー層（office_grep）---
 zip         = "9"
 quick-xml   = "0.42"
-calamine    = { version = "0.39", features = ["chrono"] }
+calamine    = { version = "0.40", features = ["chrono"] }
 rayon       = "1"
 regex       = "1"
 walkdir     = "2"
