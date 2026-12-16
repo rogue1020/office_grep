@@ -2,6 +2,14 @@
 
 ---
 
+## 2026-12-16 yank された版を解消し、semver 互換の依存更新をまとめて取り込んだ
+
+**変更:** 絞らない `cargo update` を実行した。yank されていた serde・serde_core・serde_derive 1.0.229 → 1.0.230 と pin-project-lite 0.2.17 → 0.2.19 が解消した。ほかに jiff 1.1.1・sha2 0.11.3・memchr 2.8.4・unicode-segmentation 1.14.0 などの互換更新が入り、変わったのは `Cargo.lock` だけ。`windows-sys` / `windows-link` 0.101.0 が依存ツリーに加わり、`windows-sys` 0.101.0 は Windows 向けでもコンパイルされる（`pdf_oxide` → `env_logger` → `anstream` 経由）。
+
+**確認済み:** `cargo deny --all-features --workspace check` が通り、yank の警告が無くなった。`cargo lint`、`cargo test --workspace`（失敗 0 件）。
+
+---
+
 ## 2026-12-15 図形名・代替テキストが二重にヒットする問題と、非表示の図形が除外されない問題を直した
 
 **修正:** xlsx・docx・pptx の図形名（`cNvPr` / `docPr` の `name`）と代替テキスト（`descr`）の収集に、2 つの欠陥があった。(1) `mc:AlternateContent` の `mc:Choice` と `mc:Fallback` の両方に同じ図形があると、同じ名前・代替テキストが 2 回ヒットした。(2) 「非表示…を除く」を ON にしても、`hidden="1"` の図形がヒットした。図形専用の `collect_shape_attr_values` を `xml_util.rs` に新設し、`mc:Fallback` の中は読まず、`exclude_hidden` のときは `hidden="1"`／`"true"` の図形を除くようにした（`ARCHITECTURE.md` DP-XML-11）。呼び出し元 6 か所（3 形式 × 名前・代替テキスト）を差し替えた。表名・スライサー名・セクション名の汎用 `collect_attr_values` は変えていない。
