@@ -534,7 +534,8 @@ curl -fsSL -o "$DEST/libreoffice/sc_TableEmptyHeaders.xlsx" "$LO_BASE/sc/qa/unit
   | S-4 | `matcher.rs`（`src/`内） |
   | S-5 | `extraction_coverage.rs` |
   | S-6 / S-7 / S-14 | `search_conditions.rs` |
-  | S-2 / S-9 / S-11 / S-12 / S-13 | `security.rs` |
+  | S-2 / S-11 / S-12 / S-13 | `security.rs` |
+  | S-9 | `security.rs`、`app_logic.rs`（ミューテーション検査用の lib テスト） |
   | S-10 | `app.rs`（`crates/gui/src/`内） |
   | S-15 | `app_logic.rs`（判定）、`results_view.rs`（`crates/gui/src/`内。開き方） |
 

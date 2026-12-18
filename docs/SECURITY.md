@@ -12,7 +12,7 @@
 | S-6 | `searcher.rs: files.retain()` | ファイルサイズ上限（OS メタデータで判定し、本体は読まない。上限超過の未知拡張子ファイルに限り、対象外の理由を決めるため先頭 512 バイトだけ読む: `ARCHITECTURE.md` DP-PARSER-12） |
 | S-7 | `searcher.rs: glob フィルタ` | パターン長 200文字上限（バイト数ではなく文字数で数える）、無効パターンはエラー通知して続行 |
 | S-8 | `office_opener.rs` | AV誤検知リスク: `process::Command` で excel.exe/POWERPNT.EXE を直接起動（シェル経由でない）+ HKLM レジストリ読み取り専用アクセス。`windows` クレートはコメントアウトで回避済み |
-| S-9 | `app.rs: start_search()` | UNC パス拒否: `\\server\share` および `//server/share` 形式を検索開始前に拒否。先頭 2 文字が `\` か `/` であれば、`\/server/share` のような区切りの混在も拒否する（SMB 認証によるNTLMハッシュ漏洩防止） |
+| S-9 | `app.rs: start_search()` | UNC パス拒否: `\\server\share` および `//server/share` 形式を検索開始前に拒否。先頭 2 文字が `\` か `/` であれば、`\/server/share` のような区切りの混在も拒否する。NT 名前空間の接頭辞 `\??\` で始まるパス（`\??\UNC\server\share` など）も、UNC かどうかを解析せずに拒否する（SMB 認証によるNTLMハッシュ漏洩防止） |
 | S-10 | `app.rs: apply_session()` | JSON ロード後に `max_search_threads` を CPU 数上限でクランプ（過大値による rayon プール枯渇防止） |
 | S-11 | `app_logic.rs: build_criteria()` | `max_file_size_mb` / `search_timeout_secs` のパース失敗時フォールバックを安全なデフォルト値（50MB / 60秒）に設定し、上限（10240MB / 86400秒）でクランプ（フェイルオープン防止） |
 | S-12 | `searcher.rs: S-7 チェック` | `exclude_folder_pattern` を S-7 の長さ上限チェック（200文字）に追加 |

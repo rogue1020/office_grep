@@ -18,9 +18,16 @@ const MAX_SEARCH_TIMEOUT_SECS: u64 = 86_400;
 /// Windows は `/` と `\` を同じ区切りとして扱うため、先頭 2 文字が区切り文字
 /// （`\` か `/`）であれば、`\/server/share` のような混在形式も UNC とみなす。
 ///
+/// NT 名前空間の接頭辞 `\??\` で始まるパスも拒否する。`\??\UNC\host\share` は 2 文字目が
+/// `?` なので上の判定をすり抜ける。`\??\C:\...` のようなローカルの形も含め、
+/// UNC かどうかを解析せずに丸ごと拒否するほうが単純で安全。
+///
 /// `start_search()` で UNC パス拒否ガード（G-1）として使われる。
 /// SMB 認証による NTLM ハッシュ漏洩を防ぐため、UNC パスへの検索を拒否する。
 pub fn is_unc_path(s: &str) -> bool {
+    if s.starts_with(r"\??\") {
+        return true;
+    }
     let mut chars = s.chars();
     matches!(
         (chars.next(), chars.next()),
@@ -66,6 +73,26 @@ const EXECUTABLE_EXTENSIONS: &[&str] = &[
     "library-ms",
     "search-ms",
     "settingcontent-ms",
+    // 関連付けで開くとコードを実行する
+    "pyz",
+    "pyzw",
+    "wsb",
+    "jnlp",
+    "sh",
+    "ahk",
+    "au3",
+    // UNC への接続で NTLM ハッシュを漏らしうる
+    "theme",
+    "themepack",
+    "desktopthemepack",
+    "searchconnector-ms",
+    "rdp",
+    "website",
+    // 外部データや DDE を取り込む
+    "iqy",
+    "slk",
+    // アプリのインストールを始める
+    "appinstaller",
 ];
 
 /// OS の関連付けで開くと「実行」になりうるファイルかどうかを判定する。
@@ -1031,6 +1058,20 @@ mod tests {
     use crate::session::FormState;
     use std::collections::HashSet;
 
+    // ── is_unc_path ─────────────────────────────────────
+    // 網羅的なテストは tests/integration/security.rs（S-9）にある。ミューテーション検査は
+    // lib テストだけで判定する（.cargo/mutants.toml）ので、真偽の両側をここでも押さえる。
+
+    #[test]
+    fn unc_and_nt_namespace_paths_are_rejected_and_local_paths_are_not() {
+        for s in [r"\\server\share", "//server/share", r"\??\UNC\host\share"] {
+            assert!(is_unc_path(s), "{s} は UNC として拒否すること");
+        }
+        for s in [r"C:\work", r"C:\??\x", ""] {
+            assert!(!is_unc_path(s), "{s} は拒否しないこと");
+        }
+    }
+
     // ── is_executable_file ──────────────────────────────
 
     #[test]
@@ -1061,6 +1102,35 @@ mod tests {
             "a.msc",
             "a.gadget",
             "a.application",
+        ] {
+            assert!(
+                is_executable_file(std::path::Path::new(&format!(r"C:\x\{name}"))),
+                "{name} は実行系として扱うこと"
+            );
+        }
+    }
+
+    /// 関連付けで開くとコードを実行する・NTLM ハッシュを漏らしうる・外部データや DDE を
+    /// 取り込む・アプリのインストールを始める拡張子（S-15）。
+    #[test]
+    fn extensions_that_run_code_or_leak_credentials_on_open_are_detected() {
+        for name in [
+            "a.theme",
+            "a.themepack",
+            "a.desktopthemepack",
+            "b.searchConnector-ms",
+            "c.pyz",
+            "a.pyzw",
+            "d.wsb",
+            "a.rdp",
+            "a.website",
+            "a.iqy",
+            "a.slk",
+            "a.jnlp",
+            "a.appinstaller",
+            "e.sh",
+            "a.ahk",
+            "a.au3",
         ] {
             assert!(
                 is_executable_file(std::path::Path::new(&format!(r"C:\x\{name}"))),

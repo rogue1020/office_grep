@@ -6,12 +6,18 @@ on:
   pull_request:
     branches: [main]
 
+# トークンの権限をリポジトリの既定設定に任せず、読み取りだけに絞る。
+permissions:
+  contents: read
+
 jobs:
   check:
     runs-on: windows-latest
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -38,6 +44,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       # --workspace は「マニフェストが仮想マニフェストのとき」だけ自動適用される。
       # このリポジトリのルートは [workspace] と [package] を両方持つ実パッケージなので
@@ -56,6 +64,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Spell check
         uses: crate-ci/typos@v1.53.0

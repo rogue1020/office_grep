@@ -2,6 +2,23 @@
 
 ---
 
+## 2026-12-18 公開前のレビューで見つかった点を直した
+
+**バグ修正:** `.xls` で、最初のデータが A1 以外にあるシートのセル位置が、使用範囲の左上からの位置で表示されていた（B3 のヒットが「A1」になる。CSV 出力と「場所をコピー」も同じ）。calamine の `Range` は使われている最小の行・列から始まるので、その始点を足して絶対位置にした（`excel/xls.rs::matching_cells`）。
+
+**セキュリティ:**
+- S-9: `\??\UNC\host\share` のような NT 名前空間の接頭辞 `\??\` で始まるパスも拒否する（先頭 2 文字だけを見る判定をすり抜けていた）。`\??\C:\...` も拒否する（`docs/SECURITY.md` S-9）。
+- S-15: 開くと実行・接続されうる拡張子を 16 個足した（`.theme` `.themepack` `.desktopthemepack` `.searchConnector-ms` `.pyz` `.pyzw` `.wsb` `.rdp` `.website` `.iqy` `.slk` `.jnlp` `.appinstaller` `.sh` `.ahk` `.au3`）。
+- CI: `actions/checkout` に `persist-credentials: false` を付け、トークンを `.git/config` に残さない（依存クレートのビルドスクリプトから読めないように）。`ci.yml` は `permissions: contents: read` を明示した。
+
+**経緯:** 公開前に、差分のレビューと、`claude-security` プラグインのスキャン（検証の前に中断した候補）から拾った。候補の大半を占める、細工したファイルでのメモリ・CPU の消費は今回の対象外。
+
+**確認済み:** 追加したテストは実装前に失敗し、実装を戻すと落ちることを確認（`.xls` はメモリ上の `Range` で、始点 (2,1) のシートで旧実装は `A1`/`C2`、新実装は `B3`/`D4`）。`cargo test --workspace`、`cargo lint`、`cargo fmt --check`。ワークフローは YAML として読めることを確認。
+
+**未確認:** 実際の `.xls` ファイルでの表示（fixture がない）。`\??\UNC\...` を Windows が実際に SMB 接続として開くか。ワークフローの変更は GitHub 上の実行で未確認。
+
+---
+
 ## 2026-12-16 起動に失敗したら、ダイアログで知らせるようにした
 
 **変更:** `eframe::run_native` が失敗したら、`rfd` のメッセージダイアログを出して終了する（`startup_error.rs`）。アプリを作る前の描画の失敗には、OpenGL 2.0 以上が必要なことを添える。README と `docs/KNOWN_LIMITATIONS.md` に要件を書いた（`ARCHITECTURE.md` DP-UI-13）。依存は増やしていない。

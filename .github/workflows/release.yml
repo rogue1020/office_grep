@@ -20,6 +20,11 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+        # 既定（true）だと contents: write のトークンが .git/config に残り、以降に走る
+        # 依存クレートの build.rs や cargo-about から読めてしまう。このジョブは checkout 後に
+        # git を使わない（リリースの公開はアクションが API で行う）ので、残さない。
+        with:
+          persist-credentials: false
 
       # このジョブは contents: write で配布物を公開するので、サードパーティのアクションは
       # コミット SHA に固定する（タグは付け替えられるため）。更新は Dependabot の

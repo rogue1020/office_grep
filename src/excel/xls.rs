@@ -89,32 +89,55 @@ pub fn search_xls_file(
             });
         }
 
-        for (row_idx, row) in range.rows().enumerate() {
-            for (col_idx, cell) in row.iter().enumerate() {
-                let Some(texts) = cell_search_texts(cell, is_1904) else {
-                    continue;
-                };
-                if texts.iter().all(|t| t.is_empty()) {
-                    continue;
-                }
-                if let Some((h, text)) = first_match(texts, pattern, criteria.ignore_width()) {
-                    let col_letter = col_num_to_letter(col_idx);
-                    results.push(MatchResult {
-                        file_path: fp.clone(),
-                        file_name: fname.clone(),
-                        sheet_or_section: sheet_name.clone(),
-                        location: format!("{}{}", col_letter, row_idx + 1),
-                        item_type: ItemType::Cell,
-                        highlighted: h,
-                        full_value: text,
-                        matched_terms: Vec::new(),
-                    });
-                }
-            }
+        for (location, highlighted, text) in
+            matching_cells(&range, is_1904, criteria.ignore_width(), pattern)
+        {
+            results.push(MatchResult {
+                file_path: fp.clone(),
+                file_name: fname.clone(),
+                sheet_or_section: sheet_name.clone(),
+                location,
+                item_type: ItemType::Cell,
+                highlighted,
+                full_value: text,
+                matched_terms: Vec::new(),
+            });
         }
     }
 
     Ok(results)
+}
+
+/// シートの範囲を走査し、ヒットしたセルの（位置, ハイライト付きテキスト, 全文）を返す。
+///
+/// calamine の `Range` は、使われている最小の行・列（`start()`）から始まる。行・列の添字に
+/// その始点を足さないと、最初のデータが B3 にあるシートの B3 が「A1」と表示される。
+fn matching_cells(
+    range: &calamine::Range<Data>,
+    is_1904: bool,
+    ignore_width: bool,
+    pattern: &Regex,
+) -> Vec<(String, String, String)> {
+    let mut found = Vec::new();
+    let Some((start_row, start_col)) = range.start() else {
+        return found; // 空のシート
+    };
+    for (row_idx, row) in range.rows().enumerate() {
+        for (col_idx, cell) in row.iter().enumerate() {
+            let Some(texts) = cell_search_texts(cell, is_1904) else {
+                continue;
+            };
+            if texts.iter().all(|t| t.is_empty()) {
+                continue;
+            }
+            if let Some((h, text)) = first_match(texts, pattern, ignore_width) {
+                let col_letter = col_num_to_letter(start_col as usize + col_idx);
+                let row_number = start_row as usize + row_idx + 1;
+                found.push((format!("{}{}", col_letter, row_number), h, text));
+            }
+        }
+    }
+    found
 }
 
 /// 列インデックス（0始まり）を Excel 列文字に変換する
@@ -501,6 +524,43 @@ mod tests {
             err.contains("DIFAT chain includes duplicate sector index 0"),
             "想定外のエラー: {err}"
         );
+    }
+
+    /// 最初のデータが B3 にあるシートでは、`Range` の始点が (行 2, 列 1) になる。
+    /// 位置は添字ではなく、始点を足した絶対位置（B3）で出す。
+    #[test]
+    fn matching_cells_reports_positions_from_the_range_start() {
+        let mut range = calamine::Range::new((2, 1), (4, 3));
+        range.set_value((2, 1), Data::String("target".into()));
+        range.set_value((3, 3), Data::String("target".into()));
+        range.set_value((4, 2), Data::String("other".into()));
+        let pattern = build_pattern("target", false, false, false).unwrap();
+
+        let found = matching_cells(&range, false, false, &pattern);
+        let locations: Vec<_> = found.iter().map(|(loc, _, _)| loc.as_str()).collect();
+        assert_eq!(locations, ["B3", "D4"]);
+        assert_eq!(found[0].2, "target");
+    }
+
+    /// 始点が A1 のシートは、これまでどおり添字と位置が一致する。
+    #[test]
+    fn matching_cells_reports_a1_for_a_range_starting_at_the_origin() {
+        let mut range = calamine::Range::new((0, 0), (1, 1));
+        range.set_value((1, 1), Data::String("target".into()));
+        let pattern = build_pattern("target", false, false, false).unwrap();
+
+        let found = matching_cells(&range, false, false, &pattern);
+        let locations: Vec<_> = found.iter().map(|(loc, _, _)| loc.as_str()).collect();
+        assert_eq!(locations, ["B2"]);
+    }
+
+    /// セルのないシート（`start()` が `None`）は、何も返さない。
+    #[test]
+    fn matching_cells_returns_nothing_for_an_empty_range() {
+        let range: calamine::Range<Data> = calamine::Range::empty();
+        assert_eq!(range.start(), None);
+        let pattern = build_pattern("target", false, false, false).unwrap();
+        assert!(matching_cells(&range, false, false, &pattern).is_empty());
     }
 
     #[test]

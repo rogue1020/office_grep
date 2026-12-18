@@ -92,6 +92,37 @@ fn s9_unc_mixed_separators_are_detected() {
     }
 }
 
+/// S-9-2: NT 名前空間の接頭辞 `\??\` で始まるパスも拒否できること。
+/// `\??\UNC\host\share` は 2 文字目が `?` で、区切り 2 文字の判定をすり抜ける。
+/// `\??\C:\...` のようなローカルの形も、UNC かどうかを解析せずに拒否する。
+#[test]
+fn s9_nt_namespace_prefix_is_detected() {
+    let paths = [
+        r"\??\UNC\host\share",
+        r"\??\C:\x",
+        r"\??\UNC\192.168.1.1\share\subdir",
+    ];
+    for &p in &paths {
+        assert!(
+            is_unc_path(p),
+            "NT 名前空間のパス '{}' が `is_unc_path()` で検出されること",
+            p
+        );
+    }
+}
+
+/// S-9-2: `\??\` が先頭にないパスは、NT 名前空間の接頭辞とみなさない。
+#[test]
+fn s9_question_marks_not_at_the_start_are_not_unc() {
+    for &p in &[r"C:\??\x", r"?\x", r"\?\x", r"\??", r"x\??\y"] {
+        assert!(
+            !is_unc_path(p),
+            "'{}' は `is_unc_path()` で検出されないこと",
+            p
+        );
+    }
+}
+
 /// S-9-3: 通常のローカルパスは `app_logic::is_unc_path()` で検出されないこと。
 /// この関数は `start_search()` の UNC ガード（G-1）から呼ばれる。
 #[test]
