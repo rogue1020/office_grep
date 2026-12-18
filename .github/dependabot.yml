@@ -27,7 +27,8 @@ updates:
           - "emath"
           - "ecolor"
 
-  # GitHub Actions。使っているアクションの新しいバージョン（@v4 → @v5 など）への追従用。
+  # GitHub Actions。ワークフローのアクションはすべてコミット SHA に固定しているので、
+  # 新しい版が出たら SHA と行末の版コメント（`# v2.9.3` など）を更新する PR が届く。
   - package-ecosystem: github-actions
     directory: "/"
     schedule:

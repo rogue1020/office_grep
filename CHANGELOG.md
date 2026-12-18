@@ -2,6 +2,16 @@
 
 ---
 
+## 2026-12-18 CI とリリースのワークフローのアクションを、すべてコミット SHA に固定した
+
+**CI / リリース:** 2026-10-22 に `release.yml` のサードパーティのアクションを SHA に固定したときは、`actions/checkout` を「GitHub 公式なので」タグのまま、`ci.yml` を「書き込み権限がないので」対象外にしていた。公開後に、タグを付け替えるサプライチェーン攻撃（2025 年の tj-actions、CVE-2025-30066 など）への対策として、例外をなくした。`release.yml` の `actions/checkout`（v7.0.1）と、`ci.yml` の 5 種類 7 か所（`actions/checkout` v7.0.1 ×3、`dtolnay/rust-toolchain`、`Swatinem/rust-cache` v2.9.3、`EmbarkStudios/cargo-deny-action` v2.1.5、`crate-ci/typos` v1.53.0）を 40 桁の SHA にした。固定した SHA は、それまでのタグが指していたコミットと同じで、それぞれ本家のリポジトリのタグ（`git ls-remote --tags`）と一致することを確かめた（フォークのコミットではない）。`ci.yml` の `dtolnay/rust-toolchain` は `release.yml` と同じく `master` の SHA に固定し、`toolchain: stable` を入力で渡す（`@stable` ブランチの先頭は `master` の履歴の外にあるため）。
+
+**残る点:** `cargo-deny-action` は Docker 型で、実行時に Dockerfile からイメージを作る。ベースイメージは digest で固定されているが、cargo-deny 本体（0.22.2）はリリースからチェックサムなしで取得し、`apk add`（bash・curl・git など）も版を固定せずに入れているので、アクションの SHA 固定ではそこを守れない（読み取り専用のジョブなので影響は小さい）。
+
+**未確認:** push 後の CI と、次のタグでの `release.yml` の実行。
+
+---
+
 ## 2026-12-18 docx の場所の表示で同じ語が重なるのを直した
 
 **バグ修正:** docx のヘッダー/フッター・脚注・文末脚注・文書パーツ・コメントで、`location` に区分名（`sheet_or_section`）と同じ語を入れていたため、場所の列が「ヘッダー ヘッダー 段落1」「脚注 脚注[1]」「コメント コメント」のように重なっていた（CSV 出力の 2 列も同じ）。スクリーンショットの準備中に見つけた。`location` から区分名を外し、段落は本文と同じ `段落N`、表は `表T[行R列C]` にした（脚注などの `[N]` 表記もやめた）。コメントは通し番号 `N`（本文が空のコメントは数えない）にした。

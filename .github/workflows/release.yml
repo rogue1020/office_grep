@@ -19,16 +19,17 @@ jobs:
       contents: write
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         # 既定（true）だと contents: write のトークンが .git/config に残り、以降に走る
         # 依存クレートの build.rs や cargo-about から読めてしまう。このジョブは checkout 後に
         # git を使わない（リリースの公開はアクションが API で行う）ので、残さない。
         with:
           persist-credentials: false
 
-      # このジョブは contents: write で配布物を公開するので、サードパーティのアクションは
-      # コミット SHA に固定する（タグは付け替えられるため）。更新は Dependabot の
-      # github-actions が PR で出す。actions/checkout は GitHub 公式なのでタグのまま。
+      # このジョブは contents: write で配布物を公開するので、アクションはすべてコミット SHA に
+      # 固定する（タグは付け替えられるため）。GitHub 公式の actions/checkout も例外にしない
+      # （2026-12-18。公式でもタグの付け替えを受ける経路は同じ）。更新は Dependabot の
+      # github-actions が PR で出す。
       #
       # dtolnay/rust-toolchain は @stable がブランチで、その先頭は master の履歴の外にある
       # （README が「履歴外の SHA はいずれ GC されて失敗する」と明記）。そのため master の
