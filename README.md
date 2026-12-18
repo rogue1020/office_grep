@@ -3,6 +3,10 @@
 Excel・Word・PowerPoint・PDF・テキストファイルをフォルダ横断で全文検索できる Windows デスクトップツールです。
 インストール不要。`office_grep.exe` をダブルクリックするだけで動作します。
 
+![「締切時刻」で検索した画面。Word・PowerPoint・Excel・PDF・テキストの本文、表のセル、ヘッダー、コメント、ノート、非表示シートのヒットが、ファイルごとに並んでいる](docs/images/screenshot.png)
+
+画面の文書は、説明用に作った架空のものです。
+
 ---
 
 ## 特徴

@@ -642,7 +642,7 @@ pub fn search_docx_file_with_warnings(
             {
                 add(
                     &label,
-                    &format!("{} 段落{}", label, i + 1),
+                    &format!("段落{}", i + 1),
                     ItemType::HeaderFooter,
                     &para,
                 );
@@ -652,7 +652,7 @@ pub fn search_docx_file_with_warnings(
             {
                 add(
                     &label,
-                    &format!("{}/表{}[行{}列{}]", label, t_idx + 1, r_idx + 1, c_idx + 1),
+                    &format!("表{}[行{}列{}]", t_idx + 1, r_idx + 1, c_idx + 1),
                     ItemType::TableCell,
                     &text,
                 );
@@ -664,8 +664,12 @@ pub fn search_docx_file_with_warnings(
     if names_set.contains("word/comments.xml")
         && let Some(cmt_xml) = failures.read(&mut zf, "word/comments.xml")
     {
-        for text in failures.absorb("word/comments.xml", extract_comments(&cmt_xml)) {
-            add("コメント", "コメント", ItemType::Comment, &text);
+        for (i, text) in failures
+            .absorb("word/comments.xml", extract_comments(&cmt_xml))
+            .into_iter()
+            .enumerate()
+        {
+            add("コメント", &(i + 1).to_string(), ItemType::Comment, &text);
         }
     }
 
@@ -678,19 +682,14 @@ pub fn search_docx_file_with_warnings(
             .into_iter()
             .enumerate()
         {
-            add(
-                "脚注",
-                &format!("脚注[{}]", i + 1),
-                ItemType::Footnote,
-                &para,
-            );
+            add("脚注", &format!("段落{}", i + 1), ItemType::Footnote, &para);
         }
         for (t_idx, r_idx, c_idx, text) in
             failures.absorb("word/footnotes.xml", extract_table_cells(&fn_xml, filter))
         {
             add(
                 "脚注",
-                &format!("脚注/表{}[行{}列{}]", t_idx + 1, r_idx + 1, c_idx + 1),
+                &format!("表{}[行{}列{}]", t_idx + 1, r_idx + 1, c_idx + 1),
                 ItemType::TableCell,
                 &text,
             );
@@ -708,7 +707,7 @@ pub fn search_docx_file_with_warnings(
         {
             add(
                 "文末脚注",
-                &format!("文末脚注[{}]", i + 1),
+                &format!("段落{}", i + 1),
                 ItemType::Endnote,
                 &para,
             );
@@ -718,7 +717,7 @@ pub fn search_docx_file_with_warnings(
         {
             add(
                 "文末脚注",
-                &format!("文末脚注/表{}[行{}列{}]", t_idx + 1, r_idx + 1, c_idx + 1),
+                &format!("表{}[行{}列{}]", t_idx + 1, r_idx + 1, c_idx + 1),
                 ItemType::TableCell,
                 &text,
             );
@@ -739,7 +738,7 @@ pub fn search_docx_file_with_warnings(
         {
             add(
                 "文書パーツ",
-                &format!("文書パーツ[{}]", i + 1),
+                &format!("段落{}", i + 1),
                 ItemType::BuildingBlock,
                 &para,
             );
@@ -750,7 +749,7 @@ pub fn search_docx_file_with_warnings(
         ) {
             add(
                 "文書パーツ",
-                &format!("文書パーツ/表{}[行{}列{}]", t_idx + 1, r_idx + 1, c_idx + 1),
+                &format!("表{}[行{}列{}]", t_idx + 1, r_idx + 1, c_idx + 1),
                 ItemType::BuildingBlock,
                 &text,
             );
@@ -1004,6 +1003,28 @@ mod truncation_tests {
             .iter()
             .filter(|r| r.item_type == item_type && r.full_value == text)
             .count()
+    }
+
+    #[test]
+    fn comment_locations_are_serial_numbers_from_one() {
+        let comments = part(
+            "comments",
+            concat!(
+                r#"<w:comment w:id="0"><w:p><w:r><w:t>zzfirst</w:t></w:r></w:p></w:comment>"#,
+                r#"<w:comment w:id="1"><w:p><w:r><w:t>zzsecond</w:t></w:r></w:p></w:comment>"#,
+            ),
+            false,
+        );
+        let (results, _) = run(&[
+            ("word/document.xml", doc_part(false)),
+            ("word/comments.xml", comments),
+        ]);
+        let locations: Vec<&str> = results
+            .iter()
+            .filter(|r| r.item_type == ItemType::Comment)
+            .map(|r| r.location.as_str())
+            .collect();
+        assert_eq!(locations, ["1", "2"]);
     }
 
     #[test]

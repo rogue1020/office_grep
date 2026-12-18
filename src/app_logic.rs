@@ -520,7 +520,28 @@ pub fn location_label(r: &MatchResult) -> String {
         .join(" ")
 }
 
-/// 本文とみなす種別か。本文以外は、結果表示で場所の後ろに種別タグを出す。
+/// 結果表示で場所の後ろに出す種別タグ。出さないときは `None`。
+///
+/// 本文は出さない。種別名が `sheet_or_section` または `location` と完全一致するときも
+/// 出さない（pptx のコメントの `スライド2 コメント コメント` のような重なりを避ける）。
+/// 部分一致（`ヘッダー` と `ヘッダー/フッター` など）は別の情報とみなして残す。
+/// 表計算（xlsx / xls / ods）は比べない。シート名・図形名など利用者が付けた名前が
+/// たまたま種別名と同じだと、セルの行とコメントの行が見分けられなくなるため。
+pub fn kind_tag(r: &MatchResult) -> Option<&'static str> {
+    if is_body_item(&r.item_type) {
+        return None;
+    }
+    let tag = r.item_type.as_str();
+    if format_badge(&r.file_path) == "XLS" {
+        return Some(tag);
+    }
+    if tag == r.sheet_or_section || tag == r.location {
+        return None;
+    }
+    Some(tag)
+}
+
+/// 本文とみなす種別か。本文以外は、結果表示で場所の後ろに種別タグを出す（出すかどうかの最終判断は `kind_tag`）。
 ///
 /// ワイルドカード腕を足さないこと。バリアントを足したときに、ここが
 /// 非網羅になって判断を強制するのが目的（計画 D5）。
@@ -1396,6 +1417,73 @@ mod tests {
             full_value: String::new(),
             matched_terms: Vec::new(),
         }
+    }
+
+    // ── kind_tag ────────────────────────────────────
+
+    fn tag_result(sheet: &str, location: &str, item_type: ItemType) -> MatchResult {
+        MatchResult {
+            item_type,
+            ..make_result("a.docx", sheet, location)
+        }
+    }
+
+    #[test]
+    fn kind_tag_is_none_for_body_items() {
+        // 本文は section/location がタグ名と違っても出さない
+        let r = tag_result("本文", "段落1", ItemType::Paragraph);
+        assert_eq!(kind_tag(&r), None);
+    }
+
+    #[test]
+    fn kind_tag_is_none_when_section_equals_tag() {
+        let r = tag_result("コメント", "1", ItemType::Comment);
+        assert_eq!(kind_tag(&r), None);
+    }
+
+    #[test]
+    fn kind_tag_is_none_when_location_equals_tag() {
+        let r = tag_result("スライド2", "コメント", ItemType::Comment);
+        assert_eq!(kind_tag(&r), None);
+    }
+
+    #[test]
+    fn kind_tag_is_kept_for_spreadsheets_even_when_the_sheet_name_equals_tag() {
+        // 表計算のシート名は利用者が付けた名前。シート「コメント」の B2 で、セルとコメントの
+        // 両方がヒットしたとき、タグを消すと 2 行とも「コメント!B2」で見分けがつかなくなる
+        for path in ["a.xlsx", "a.xls", "a.ods"] {
+            let r = MatchResult {
+                item_type: ItemType::Comment,
+                ..make_result(path, "コメント", "B2")
+            };
+            assert_eq!(kind_tag(&r), Some("コメント"), "{path}");
+        }
+        let r = MatchResult {
+            item_type: ItemType::ShapeName,
+            ..make_result("a.xlsx", "Sheet1", "図形名")
+        };
+        assert_eq!(
+            kind_tag(&r),
+            Some("図形名"),
+            "図形の名前が「図形名」でも残す"
+        );
+    }
+
+    #[test]
+    fn kind_tag_is_kept_when_neither_equals_tag() {
+        let r = tag_result("本文", "図1", ItemType::TextBox);
+        assert_eq!(kind_tag(&r), Some("テキストボックス"));
+    }
+
+    #[test]
+    fn kind_tag_keeps_partial_matches() {
+        // 部分一致は別情報として残す
+        // タグが section に含まれる側（section の方が長い）
+        let r = tag_result("ヘッダー/フッター", "段落1", ItemType::Header);
+        assert_eq!(kind_tag(&r), Some("ヘッダー"));
+        // section がタグに含まれる側（タグの方が長い）
+        let r = tag_result("ヘッダー", "段落1", ItemType::HeaderFooter);
+        assert_eq!(kind_tag(&r), Some("ヘッダー/フッター"));
     }
 
     // ── natural_key ─────────────────────────────────

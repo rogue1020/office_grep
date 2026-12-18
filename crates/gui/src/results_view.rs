@@ -6,8 +6,8 @@ use std::path::Path;
 use egui::{Align, Layout, RichText, Sense, Ui, UiBuilder};
 use egui_table::TableDelegate;
 use office_grep::app_logic::{
-    GroupOrder, ResultColumn, ResultRow, SelectionMove, any_group_expanded, format_badge,
-    is_body_item, location_copy_text, location_label, navigate_selection,
+    GroupOrder, ResultColumn, ResultRow, SelectionMove, any_group_expanded, format_badge, kind_tag,
+    location_copy_text, location_label, navigate_selection,
 };
 use office_grep::result::MatchResult;
 
@@ -778,13 +778,11 @@ impl TableDelegate for ResultsDelegate<'_> {
                     0 => {
                         ui.add_space(14.0); // 見出しの下に入れ子に見せる
                         location_cell(ui, r);
-                        if !is_body_item(&r.item_type) {
+                        if let Some(tag) = kind_tag(r) {
                             ui.add(
-                                egui::Label::new(
-                                    RichText::new(r.item_type.as_str()).small().color(
-                                        crate::theme::subdued_text_color(ui.visuals().dark_mode),
-                                    ),
-                                )
+                                egui::Label::new(RichText::new(tag).small().color(
+                                    crate::theme::subdued_text_color(ui.visuals().dark_mode),
+                                ))
                                 .selectable(false),
                             );
                         }

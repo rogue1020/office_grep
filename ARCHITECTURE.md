@@ -126,7 +126,7 @@ main.rs
        │
        │  ── クレート境界（ここから下は office_grep）──
        │
-       ├─ app_logic.rs [build_criteria(), cancel_message(), sort_keys() / compare_sort_keys(), shorten_path(), location_copy_text(), location_label(), format_badge(), is_body_item(), chip_summary() / reset_chip_groups() / apply_regex_toggle(), compute_folder_order() / bundle_grouped_rows() / build_grouped_rows(), parse_naive_date()] ← egui非依存純粋関数
+       ├─ app_logic.rs [build_criteria(), cancel_message(), sort_keys() / compare_sort_keys(), shorten_path(), location_copy_text(), location_label(), format_badge(), is_body_item(), kind_tag(), chip_summary() / reset_chip_groups() / apply_regex_toggle(), compute_folder_order() / bundle_grouped_rows() / build_grouped_rows(), parse_naive_date()] ← egui非依存純粋関数
        ├─ search_controller.rs [SearchController]（全文の印で matcher.rs・parser_registry.rs も直接使う）
        │    └─ searcher.rs [start_search() → compile_patterns()（主検索は main_search_patterns()） / enumerate_target_files() / build_thread_pool() / process_files(), search_file_with_timeout(), FileSearchError]
        │         ├─ criteria.rs [SearchCriteria]
@@ -408,7 +408,7 @@ search_docx(path)
   → word/footnotes.xml → 脚注（表セルも extract_table_cells() で ItemType::TableCell として配線）
   → word/endnotes.xml → 文末脚注（同上）
   → word/glossary/document.xml → 文書パーツ（ビルディングブロック）
-      本文と同一スキーマとして extract_paragraphs()/extract_table_cells() を再利用 → ItemType::BuildingBlock（location: "文書パーツ[N]" / "文書パーツ/表N[行R列C]"）
+      本文と同一スキーマとして extract_paragraphs()/extract_table_cells() を再利用 → ItemType::BuildingBlock（location: "段落N" / "表N[行R列C]"。区分名は sheet_or_section の "文書パーツ" が持つので location に重ねない。ヘッダー/フッター・脚注・文末脚注も同じ形。コメントは通し番号 "N"）
   → word/document.xml <w:instrText> → extract_field_code_texts() → ItemType::FieldCode（location: "フィールドコード"）
       HYPERLINK/XE のみ対象。TOC/PAGEREF/SEQ/REF 等の構造用フィールドコードは対象外
       （実データ調査（fixture 29件・instrText 861件）で無価値なノイズと確認済み。
@@ -757,8 +757,8 @@ eframe::App::ui(ui, frame)  [app.rs]  ※ egui 0.34: update→ui に移行
        │         │   展開は `collapsed.clear()`（`expand_all_groups`）。どちらも `collapsed_rev` を進めるだけで全件ソートは走らず、`selected` も変えない
        │         │   該当箇所列の下限は `grouped_preview_min_width`（列名 + 一括トグルの広い方のラベル + 余白。`max(120, 実測)`）。一括トグルと列名が重ならないため（egui_table は初回に列を中身へ縮めて下限で止め、ヘッダーは幅を要求しない）。一覧の列は変えない
        │         └─ ファイル別のヒット行（一覧の行ではない。仮想スクロール・全件表示、cell_ui() で描画）
-       │              ├─ 場所:     `location_label()`（例 `Sheet1!C14`・`スライド12`）。本文以外の種別（`is_body_item`
-       │              │            が偽）は控えめな色のタグを添える（ファイル別のヒット行は `subdued_text_color`、詳細ペインは weak。DP-UI-5。タグはファイル別のヒット行 results_view.rs と詳細ペイン
+       │              ├─ 場所:     `location_label()`（例 `Sheet1!C14`・`スライド12`）。本文以外の種別は `kind_tag()`（本文と、表計算以外でタグが
+       │              │            区分名か場所と完全一致する行は None）の控えめな色のタグを添える（ファイル別のヒット行は `subdued_text_color`、詳細ペインは weak。DP-UI-5。タグはファイル別のヒット行 results_view.rs と詳細ペイン
        │              │            detail_pane.rs だけ。一覧の場所列は location_cell のみでタグなし）。クリック=location_copy_text() をコピー（全行）。
        │              │            Excel のセル番地に紐づく種別（item_type の許可リスト）で場所がセル番地・範囲の行は
        │              │            「シート名!場所」、それ以外は「ファイル名 区分 場所」（空欄と "-" は省く）。
@@ -1107,7 +1107,7 @@ UI 再設計（2026-10）で、詳細設定をインラインで開閉する仕�
 
 #### DP-PARSER-9: **コメントの作成者（author）は意図的に非対応**
 
-`word/docx.rs::extract_comments()` は `Vec<String>`（本文のみ）を、`excel/xlsx_xml.rs::parse_comments_xml()` は `Vec<(cell_ref, text)>` を返す。理由: (1) Office 側のユーザー名設定に依存し信頼できない値のため表示すると誤誘導になる、(2) マッチングは `full_value`（本文）のみに対して行われ `location` 列は照合対象外のため、作成者表示は検索用途を満たさない装飾でしかない、(3) `location` 列は「どこ」を表す列（xlsx なら `A1`、docx なら段落番号）であり、作成者名を混ぜると列の意味が不均質になり並べ替え・絞り込みが効かなくなる。xlsx 側は `<authors>` 解析の状態機械（`in_authors` / `author_map` 等）ごと削除済み。docx 側は `location` が固定文字列 `"コメント"` になる。
+`word/docx.rs::extract_comments()` は `Vec<String>`（本文のみ）を、`excel/xlsx_xml.rs::parse_comments_xml()` は `Vec<(cell_ref, text)>` を返す。理由: (1) Office 側のユーザー名設定に依存し信頼できない値のため表示すると誤誘導になる、(2) マッチングは `full_value`（本文）のみに対して行われ `location` 列は照合対象外のため、作成者表示は検索用途を満たさない装飾でしかない、(3) `location` 列は「どこ」を表す列（xlsx なら `A1`、docx なら段落番号）であり、作成者名を混ぜると列の意味が不均質になり並べ替え・絞り込みが効かなくなる。xlsx 側は `<authors>` 解析の状態機械（`in_authors` / `author_map` 等）ごと削除済み。docx 側は `location` がコメントの通し番号（`extract_comments` が返す順の 1 始まり。本文が空のコメントは数えないので `w:id` とは一致しない）になる。
 
 #### DP-PARSER-10: **OOXML のドキュメントプロパティ読み出しは `zip_util::read_doc_props()` に集約**
 
@@ -1461,7 +1461,7 @@ egui に依存しないので core 側の高速テストに載る。**テスト�
 
 #### DP-UI-3: **`app_logic.rs`（src/app_logic.rs）**
 
-egui 非依存の純粋関数・変換関数を集約するモジュール。`cancel_message` / `sort_keys`・`compare_sort_keys` / `shorten_path` / `location_copy_text` / `location_label`（シートと場所を合わせた表示ラベル）/ `is_body_item`・`format_badge`（本文判定と形式バッジ。`is_body_item` は `ItemType` をワイルドカードなしの `match` で分類し、バリアントを足すとコンパイルエラーで判断を強制する）/ `chip_summary`・`reset_chip_groups`・`apply_regex_toggle`（条件チップ）/ `build_grouped_rows`（ファイル別表示の行モデル）/ `parse_naive_date` / `build_criteria`（`&FormState` → `SearchCriteria` 変換）を定義。ユニットテスト可能。gui クレートの各モジュールは `use office_grep::app_logic::{...}` でこれらを参照する（クレート境界を跨ぐ）。GUI に依存しない判定を新しく足すときは、画面側に書かずここに置いて TDD する。
+egui 非依存の純粋関数・変換関数を集約するモジュール。`cancel_message` / `sort_keys`・`compare_sort_keys` / `shorten_path` / `location_copy_text` / `location_label`（シートと場所を合わせた表示ラベル）/ `is_body_item`・`kind_tag`・`format_badge`（本文判定・種別タグ・形式バッジ。`is_body_item` は `ItemType` をワイルドカードなしの `match` で分類し、バリアントを足すとコンパイルエラーで判断を強制する）/ `chip_summary`・`reset_chip_groups`・`apply_regex_toggle`（条件チップ）/ `build_grouped_rows`（ファイル別表示の行モデル）/ `parse_naive_date` / `build_criteria`（`&FormState` → `SearchCriteria` 変換）を定義。ユニットテスト可能。gui クレートの各モジュールは `use office_grep::app_logic::{...}` でこれらを参照する（クレート境界を跨ぐ）。GUI に依存しない判定を新しく足すときは、画面側に書かずここに置いて TDD する。
 
 #### DP-UI-4: **進捗バーはテキストを重ねて描画しない**（`results_toolbar.rs::running_row` / `theme.rs::progress_bar_fill_color`）
 

@@ -361,7 +361,7 @@ const DOCX_COMMENTS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 
 #[test]
 fn docx_comment_location_excludes_author() {
-    // w:author が存在していても location は固定文字列「コメント」になり、
+    // w:author が存在していても location は通し番号になり、
     // 作成者名が混ざらないこと（意図的な非対応。詳細: ARCHITECTURE.md「注意事項・設計判断」）
     let data = build_zip(&[
         ("word/document.xml", DOCX_EMPTY_DOC),
@@ -372,11 +372,87 @@ fn docx_comment_location_excludes_author() {
     let pattern = build_pattern("docx_comment_text", true, false, true).unwrap();
     let results = search_docx_file(&path, &criteria, &pattern).unwrap();
     assert_eq!(results.len(), 1, "docx のコメントテキストがヒットする");
+    assert_eq!(results[0].sheet_or_section, "コメント");
     assert_eq!(results[0].item_type, ItemType::Comment);
     assert_eq!(
-        results[0].location, "コメント",
-        "location は固定文字列であり w:author の値を含まないこと"
+        results[0].location, "1",
+        "location は通し番号であり w:author の値を含まないこと"
     );
+    drop(dir);
+}
+
+/// 2 件のコメント（通し番号の確認用）
+const DOCX_TWO_COMMENTS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:comment w:id="0" w:author="A"><w:p><w:r><w:t>first_comment_text</w:t></w:r></w:p></w:comment>
+  <w:comment w:id="1" w:author="B"><w:p><w:r><w:t>second_comment_text</w:t></w:r></w:p></w:comment>
+</w:comments>"#;
+
+#[test]
+fn docx_comment_location_is_serial_number_from_one() {
+    // 2 件目の location は "2"。表示は「コメント 2」（section 名 + 番号）になる
+    let data = build_zip(&[
+        ("word/document.xml", DOCX_EMPTY_DOC),
+        ("word/comments.xml", DOCX_TWO_COMMENTS_XML),
+    ]);
+    let (dir, path) = write_tempfile(data, "docx");
+    let criteria = base_criteria();
+    let pattern = build_pattern("second_comment_text", true, false, true).unwrap();
+    let results = search_docx_file(&path, &criteria, &pattern).unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].sheet_or_section, "コメント");
+    assert_eq!(results[0].location, "2");
+    assert_eq!(
+        office_grep::app_logic::location_label(&results[0]),
+        "コメント 2"
+    );
+    drop(dir);
+}
+
+#[test]
+fn docx_header_paragraph_location_omits_section_name() {
+    // section が「ヘッダー」なので location にその語を重ねない
+    let data = build_zip(&[
+        ("word/document.xml", DOCX_EMPTY_DOC),
+        ("word/header1.xml", DOCX_HEADER_XML),
+    ]);
+    let (dir, path) = write_tempfile(data, "docx");
+    let criteria = base_criteria();
+    let pattern = build_pattern("docx_header_text", true, false, true).unwrap();
+    let results = search_docx_file(&path, &criteria, &pattern).unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].sheet_or_section, "ヘッダー");
+    assert_eq!(results[0].location, "段落1");
+    drop(dir);
+}
+
+#[test]
+fn docx_footnote_and_endnote_paragraph_location_omit_section_name() {
+    const FOOTNOTES: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:footnote w:id="1"><w:p><w:r><w:t>footnote_para_text</w:t></w:r></w:p></w:footnote>
+</w:footnotes>"#;
+    const ENDNOTES: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:endnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:endnote w:id="1"><w:p><w:r><w:t>endnote_para_text</w:t></w:r></w:p></w:endnote>
+</w:endnotes>"#;
+    let data = build_zip(&[
+        ("word/document.xml", DOCX_EMPTY_DOC),
+        ("word/footnotes.xml", FOOTNOTES),
+        ("word/endnotes.xml", ENDNOTES),
+    ]);
+    let (dir, path) = write_tempfile(data, "docx");
+    let criteria = base_criteria();
+    for (word, section) in [
+        ("footnote_para_text", "脚注"),
+        ("endnote_para_text", "文末脚注"),
+    ] {
+        let pattern = build_pattern(word, true, false, true).unwrap();
+        let results = search_docx_file(&path, &criteria, &pattern).unwrap();
+        assert_eq!(results.len(), 1, "{word}");
+        assert_eq!(results[0].sheet_or_section, section);
+        assert_eq!(results[0].location, "段落1", "{word}");
+    }
     drop(dir);
 }
 

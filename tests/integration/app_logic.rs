@@ -159,14 +159,11 @@ fn location_copy_text_docx_joins_file_section_location() {
     let r = result_with(
         "C:/r/基本設計.docx",
         "基本設計.docx",
-        "本文",
-        "脚注/表1[行1列1]",
-        ItemType::Paragraph,
+        "脚注",
+        "表1[行1列1]",
+        ItemType::TableCell,
     );
-    assert_eq!(
-        location_copy_text(&r),
-        "基本設計.docx 本文 脚注/表1[行1列1]"
-    );
+    assert_eq!(location_copy_text(&r), "基本設計.docx 脚注 表1[行1列1]");
 }
 
 /// 場所が空（PDF・PPT 本文など）は空欄を除いて連結する。

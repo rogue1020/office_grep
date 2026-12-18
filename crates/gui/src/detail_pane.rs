@@ -6,7 +6,7 @@ use std::path::Path;
 
 use egui::text::LayoutJob;
 use egui::{Label, RichText, Ui};
-use office_grep::app_logic::{is_body_item, location_copy_text, location_label};
+use office_grep::app_logic::{kind_tag, location_copy_text, location_label};
 use office_grep::result::MatchResult;
 
 use crate::app::AppState;
@@ -111,8 +111,8 @@ fn location_row(ui: &mut Ui, r: &MatchResult) {
         if !label.is_empty() {
             wrapped(ui, plain_job(ui, &label, ui.visuals().text_color()));
         }
-        if !is_body_item(&r.item_type) {
-            ui.label(RichText::new(r.item_type.as_str()).small().weak());
+        if let Some(tag) = kind_tag(r) {
+            ui.label(RichText::new(tag).small().weak());
         }
     });
 }

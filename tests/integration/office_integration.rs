@@ -1183,6 +1183,7 @@ fn docx_header_table_cell_is_searchable_via_search_docx_file() {
         office_grep::result::ItemType::TableCell
     );
     assert_eq!(results[0].sheet_or_section, "ヘッダー");
+    assert_eq!(results[0].location, "表1[行1列1]");
     drop(dir);
 }
 
@@ -1218,7 +1219,7 @@ fn docx_footnote_table_cell_is_searchable_via_search_docx_file() {
         office_grep::result::ItemType::TableCell
     );
     assert_eq!(results[0].sheet_or_section, "脚注");
-    assert_eq!(results[0].location, "脚注/表1[行1列1]");
+    assert_eq!(results[0].location, "表1[行1列1]");
     drop(dir);
 }
 
@@ -1479,6 +1480,6 @@ fn docx_glossary_paragraph_is_searchable() {
         office_grep::result::ItemType::BuildingBlock
     );
     assert_eq!(results[0].sheet_or_section, "文書パーツ");
-    assert_eq!(results[0].location, "文書パーツ[1]");
+    assert_eq!(results[0].location, "段落1");
     drop(dir);
 }
