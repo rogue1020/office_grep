@@ -2,6 +2,18 @@
 
 ---
 
+## 2026-12-23 公開した版で保存した条件ファイルを、以後の版でも読めるように守ることにした
+
+**背景:** 未公開だったあいだは、条件ファイル（セッション JSON）の互換は不要としていた。v0.1.0 を公開して、利用者の手元にこのファイルが残るようになったので、古いファイルを新しい版で開く向きだけを守ることにした（`ARCHITECTURE.md` DP-SESSION-7）。アプリの動作は変わらない。
+
+**テスト:** 保存した値が、対応する今の項目に入ることを、`FormState` の 25 項目すべてについて確かめる統合テストを 1 件足した（`tests/integration/session_migration.rs`）。これまでのテストで改名に気づけたのは、`folder_path` と `use_regex` の 2 項目だけだった。最初に書いたテストは「読むと既定値から変わるか」だけを見ていて、旧名を別の項目に付け間違えても通ったので、レビューの指摘を受けて書き直した。
+
+**確認済み:** 次のように壊すと、どれも落ちる: 1 項目の改名、全項目の改名、`alias` の付け間違い、2 項目の `alias` の入れ違い、2 つの名前を 1 つの項目に統合、型の食い違い、テストの値を既定値と同じにする、テストに無い項目がある。旧名を `alias` で残した改名では通る。テストの JSON の 25 項目は、v0.1.0 の `FormState` と過不足なく一致する。`cargo test --workspace` は失敗 0 件、`cargo lint` は警告 0 件、`cargo fmt --check` は差分なし。
+
+**未確認:** 公開した v0.1.0 の exe で実際に保存したファイルの読み込み。
+
+---
+
 ## 2026-12-18 CI とリリースのワークフローのアクションを、すべてコミット SHA に固定した
 
 **CI / リリース:** 2026-10-22 に `release.yml` のサードパーティのアクションを SHA に固定したときは、`actions/checkout` を「GitHub 公式なので」タグのまま、`ci.yml` を「書き込み権限がないので」対象外にしていた。公開後に、タグを付け替えるサプライチェーン攻撃（2025 年の tj-actions、CVE-2025-30066 など）への対策として、例外をなくした。`release.yml` の `actions/checkout`（v7.0.1）と、`ci.yml` の 5 種類 7 か所（`actions/checkout` v7.0.1 ×3、`dtolnay/rust-toolchain`、`Swatinem/rust-cache` v2.9.3、`EmbarkStudios/cargo-deny-action` v2.1.5、`crate-ci/typos` v1.53.0）を 40 桁の SHA にした。固定した SHA は、それまでのタグが指していたコミットと同じで、それぞれ本家のリポジトリのタグ（`git ls-remote --tags`）と一致することを確かめた（フォークのコミットではない）。`ci.yml` の `dtolnay/rust-toolchain` は `release.yml` と同じく `master` の SHA に固定し、`toolchain: stable` を入力で渡す（`@stable` ブランチの先頭は `master` の履歴の外にあるため）。
