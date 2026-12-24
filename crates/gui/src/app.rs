@@ -35,6 +35,39 @@ pub const MIN_WINDOW_SIZE: [f32; 2] = [700.0, 420.0];
 /// 補正を要求しないための余裕で、実測の不足（16px / 39px）に比べ十分小さい。
 const MIN_SIZE_EPSILON: f32 = 0.5;
 
+/// トースト通知と、その下のステータスバー・左の結果の表の枠との間隔。
+const TOAST_GAP: f32 = 8.0;
+
+/// トースト通知の文を折り返す幅。アイコンと閉じるボタンを足しても、最小サイズのウィンドウと、
+/// 既定サイズの詳細ペインの左に収まる値にする。
+const TOAST_TEXT_WIDTH: f32 = 480.0;
+
+/// 時間で消える通知の最大行数。保存エラーの通知と重なっても、最小サイズの画面で結果の 1 行目を
+/// 隠さない高さに抑える。
+const TIMED_TOAST_MAX_ROWS: usize = 3;
+
+/// トースト通知の文に、`TOAST_TEXT_WIDTH` で折り返す位置の改行を入れる。`max_rows` を超える分は
+/// 「…」で省く。
+///
+/// egui-notify は折り返さずに幅を伸ばすので、長いパスを含む通知は詳細ペインを隠し、狭い幅では
+/// 右端の「❌」がウィンドウの外に出る。レイアウト済みの `Galley` を渡しても折り返せるが、
+/// テーマの切り替えなどでフォントアトラスが作り直されると文字が壊れるので、文字列で渡す。
+fn wrap_toast_text(ctx: &egui::Context, text: &str, max_rows: usize) -> String {
+    let wrapping = egui::text::TextWrapping {
+        max_rows,
+        ..egui::text::TextWrapping::wrap_at_width(TOAST_TEXT_WIDTH)
+    };
+    let galley = egui::WidgetText::from(text).into_galley_impl(
+        ctx,
+        &ctx.global_style(),
+        wrapping,
+        egui::FontSelection::Default,
+        egui::Align::LEFT,
+    );
+    let rows: Vec<String> = galley.rows.iter().map(|r| r.text()).collect();
+    rows.join("\n")
+}
+
 /// 内寸が `MIN_WINDOW_SIZE` を下回っているとき、広げる先の内寸を返す（egui 非依存）。
 ///
 /// `with_min_inner_size` はウィンドウマネージャ任せで、外部からのプログラム的な
@@ -288,6 +321,12 @@ pub struct AppState {
     // ─── ファイル保存通知 ───
     csv_inbox: egui_inbox::UiInbox<CsvResult>,
     pub(crate) toasts: egui_notify::Toasts,
+    /// 保存エラーの通知を出してから、通知がすべて消えるまで `true`。
+    error_toast_shown: bool,
+    /// 最後に足した通知が、時間で消えるものなら `true`。
+    latest_toast_is_timed: bool,
+    /// 直近の通知がコピーの通知なら、コピーした文字列。
+    last_copied: Option<String>,
 
     // ─── Office ファイルオープナー ───
     pub(crate) office_opener: office_grep::office_opener::OfficeOpener,
@@ -336,7 +375,13 @@ impl Default for AppState {
             open_path: default_open_path,
             open_office: default_open_office,
             csv_inbox: egui_inbox::UiInbox::new(),
-            toasts: egui_notify::Toasts::default(),
+            // 右上は検索ボタン・参照・メニュー（狭い幅ではフォルダ欄も）を、右下は詳細ペイン下端の
+            // 「ファイルを開く」「フォルダを開く」「場所をコピー」を隠すので、左下に出す。
+            // ステータスバーより上に置く余白は、`draw_app` が毎フレーム設定する。
+            toasts: egui_notify::Toasts::default().with_anchor(egui_notify::Anchor::BottomLeft),
+            error_toast_shown: false,
+            latest_toast_is_timed: false,
+            last_copied: None,
             office_opener: office_grep::office_opener::OfficeOpener::new(),
             last_min_size_request: None,
             last_min_inner_size_ppp: None,
@@ -378,9 +423,7 @@ impl AppState {
                 elapsed
             );
             self.search.status_message = status;
-            self.toasts
-                .info(toast)
-                .duration(std::time::Duration::from_secs(4));
+            self.show_timed_toast(ui.ctx(), egui_notify::Toast::info, &toast, 4);
         }
 
         // CSV保存・条件保存の結果通知をUIに反映
@@ -388,20 +431,66 @@ impl AppState {
         for result in messages {
             match result {
                 CsvResult::CsvSuccess(msg) => {
-                    self.toasts
-                        .success(msg)
-                        .duration(std::time::Duration::from_secs(5));
+                    self.show_timed_toast(ui.ctx(), egui_notify::Toast::success, &msg, 5);
                 }
                 CsvResult::CsvError(msg) => {
-                    self.toasts
-                        .error(msg)
-                        .duration(Option::<std::time::Duration>::None);
+                    self.show_error_toast(ui.ctx(), &msg);
                 }
                 CsvResult::SessionMsg(msg) => {
                     self.search.status_message = msg;
                 }
             }
         }
+    }
+
+    /// 時間で消える通知を出す。前に出した時間で消える通知は閉じる（積み上がって結果や入力部を
+    /// 隠さないように）。保存エラーの通知は残す。
+    fn show_timed_toast(
+        &mut self,
+        ctx: &egui::Context,
+        kind: fn(String) -> egui_notify::Toast,
+        text: &str,
+        secs: u64,
+    ) {
+        if self.has_timed_toast() {
+            self.toasts.dismiss_latest_toast();
+        }
+        self.last_copied = None;
+        let mut toast = kind(wrap_toast_text(ctx, text, TIMED_TOAST_MAX_ROWS));
+        toast.duration(std::time::Duration::from_secs(secs));
+        self.toasts.add(toast);
+        self.latest_toast_is_timed = true;
+    }
+
+    /// 保存エラーの通知を出す。閉じるまで消えないので「❌」を付け（egui-notify の既定では付かない）、
+    /// 省略もしない。
+    fn show_error_toast(&mut self, ctx: &egui::Context, text: &str) {
+        self.toasts.dismiss_all_toasts();
+        self.last_copied = None;
+        self.toasts
+            .error(wrap_toast_text(ctx, text, usize::MAX))
+            .closable(true)
+            .duration(Option::<std::time::Duration>::None);
+        self.error_toast_shown = true;
+        self.latest_toast_is_timed = false;
+    }
+
+    /// 場所をコピーした通知を出す。同じ場所の通知が出ている間は足さない
+    /// （Ctrl+C を押し続けると `Event::Copy` が繰り返し届くため）。
+    pub(crate) fn show_copied_toast(&mut self, ctx: &egui::Context, copy: String) {
+        if self.has_timed_toast() && self.last_copied.as_ref() == Some(&copy) {
+            return;
+        }
+        let text = format!("コピーしました: {copy}");
+        self.show_timed_toast(ctx, egui_notify::Toast::info, &text, 3);
+        self.last_copied = Some(copy);
+    }
+
+    /// 時間で消える通知が出ているか（そのときは、いちばん新しい通知がそれにあたる）。
+    /// 閉じかけの通知も件数に入るので、件数だけでは保存エラーを取り違える。
+    /// 保存エラーを「❌」で閉じた後、通知がすべて消えるまでは、通知が 1 件なら `false` になる（1 件余分に積むだけで済む）。
+    fn has_timed_toast(&self) -> bool {
+        self.latest_toast_is_timed && self.toasts.len() > usize::from(self.error_toast_shown)
     }
 
     /// 結果ツールバーに表示すべきものがあるか。
@@ -438,7 +527,8 @@ impl AppState {
         self.start_search();
     }
 
-    pub(crate) fn start_search(&mut self) {
+    /// 検索を始めたら `true`。入力の検証で止まったら、理由を画面に出して `false`。
+    pub(crate) fn start_search(&mut self) -> bool {
         // バリデーション
         // G-1: UNC パス拒否（SMB 認証による NTLM ハッシュ漏洩防止）
         // Windows では \\server\share も //server/share も UNC パスとして有効
@@ -446,19 +536,19 @@ impl AppState {
         if office_grep::app_logic::is_unc_path(trimmed_path) {
             self.input_error = Some(InputErrorField::Folder);
             self.search.status_message = "⚠ UNC パス（\\\\server\\share）は対象外です".to_string();
-            return;
+            return false;
         }
         let folder = PathBuf::from(self.form.folder_path.trim());
         if !folder.is_dir() {
             self.input_error = Some(InputErrorField::Folder);
             self.search.status_message = "⚠ フォルダが存在しません".to_string();
-            return;
+            return false;
         }
         if self.form.search_pattern.trim().is_empty() {
             self.input_error = Some(InputErrorField::Pattern);
             self.regex_error = None;
             self.search.status_message = "⚠ 検索パターンを入力してください".to_string();
-            return;
+            return false;
         }
         let actual_pattern = self.form.search_pattern.clone(); // 生入力をそのまま格納（前後スペースも保持）
         // A2（複数キーワード一括検索）: 語ごとに個別検証する（非正規表現モードは
@@ -470,7 +560,7 @@ impl AppState {
             self.input_error = Some(InputErrorField::Pattern);
             self.regex_error = None;
             self.search.status_message = "⚠ 検索パターンを入力してください".to_string();
-            return;
+            return false;
         }
         // フォルダとパターンの空検証はここまでで通った（正規表現エラーは別の帯で示す）。
         self.input_error = None;
@@ -482,7 +572,7 @@ impl AppState {
                 !self.form.distinguish_width,
             ) {
                 self.regex_error = Some(format!("無効な正規表現: {}", e));
-                return;
+                return false;
             }
         }
         self.regex_error = None;
@@ -491,7 +581,7 @@ impl AppState {
         // 検索を始めずに知らせる。空（トリム後）は「制限なし・既定値」として許可する。
         if let Some(message) = advanced_value_error(&self.form) {
             self.search.status_message = message;
-            return;
+            return false;
         }
 
         let actual_exclude = self.form.exclude_pattern.trim().to_string(); // 生入力をそのまま格納
@@ -522,6 +612,7 @@ impl AppState {
             self.drilldown_files.clone(),
         );
         self.search.start(criteria);
+        true
     }
 
     /// 結果に含まれる全ファイルのグループを折りたたむ（絞り込みで見えていないファイルも含む）。
@@ -910,7 +1001,7 @@ pub(crate) fn draw_app(ui: &mut egui::Ui, state: &mut AppState) {
     }
 
     // ─── ステータスバー（下部）───
-    egui::Panel::bottom("status_bar").show(ui, |ui| {
+    let status_rect = egui::Panel::bottom("status_bar").show(ui, |ui| {
         ui.separator();
         ui.horizontal(|ui| {
             let msg = &state.search.status_message;
@@ -921,6 +1012,7 @@ pub(crate) fn draw_app(ui: &mut egui::Ui, state: &mut AppState) {
             }
         });
     });
+    let status_rect = status_rect.response.rect;
 
     // ─── 詳細ペイン（右）───
     //
@@ -944,7 +1036,16 @@ pub(crate) fn draw_app(ui: &mut egui::Ui, state: &mut AppState) {
     });
 
     // ─── トースト通知 ───
+    // 余白はウィンドウの端からの距離。ステータスバーの高さは文字サイズや文言で変わるので実測する。
+    let margin = egui::vec2(
+        status_rect.left() + TOAST_GAP,
+        ui.ctx().content_rect().bottom() - status_rect.top() + TOAST_GAP,
+    );
+    state.toasts = std::mem::take(&mut state.toasts).with_margin(margin);
     state.toasts.show(ui.ctx());
+    if state.toasts.is_empty() {
+        state.error_toast_shown = false;
+    }
 }
 
 impl eframe::App for OfficeGrepApp {
@@ -1020,6 +1121,8 @@ pub(crate) fn drop_text_during_ime_composition(
 /// IME 確定直後は Enter を無視し、フォーカスを維持する。
 /// マウスクリックでフォーカスが外れた場合はフォーカス保護を行わない（`left_by_click` ガード）。
 /// 確定でも変換中でもない場合にのみ Enter で検索を開始する。
+/// 入力エラーで検索が始まらなければ、すぐ直せるように Enter を押した欄へフォーカスを戻す
+/// （クリックで離れた欄は除く）。
 pub(crate) fn handle_input_field_enter(ui: &Ui, response: &egui::Response, state: &mut AppState) {
     if !response.lost_focus() {
         return;
@@ -1051,7 +1154,10 @@ pub(crate) fn handle_input_field_enter(ui: &Ui, response: &egui::Response, state
         && !state.search.is_running()
         && ui.input(|i| i.key_pressed(egui::Key::Enter))
     {
-        state.start_search();
+        let started = state.start_search();
+        if !started && !left_by_click {
+            response.request_focus();
+        }
     }
 }
 
@@ -2765,6 +2871,280 @@ b: 0 件"
             assert!(
                 n >= 7,
                 "グループ表示で見えるヒット行 {n} < 7（stress {stress}）"
+            );
+        }
+    }
+
+    // ─── トーストの位置 ───
+
+    /// 直近フレームで描かれた、`prefix` で始まる通知の背景の矩形。
+    /// egui-notify は `layer_painter` に直接描き、アクセシビリティのノードを持たないので、
+    /// 描画された図形（背景の矩形 → アイコン → 通知文の順）から引く。
+    fn drawn_toast_rect(h: &egui_kittest::Harness<'static, AppState>, prefix: &str) -> egui::Rect {
+        let shapes = &h.output().shapes;
+        let text = shapes
+            .iter()
+            .position(
+                |c| matches!(&c.shape, egui::Shape::Text(t) if t.galley.text().starts_with(prefix)),
+            )
+            .unwrap_or_else(|| panic!("通知「{prefix}」が描かれていない"));
+        shapes[..text]
+            .iter()
+            .rev()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Rect(r) => Some(r.rect),
+                _ => None,
+            })
+            .expect("通知の背景が無い")
+    }
+
+    /// 長いパスを含む通知も、最小サイズの画面と、既定サイズの詳細ペインの左に収まる。
+    #[test]
+    fn long_toasts_wrap_instead_of_growing_past_the_window_or_detail_pane() {
+        let long = "とても長いフォルダ名/".repeat(20);
+        for (size, right) in [
+            (min_window(), min_window().x),
+            (
+                default_window(),
+                default_window().x - crate::detail_pane::DETAIL_PANE_WIDTH,
+            ),
+        ] {
+            for prefix in ["⚠ 保存エラー: ", "保存完了 — ", "コピーしました: "]
+            {
+                let file = format!("{long}a.docx");
+                let mut state = crate::test_support::state_with_hits(&[(file.as_str(), 1)]);
+                state.selected = Some(0);
+                let sender = state.csv_inbox.sender();
+                let mut h = app_harness(size, state);
+                h.run();
+                let msg = format!("{prefix}{long}");
+                match prefix {
+                    "⚠ 保存エラー: " => drop(sender.send(CsvResult::CsvError(msg))),
+                    "保存完了 — " => drop(sender.send(CsvResult::CsvSuccess(msg))),
+                    _ => h.event(egui::Event::Copy),
+                }
+                h.run_steps(8);
+                let toast = drawn_toast_rect(&h, prefix);
+                assert!(
+                    toast.left() >= 0.0 && toast.right() <= right,
+                    "{prefix}{toast:?} が右端の上限 {right} を超える（{size:?}）"
+                );
+            }
+        }
+    }
+
+    fn send_save_error(h: &mut egui_kittest::Harness<'static, AppState>, msg: &str) {
+        let sender = h.state().csv_inbox.sender();
+        drop(sender.send(CsvResult::CsvError(msg.to_owned())));
+        h.run_steps(8);
+    }
+
+    /// テーマを変えるとフォントアトラスが作り直されるので、通知の文も毎フレーム
+    /// レイアウトし直されていなければ、古いアトラスの座標で描かれて文字が壊れる。
+    #[test]
+    fn toast_text_is_laid_out_again_after_the_theme_changes() {
+        let mut h = app_harness(default_window(), AppState::default());
+        h.ctx.set_theme(egui::Theme::Dark);
+        h.run();
+        let msg = "⚠ 保存エラー: 書き込めません";
+        send_save_error(&mut h, msg);
+        h.ctx.set_theme(egui::Theme::Light);
+        h.run_steps(3);
+        let drawn = h
+            .output()
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text().starts_with(msg) => Some(t.galley.clone()),
+                _ => None,
+            })
+            .expect("通知が描かれていない");
+        let fresh = h.ctx.fonts_mut(|f| f.layout_job((*drawn.job).clone()));
+        let uv = |g: &egui::Galley| -> Vec<egui::Pos2> {
+            g.rows
+                .iter()
+                .flat_map(|r| r.visuals.mesh.vertices.iter().map(|v| v.uv))
+                .collect()
+        };
+        assert!(!uv(&fresh).is_empty());
+        assert_eq!(uv(&drawn), uv(&fresh), "古いフォントアトラスを参照している");
+    }
+
+    /// 保存エラーの通知は自動で消えないので、「❌」で閉じられる必要がある。
+    #[test]
+    fn save_error_toast_can_be_closed_with_its_button() {
+        let mut h = app_harness(min_window(), AppState::default());
+        h.run();
+        send_save_error(
+            &mut h,
+            &format!("⚠ 保存エラー: {}", "長いフォルダ名/".repeat(12)),
+        );
+        assert_eq!(h.state().toasts.len(), 1);
+        let cross = h
+            .output()
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == "❌" => {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()))
+                }
+                _ => None,
+            })
+            .expect("「❌」が無い");
+        assert!(egui::Rect::from_min_size(egui::Pos2::ZERO, min_window()).contains_rect(cross));
+        crate::test_support::click_at(&h, cross.center());
+        h.run_steps(8);
+        assert!(h.state().toasts.is_empty(), "押しても消えない");
+    }
+
+    /// 保存エラーが残っているときに続けてコピーしても、最小サイズの 1 行目を隠さない。
+    #[test]
+    fn repeated_toasts_do_not_pile_up_over_the_first_row() {
+        let long = "とても長いフォルダ名/".repeat(20);
+        let names: Vec<String> = (1..=6).map(|i| format!("{long}{i}.docx")).collect();
+        let files: Vec<(&str, usize)> = names.iter().map(|n| (n.as_str(), 1)).collect();
+        let mut h = app_harness(min_window(), crate::test_support::state_with_hits(&files));
+        h.run();
+        send_save_error(&mut h, "⚠ 保存エラー: 書き込めません");
+        for i in 0..6 {
+            h.state_mut().selected = Some(i);
+            h.event(egui::Event::Copy);
+            h.step();
+        }
+        h.run_steps(3);
+        assert_eq!(
+            h.state().toasts.len(),
+            2,
+            "エラーと、最後のコピーだけが残る"
+        );
+        drawn_toast_rect(&h, "⚠ 保存エラー: ");
+        let toast = drawn_toast_rect(&h, "コピーしました: ");
+        let row = h.get_by_label("本文 1").rect();
+        assert!(row.bottom() <= toast.top(), "{row:?} を {toast:?} が隠す");
+    }
+
+    /// 閉じかけの通知も件数に入るので、保存エラーの直後の通知が保存エラーを閉じないことを確かめる。
+    #[test]
+    fn toast_right_after_a_save_error_does_not_close_the_error() {
+        let files = [("a.docx", 1), ("b.docx", 1)];
+        let mut h = app_harness(min_window(), crate::test_support::state_with_hits(&files));
+        h.run();
+        h.state_mut().selected = Some(0);
+        h.event(egui::Event::Copy);
+        h.run_steps(3);
+        let sender = h.state().csv_inbox.sender();
+        drop(sender.send(CsvResult::CsvError("⚠ 保存エラー: x".to_owned())));
+        // テストの 1 フレームは 0.25 秒で、閉じる動きが終わってしまうので、同じフレームに届ける。
+        h.state_mut().selected = Some(1);
+        h.event(egui::Event::Copy);
+        h.run_steps(4);
+        drawn_toast_rect(&h, "⚠ 保存エラー: ");
+        assert_eq!(
+            h.state().toasts.len(),
+            2,
+            "保存エラーと、2 回目のコピーが残る"
+        );
+    }
+
+    /// Ctrl+C を押し続けると `Event::Copy` が繰り返し届く。同じ通知は積まない。
+    #[test]
+    fn holding_copy_shows_a_single_toast() {
+        let mut state = crate::test_support::state_with_hits(&[("a.docx", 1)]);
+        state.selected = Some(0);
+        let mut h = app_harness(min_window(), state);
+        h.run();
+        for _ in 0..5 {
+            h.event(egui::Event::Copy);
+            h.step();
+            assert_eq!(h.state().toasts.len(), 1);
+        }
+    }
+
+    /// 詳細ペインの「場所をコピー」の通知も折り返す（Ctrl+C とは別のコード）。
+    #[test]
+    fn long_copy_toast_from_the_detail_pane_does_not_cover_the_pane() {
+        let file = format!("{}a.docx", "とても長いフォルダ名/".repeat(20));
+        let mut state = crate::test_support::state_with_hits(&[(file.as_str(), 1)]);
+        state.selected = Some(0);
+        let mut h = app_harness(default_window(), state);
+        h.run();
+        h.get_by_label(crate::detail_pane::DETAIL_COPY_LOCATION)
+            .click();
+        h.run_steps(8);
+        let toast = drawn_toast_rect(&h, "コピーしました: ");
+        assert!(
+            toast.right() <= default_window().x - crate::detail_pane::DETAIL_PANE_WIDTH,
+            "詳細ペインに重なる（{toast:?}）"
+        );
+    }
+
+    #[test]
+    fn done_toast_covers_no_controls() {
+        for (size, stress) in [
+            (default_window(), false),
+            (min_window(), false),
+            (min_window(), true),
+        ] {
+            let mut state = crate::test_support::state_with_hits(&[("a.docx", 3)]);
+            state.selected = Some(0);
+            state.search.status_message = "検索中...".into();
+            state.search.search_start_time = Some(std::time::Instant::now());
+            state
+                .search
+                .skipped_files
+                .push(("a.xlsx".into(), "壊れている".into()));
+            if stress {
+                apply_min_window_stress(&mut state);
+            }
+            let mut h = app_harness(size, state);
+            // 出現のアニメーションを終わらせる（表示時間の 4 秒は超えない）。
+            h.run_steps(4);
+            // 進行中の線は背景の下端から 2px はみ出す。
+            let mut toast = drawn_toast_rect(&h, "検索完了: ");
+            toast.max.y += 2.0;
+            let case = format!("{size:?} stress {stress} toast {toast:?}");
+
+            assert!(
+                egui::Rect::from_min_size(egui::Pos2::ZERO, size).contains_rect(toast),
+                "画面の外（{case}）"
+            );
+            // ステータスバーの背景（下端の、ほぼ全幅の低い矩形。ルートの余白が 8px ある）。
+            let status_top = h
+                .output()
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Rect(r)
+                        if r.rect.width() >= size.x - 20.0
+                            && r.rect.bottom() >= size.y - 10.0
+                            && r.rect.height() < 60.0 =>
+                    {
+                        Some(r.rect.top())
+                    }
+                    _ => None,
+                })
+                .next()
+                .expect("ステータスバーの背景が無い");
+            assert!(
+                toast.bottom() <= status_top,
+                "ステータスバー（上端 {status_top}）に重なる（{case}）"
+            );
+            if size == default_window() {
+                assert!(
+                    toast.right() <= size.x - crate::detail_pane::DETAIL_PANE_WIDTH,
+                    "詳細ペインに重なる（{case}）"
+                );
+            }
+            // 1 行目より下にあれば、その上の入力部と結果ツールバーにも重ならない。
+            // 詳細ペインにも同じ文が出るので、左にある方（結果の表の行）を取る。
+            let row = h
+                .query_all_by_label("本文 1")
+                .map(|n| n.rect())
+                .min_by(|a, b| a.left().total_cmp(&b.left()))
+                .expect("結果の 1 行目が無い");
+            assert!(
+                row.bottom() <= toast.top(),
+                "結果の 1 行目 {row:?} を隠す（{case}）"
             );
         }
     }

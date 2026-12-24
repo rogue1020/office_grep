@@ -1644,4 +1644,211 @@ mod tests {
         h.run();
         assert!(h.state().search.status_message.starts_with('⚠'));
     }
+
+    // ─── 入力エラー後のフォーカス ───
+
+    /// フォーカスのある欄へ文字を送る。`Node::type_text` は欄をフォーカスし直してから打つので、
+    /// フォーカスが残っていることの確認には使えない。
+    fn type_into_focused(h: &mut egui_kittest::Harness<'static, AppState>, text: &str) {
+        h.event(egui::Event::Text(text.to_owned()));
+        h.run();
+    }
+
+    /// 検索を始められる入力がそろった状態（フォルダは空の一時フォルダ）。
+    fn state_ready_to_search(dir: &tempfile::TempDir) -> AppState {
+        let mut state = AppState::default();
+        state.form.folder_path = dir.path().to_string_lossy().into_owned();
+        state.form.search_pattern = "hit".to_owned();
+        state
+    }
+
+    fn press_enter_in(h: &mut egui_kittest::Harness<'static, AppState>, label: &str) {
+        let role = egui::accesskit::Role::TextInput;
+        h.get_by_role_and_label(role, label).focus();
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert!(
+            h.state().search.status_message.starts_with('⚠') || h.state().regex_error.is_some(),
+            "前提: Enter で入力エラーになる（{}）",
+            h.state().search.status_message
+        );
+        assert!(
+            h.get_by_role_and_label(role, label).is_focused(),
+            "入力エラーの後、Enter を押した欄（{label}）からフォーカスが外れた"
+        );
+    }
+
+    #[test]
+    fn enter_with_an_empty_pattern_keeps_focus_in_the_pattern_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_ready_to_search(&dir);
+        state.form.search_pattern.clear();
+        let mut h = app_harness(default_window(), state);
+        h.run();
+        press_enter_in(&mut h, PATTERN_FIELD_LABEL);
+        type_into_focused(&mut h, "z");
+        assert_eq!(h.state().form.search_pattern, "z");
+    }
+
+    #[test]
+    fn enter_with_a_missing_folder_keeps_focus_in_the_folder_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_ready_to_search(&dir);
+        state.form.folder_path.push_str("/missing");
+        let before = state.form.folder_path.clone();
+        let mut h = app_harness(default_window(), state);
+        h.run();
+        press_enter_in(&mut h, FOLDER_FIELD_LABEL);
+        type_into_focused(&mut h, "z");
+        assert_eq!(h.state().form.folder_path, format!("{before}z"));
+    }
+
+    #[test]
+    fn enter_with_a_unc_path_keeps_focus_in_the_folder_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_ready_to_search(&dir);
+        state.form.folder_path = r"\\server\share".to_owned();
+        let mut h = app_harness(default_window(), state);
+        h.run();
+        press_enter_in(&mut h, FOLDER_FIELD_LABEL);
+        assert!(h.state().search.status_message.contains("UNC"));
+        type_into_focused(&mut h, "z");
+        assert_eq!(h.state().form.folder_path, r"\\server\sharez");
+    }
+
+    /// エラーの原因が別の欄（フォルダ）でも、フォーカスは Enter を押した欄に残す。
+    #[test]
+    fn focus_stays_in_the_entered_field_when_another_field_is_at_fault() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_ready_to_search(&dir);
+        state.form.folder_path.push_str("/missing");
+        let mut h = app_harness(default_window(), state);
+        h.run();
+        press_enter_in(&mut h, PATTERN_FIELD_LABEL);
+        type_into_focused(&mut h, "z");
+        assert_eq!(h.state().form.search_pattern, "hitz");
+    }
+
+    #[test]
+    fn enter_with_a_bad_regex_keeps_focus_and_fixing_it_starts_the_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_ready_to_search(&dir);
+        state.form.use_regex = true;
+        state.form.search_pattern = "(".to_owned();
+        let mut h = app_harness(default_window(), state);
+        h.run();
+        press_enter_in(&mut h, PATTERN_FIELD_LABEL);
+        type_into_focused(&mut h, "a)");
+        assert_eq!(h.state().form.search_pattern, "(a)");
+        h.key_press(egui::Key::Enter);
+        // 検索中はスピナーが再描画を要求し続けるので、固定回数だけ進める。
+        h.run_steps(3);
+        assert!(h.state().search.search_start_time.is_some(), "検索が始まる");
+        h.state_mut().search.cancel();
+    }
+
+    #[test]
+    fn enter_with_a_bad_advanced_value_keeps_focus_in_advanced_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_ready_to_search(&dir);
+        let mut h = app_harness(default_window(), state);
+        h.run();
+        h.get_by_label(CHIP_ADVANCED).click();
+        h.run();
+        h.state_mut().form.max_file_size_mb_str = "abc".to_owned();
+        h.run();
+
+        // ラベルのある欄（`advanced_text_row`）
+        press_enter_in(&mut h, "ファイル名フィルタ");
+        type_into_focused(&mut h, "z");
+        assert_eq!(h.state().form.filename_filter, "z");
+
+        // ラベルのない欄（`text_field`）
+        fn size_field<'a>(
+            h: &'a egui_kittest::Harness<'static, AppState>,
+        ) -> egui_kittest::Node<'a> {
+            h.get_by_role_and_label(egui::accesskit::Role::TextInput, "0 = 無制限")
+        }
+        size_field(&h).focus();
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert!(size_field(&h).is_focused(), "サイズ上限の欄に残らない");
+        type_into_focused(&mut h, "d");
+        assert_eq!(h.state().form.max_file_size_mb_str, "abcd");
+    }
+
+    #[test]
+    fn enter_that_starts_a_search_releases_the_focus() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = app_harness(default_window(), state_ready_to_search(&dir));
+        h.run();
+        h.get_by_label(PATTERN_FIELD_LABEL).focus();
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        assert!(h.state().search.search_start_time.is_some(), "検索が始まる");
+        assert!(!h.get_by_label(PATTERN_FIELD_LABEL).is_focused());
+        h.state_mut().search.cancel();
+    }
+
+    /// エラー後は Enter を押し直すまで検索せず、押し直せば始まる。
+    #[test]
+    fn one_enter_starts_at_most_one_search_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state_ready_to_search(&dir);
+        state.form.search_pattern.clear();
+        let mut h = app_harness(default_window(), state);
+        h.run();
+        press_enter_in(&mut h, PATTERN_FIELD_LABEL);
+        h.state_mut().form.search_pattern = "hit".to_owned();
+        h.run();
+        h.run();
+        assert!(
+            h.state().search.search_start_time.is_none(),
+            "Enter を押していないのに検索が始まった"
+        );
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        assert!(h.state().search.search_start_time.is_some(), "検索が始まる");
+        h.state_mut().search.cancel();
+    }
+
+    #[test]
+    fn enter_after_an_input_error_does_not_open_the_selected_row() {
+        let mut state = crate::test_support::state_with_one_excel_hit();
+        state.selected = Some(0);
+        state.open_path = crate::test_support::record_open;
+        state.open_office = crate::test_support::record_office_open;
+        let mut h = app_harness(default_window(), state);
+        h.run();
+        h.get_by_label(PATTERN_FIELD_LABEL).focus();
+        h.run();
+        // 1 回目の Enter で入力エラー、2 回目が選択行に効かないことを確かめる。
+        for _ in 0..2 {
+            h.key_press(egui::Key::Enter);
+            h.run();
+        }
+        assert!(h.state().search.status_message.starts_with('⚠'));
+        assert!(crate::test_support::office_opens().is_empty());
+        assert!(crate::test_support::opened_paths().is_empty());
+    }
+
+    /// クリックで離れた欄は、直後の Enter が入力エラーになってもフォーカスを引き戻さない。
+    #[test]
+    fn input_error_does_not_pull_focus_back_to_a_field_left_by_click() {
+        let mut h = app_harness(default_window(), AppState::default());
+        h.run();
+        h.get_by_label(PATTERN_FIELD_LABEL).focus();
+        h.run();
+        crate::test_support::click_at(&h, egui::pos2(550.0, 600.0));
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert!(
+            h.state().search.status_message.starts_with('⚠'),
+            "前提: 離れた直後の Enter が検索を試みる"
+        );
+        assert!(!h.get_by_label(PATTERN_FIELD_LABEL).is_focused());
+    }
 }

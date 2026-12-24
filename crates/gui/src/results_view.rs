@@ -164,10 +164,7 @@ fn handle_action_keys(ui: &Ui, state: &mut AppState) {
         .has_selection();
     if !label_selected && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
         ctx.copy_text(copy.clone());
-        state
-            .toasts
-            .info(format!("コピーしました: {copy}"))
-            .duration(std::time::Duration::from_secs(3));
+        state.show_copied_toast(ctx, copy);
     }
 }
 

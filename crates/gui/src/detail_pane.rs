@@ -160,10 +160,7 @@ fn buttons(ui: &mut Ui, state: &mut AppState, r: &MatchResult) {
     if button(ui, DETAIL_COPY_LOCATION).clicked() {
         let copy = location_copy_text(r);
         ui.ctx().copy_text(copy.clone());
-        state
-            .toasts
-            .info(format!("コピーしました: {copy}"))
-            .duration(std::time::Duration::from_secs(3));
+        state.show_copied_toast(ui.ctx(), copy);
     }
 }
 
