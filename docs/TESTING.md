@@ -530,7 +530,7 @@ curl -fsSL -o "$DEST/libreoffice/sc_TableEmptyHeaders.xlsx" "$LO_BASE/sc/qa/unit
   | 制約 | 専用テスト |
   |---|---|
   | S-1 | `zip_util.rs`（`src/`内） |
-  | S-3 | `csv_output.rs`、`result.rs`（`src/`内。全列・`skipped.csv` の消毒） |
+  | S-3 | `csv_output.rs`、`result.rs`（`src/`内。全列・スキップ一覧 CSV の消毒） |
   | S-4 | `matcher.rs`（`src/`内） |
   | S-5 | `extraction_coverage.rs` |
   | S-6 / S-7 / S-14 | `search_conditions.rs` |

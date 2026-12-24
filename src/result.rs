@@ -1,4 +1,6 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use crate::session::FormState;
 
 /// 検索結果の種別を表す enum。
 /// コンパイル時に item_type 文字列の誤記を防ぐ。
@@ -115,10 +117,9 @@ fn sanitize_csv(s: &str) -> String {
     }
 }
 
-/// 検索結果を `results.csv` として保存する（UTF-8 BOM 付き、8列純粋CSV）
-fn write_results_csv(folder: &Path, results: &[MatchResult]) -> std::io::Result<()> {
+/// 検索結果を CSV に保存する（UTF-8 BOM 付き、8列純粋CSV）
+fn write_results_csv(path: &Path, results: &[MatchResult]) -> std::io::Result<()> {
     use std::io::Write;
-    let path = folder.join("results.csv");
     let mut file = std::fs::File::create(path)?;
     file.write_all(b"\xEF\xBB\xBF")?;
 
@@ -157,10 +158,16 @@ fn write_results_csv(folder: &Path, results: &[MatchResult]) -> std::io::Result<
     Ok(())
 }
 
-/// スキップファイルを `skipped.csv` として保存する（UTF-8 BOM 付き、2列純粋CSV）
-fn write_skipped_csv(folder: &Path, skipped: &[(String, String)]) -> std::io::Result<()> {
+/// スキップ一覧を CSV に保存する（UTF-8 BOM 付き、2列純粋CSV）
+///
+/// `skipped` のパスは検索フォルダからの相対表記なので、結果 CSV と同じフルパスにしてから書く。
+/// S-3 の消毒はフルパスにした後の値にかける。
+fn write_skipped_csv(
+    path: &Path,
+    skipped: &[(String, String)],
+    search_folder: &Path,
+) -> std::io::Result<()> {
     use std::io::Write;
-    let path = folder.join("skipped.csv");
     let mut file = std::fs::File::create(path)?;
     file.write_all(b"\xEF\xBB\xBF")?;
 
@@ -172,7 +179,12 @@ fn write_skipped_csv(folder: &Path, skipped: &[(String, String)]) -> std::io::Re
         .map_err(|e| std::io::Error::other(e.to_string()))?;
 
     for (path_str, reason) in skipped {
-        wtr.write_record([sanitize_csv(path_str), sanitize_csv(reason)])
+        let full = if Path::new(path_str).is_absolute() {
+            path_str.clone()
+        } else {
+            search_folder.join(path_str).to_string_lossy().into_owned()
+        };
+        wtr.write_record([sanitize_csv(&full), sanitize_csv(reason)])
             .map_err(|e| std::io::Error::other(e.to_string()))?;
     }
 
@@ -181,22 +193,94 @@ fn write_skipped_csv(folder: &Path, skipped: &[(String, String)]) -> std::io::Re
     Ok(())
 }
 
-/// 検索結果をフォルダに保存する
+/// 保存画面で選んだパスから決まる、書き出し先の 3 ファイル。
+pub struct SaveTargets {
+    pub results_csv: PathBuf,
+    pub skipped_csv: PathBuf,
+    pub criteria_json: PathBuf,
+}
+
+/// 選んだパスから書き出し先を決める。拡張子が csv（大文字小文字は区別しない）でなければ、
+/// 置き換えずに末尾へ `.csv` を足す（`v1.2` → `v1.2.csv`）。
+pub fn save_targets(selected: &Path) -> SaveTargets {
+    let is_csv = selected
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("csv"));
+    let results_csv = if is_csv {
+        selected.to_path_buf()
+    } else {
+        let mut name = selected.as_os_str().to_os_string();
+        name.push(".csv");
+        PathBuf::from(name)
+    };
+    let companion = |suffix: &str| {
+        let mut name = results_csv.file_stem().unwrap_or_default().to_os_string();
+        name.push(suffix);
+        results_csv.with_file_name(name)
+    };
+    SaveTargets {
+        skipped_csv: companion("_スキップ.csv"),
+        criteria_json: companion("_条件.json"),
+        results_csv,
+    }
+}
+
+/// 上書き・削除の前にアプリで確認するファイル（既にあるものだけ）。
+/// 選んだパスそのものの上書きは OS の保存画面が確認するので含めない。
+pub fn existing_conflicts(selected: &Path, targets: &SaveTargets) -> Vec<PathBuf> {
+    let appended_csv = (targets.results_csv != selected).then_some(&targets.results_csv);
+    appended_csv
+        .into_iter()
+        .chain([&targets.skipped_csv, &targets.criteria_json])
+        // 有無を確かめられないときは、あるものとして確認する
+        .filter(|p| p.try_exists().unwrap_or(true))
+        .cloned()
+        .collect()
+}
+
+/// [`existing_conflicts`] の確認ダイアログの文面。
+pub fn overwrite_message(
+    conflicts: &[PathBuf],
+    targets: &SaveTargets,
+    skip_count: usize,
+) -> String {
+    let mut message = "次のファイルが既にあります。保存を続けますか？\n".to_string();
+    for path in conflicts {
+        let action = if skip_count == 0 && *path == targets.skipped_csv {
+            "今回はスキップがないため削除します"
+        } else {
+            "置き換えます"
+        };
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        message.push_str(&format!("\n{name}（{action}）"));
+    }
+    message
+}
+
+/// 検索結果を保存する。結果 CSV、スキップ一覧、条件 JSON の順に書き、失敗した時点で打ち切る。
 ///
-/// - `results.csv`: 常に生成（結果0件でもヘッダー行は出力）
-/// - `skipped.csv`: スキップが1件以上の場合のみ生成
+/// - 結果 CSV: 常に書く（結果0件でもヘッダー行は出力）
+/// - スキップ一覧: スキップが1件以上なら書く。0件なら同じ名前の古いファイルを削除する
+/// - 条件 JSON: 常に書く
 ///
-/// JSON（検索条件）の保存は呼び出し側が `session::save_session` で行う。
-pub fn save_results_to_folder(
-    folder: &Path,
+/// 上書き・削除の確認は呼び出し側が [`existing_conflicts`] を使って済ませておく。
+/// `search_folder` は結果を出した検索のフォルダ。
+pub fn save_results(
+    targets: &SaveTargets,
     results: &[MatchResult],
     skipped: &[(String, String)],
+    search_folder: &Path,
+    criteria: &FormState,
 ) -> std::io::Result<()> {
-    write_results_csv(folder, results)?;
+    write_results_csv(&targets.results_csv, results)?;
     if !skipped.is_empty() {
-        write_skipped_csv(folder, skipped)?;
+        write_skipped_csv(&targets.skipped_csv, skipped, search_folder)?;
+    } else if let Err(e) = std::fs::remove_file(&targets.skipped_csv)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(e);
     }
-    Ok(())
+    crate::session::save_session(criteria, &targets.criteria_json)
 }
 
 #[cfg(test)]
@@ -317,82 +401,240 @@ mod tests {
         assert_eq!(ItemType::PdfContent.as_str(), "PDF本文");
     }
 
+    /// `dir` で `name` を選んだとして保存する。
+    fn save(
+        dir: &Path,
+        name: &str,
+        results: &[MatchResult],
+        skipped: &[(String, String)],
+        search_folder: &Path,
+    ) -> std::io::Result<SaveTargets> {
+        let targets = save_targets(&dir.join(name));
+        save_results(
+            &targets,
+            results,
+            skipped,
+            search_folder,
+            &FormState::default(),
+        )?;
+        Ok(targets)
+    }
+
+    fn read_rows(path: &Path) -> std::io::Result<Vec<csv::StringRecord>> {
+        let bytes = std::fs::read(path)?;
+        assert!(
+            bytes.starts_with(b"\xEF\xBB\xBF"),
+            "{path:?} は UTF-8 BOM で始まるはず"
+        );
+        let mut rdr = csv::ReaderBuilder::new()
+            .has_headers(false)
+            .from_reader(&bytes[3..]);
+        Ok(rdr.records().map(|r| r.unwrap()).collect())
+    }
+
+    fn one_skip(path: &str) -> Vec<(String, String)> {
+        vec![(path.to_string(), "パスワード保護".to_string())]
+    }
+
     #[test]
-    fn save_results_csv_written() -> std::io::Result<()> {
-        let temp_dir = tempfile::TempDir::new()?;
-        let folder = temp_dir.path();
+    fn save_targets_derives_companion_names_from_the_selected_csv() {
+        for (selected, csv, base) in [
+            ("x.csv", "x.csv", "x"),
+            ("x.CSV", "x.CSV", "x"),
+            ("report", "report.csv", "report"),
+            ("v1.2", "v1.2.csv", "v1.2"),
+            ("a.b.csv", "a.b.csv", "a.b"),
+            ("結果 一覧.csv", "結果 一覧.csv", "結果 一覧"),
+            ("結果一覧", "結果一覧.csv", "結果一覧"),
+        ] {
+            let dir = Path::new("C:\\out");
+            let t = save_targets(&dir.join(selected));
+            assert_eq!(t.results_csv, dir.join(csv), "{selected}");
+            assert_eq!(
+                t.skipped_csv,
+                dir.join(format!("{base}_スキップ.csv")),
+                "{selected}"
+            );
+            assert_eq!(
+                t.criteria_json,
+                dir.join(format!("{base}_条件.json")),
+                "{selected}"
+            );
+        }
+    }
 
-        let result = MatchResult {
-            file_path: "test_path".to_string(),
-            file_name: "test_file.xlsx".to_string(),
-            sheet_or_section: "Sheet1".to_string(),
-            location: "A1".to_string(),
-            item_type: ItemType::Cell,
-            highlighted: "test".to_string(),
-            full_value: "test value".to_string(),
-            matched_terms: Vec::new(),
+    /// `files` を置いた一時フォルダで `selected` を選んだときの確認対象（ファイル名）。
+    fn conflicts_in(selected: &str, files: &[&str]) -> Vec<String> {
+        let dir = tempfile::TempDir::new().unwrap();
+        for f in files {
+            std::fs::write(dir.path().join(f), "old").unwrap();
+        }
+        let selected = dir.path().join(selected);
+        existing_conflicts(&selected, &save_targets(&selected))
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn conflicts_are_the_existing_files_the_save_dialog_does_not_confirm() {
+        assert!(conflicts_in("x.csv", &[]).is_empty());
+        assert!(
+            conflicts_in("x.csv", &["x.csv"]).is_empty(),
+            "選んだ CSV そのものは保存画面が確認する"
+        );
+        assert_eq!(conflicts_in("x.csv", &["x_条件.json"]), ["x_条件.json"]);
+        assert_eq!(
+            conflicts_in("x.csv", &["x_スキップ.csv"]),
+            ["x_スキップ.csv"]
+        );
+        assert_eq!(conflicts_in("x", &["x.csv"]), ["x.csv"]);
+        assert_eq!(
+            conflicts_in("x", &["x.csv", "x_スキップ.csv", "x_条件.json"]),
+            ["x.csv", "x_スキップ.csv", "x_条件.json"]
+        );
+    }
+
+    /// 有無を確かめられないファイルは、確認なしで書かないように「ある」とみなす。
+    /// NUL を含むパスは OS に渡す前にエラーになるので、その代わりに使う。
+    #[test]
+    fn unverifiable_files_are_treated_as_conflicts() {
+        let selected = Path::new("x\0.csv");
+        let targets = save_targets(selected);
+        assert_eq!(
+            existing_conflicts(selected, &targets),
+            [targets.skipped_csv.clone(), targets.criteria_json.clone()]
+        );
+    }
+
+    /// 古いスキップ一覧は、今回のスキップが 0 件なら「削除」、1 件以上なら「置き換え」と示す。
+    #[test]
+    fn overwrite_message_says_whether_the_old_skip_list_is_deleted() {
+        let targets = save_targets(Path::new("C:\\out\\x.csv"));
+        let conflicts = vec![targets.skipped_csv.clone(), targets.criteria_json.clone()];
+
+        let line = |msg: &str, name: &str| {
+            msg.lines()
+                .find(|l| l.contains(name))
+                .unwrap_or_else(|| panic!("{name} が無い: {msg}"))
+                .to_string()
         };
+        let none = overwrite_message(&conflicts, &targets, 0);
+        assert!(line(&none, "x_スキップ.csv").contains("削除"), "{none}");
+        assert!(!line(&none, "x_条件.json").contains("削除"), "{none}");
+        assert!(!none.contains("C:\\out"), "ファイル名だけを並べる: {none}");
 
-        save_results_to_folder(folder, &[result], &[])?;
+        let some = overwrite_message(&conflicts, &targets, 2);
+        assert!(!some.contains("削除"), "{some}");
+        assert!(line(&some, "x_スキップ.csv").contains("置き換え"), "{some}");
+    }
 
-        let results_csv_path = folder.join("results.csv");
-        assert!(results_csv_path.exists(), "results.csv が作られるはず");
+    #[test]
+    fn save_writes_results_and_criteria_but_no_skip_list_without_skips() -> std::io::Result<()> {
+        let dir = tempfile::TempDir::new()?;
+        let form = FormState {
+            search_pattern: "語句".to_string(),
+            ..Default::default()
+        };
+        let targets = save_targets(&dir.path().join("x.csv"));
 
-        let content = std::fs::read(&results_csv_path)?;
-        assert!(
-            content.starts_with(b"\xEF\xBB\xBF"),
-            "results.csv は UTF-8 BOM で始まるはず"
-        );
+        save_results(
+            &targets,
+            &[result_with_terms(&["a"])],
+            &[],
+            dir.path(),
+            &form,
+        )?;
 
-        let skipped_csv_path = folder.join("skipped.csv");
-        assert!(
-            !skipped_csv_path.exists(),
-            "スキップが空なら skipped.csv は作られないはず"
-        );
-
+        assert_eq!(read_rows(&targets.results_csv)?.len(), 2);
+        let saved = crate::session::load_session(&targets.criteria_json)?;
+        assert_eq!(saved.search_pattern, "語句");
+        assert!(!targets.skipped_csv.exists(), "スキップが空なら作らない");
         Ok(())
     }
 
     #[test]
-    fn save_skipped_csv_written_when_nonempty() -> std::io::Result<()> {
-        let temp_dir = tempfile::TempDir::new()?;
-        let folder = temp_dir.path();
+    fn save_without_skips_deletes_only_the_old_skip_list_of_the_same_name() -> std::io::Result<()> {
+        let dir = tempfile::TempDir::new()?;
+        for f in ["x_スキップ.csv", "other_スキップ.csv", "skipped.csv"] {
+            std::fs::write(dir.path().join(f), "old")?;
+        }
 
-        let skipped = vec![(
-            "path/to/file.docx".to_string(),
-            "パスワード保護".to_string(),
-        )];
+        save(dir.path(), "x.csv", &[], &[], dir.path())?;
 
-        save_results_to_folder(folder, &[], &skipped)?;
+        assert!(!dir.path().join("x_スキップ.csv").exists());
+        assert!(dir.path().join("other_スキップ.csv").exists());
+        assert!(dir.path().join("skipped.csv").exists());
+        Ok(())
+    }
 
-        let results_csv_path = folder.join("results.csv");
-        assert!(
-            results_csv_path.exists(),
-            "結果が空でも results.csv は作られるはず"
+    /// 古いスキップ一覧が消せないときは、保存エラーにする。
+    #[test]
+    fn save_reports_an_old_skip_list_that_cannot_be_deleted() -> std::io::Result<()> {
+        let dir = tempfile::TempDir::new()?;
+        // ディレクトリは remove_file で消せない
+        std::fs::create_dir(dir.path().join("x_スキップ.csv"))?;
+
+        assert!(save(dir.path(), "x.csv", &[], &[], dir.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn save_touches_nothing_else_when_the_results_csv_cannot_be_written() -> std::io::Result<()> {
+        for skipped in [Vec::new(), one_skip("a.docx")] {
+            let dir = tempfile::TempDir::new()?;
+            // 同名のディレクトリがあると、結果 CSV は作れない
+            std::fs::create_dir(dir.path().join("x.csv"))?;
+            std::fs::write(dir.path().join("x_スキップ.csv"), "old skip")?;
+            std::fs::write(dir.path().join("x_条件.json"), "old json")?;
+
+            assert!(save(dir.path(), "x.csv", &[], &skipped, dir.path()).is_err());
+
+            let read = |f: &str| std::fs::read_to_string(dir.path().join(f));
+            assert_eq!(read("x_スキップ.csv")?, "old skip", "{skipped:?}");
+            assert_eq!(read("x_条件.json")?, "old json", "{skipped:?}");
+        }
+        Ok(())
+    }
+
+    /// スキップ一覧のパスは検索フォルダを付けたフルパスにする。絶対パスの項目は変えない。
+    #[test]
+    fn skip_list_paths_are_joined_with_the_search_folder() -> std::io::Result<()> {
+        let dir = tempfile::TempDir::new()?;
+        let skipped = vec![
+            ("sub\\a.docx".to_string(), "理由".to_string()),
+            ("D:\\other\\b.docx".to_string(), "理由".to_string()),
+            ("\\\\server\\share\\c.docx".to_string(), "理由".to_string()),
+        ];
+
+        let targets = save(
+            dir.path(),
+            "x.csv",
+            &[],
+            &skipped,
+            Path::new("C:\\searched"),
+        )?;
+
+        let rows = read_rows(&targets.skipped_csv)?;
+        let paths: Vec<&str> = rows.iter().skip(1).map(|r| &r[0]).collect();
+        assert_eq!(
+            paths,
+            [
+                "C:\\searched\\sub\\a.docx",
+                "D:\\other\\b.docx",
+                "\\\\server\\share\\c.docx",
+            ]
         );
-
-        let skipped_csv_path = folder.join("skipped.csv");
-        assert!(
-            skipped_csv_path.exists(),
-            "スキップがあれば skipped.csv が作られるはず"
-        );
-
-        let content = std::fs::read(&skipped_csv_path)?;
-        assert!(
-            content.starts_with(b"\xEF\xBB\xBF"),
-            "skipped.csv は UTF-8 BOM で始まるはず"
-        );
-
         Ok(())
     }
 
     /// S-3: 数式として解釈されうる値で始まるセルは、全列・両 CSV でシングルクォートが前置される。
     /// ファイル名は攻撃者が自由に付けられるため、ヒット内容の列だけでなくパス系の列も対象。
+    /// スキップ一覧のパスは消毒の前にフルパスにするので、先頭が数式文字になるのは
+    /// 検索フォルダが相対パス（`=root`）のとき。
     #[test]
     fn csv_formula_prefix_is_neutralized_in_every_column() -> std::io::Result<()> {
-        let temp_dir = tempfile::TempDir::new()?;
-        let folder = temp_dir.path();
-
+        let dir = tempfile::TempDir::new()?;
         let result = MatchResult {
             file_path: "=cmd|' /c calc'!A1".to_string(),
             file_name: "+evil.xlsx".to_string(),
@@ -403,29 +645,25 @@ mod tests {
             full_value: "\t=1+1".to_string(),
             matched_terms: vec!["\r=x".to_string()],
         };
-        let skipped = vec![("=bad.docx".to_string(), "@reason".to_string())];
+        let skipped = vec![("bad.docx".to_string(), "@reason".to_string())];
 
-        save_results_to_folder(folder, &[result], &skipped)?;
+        let targets = save(dir.path(), "x.csv", &[result], &skipped, Path::new("=root"))?;
 
-        let read_rows = |name: &str| -> std::io::Result<Vec<csv::StringRecord>> {
-            let bytes = std::fs::read(folder.join(name))?;
-            let mut rdr = csv::ReaderBuilder::new()
-                .has_headers(false)
-                .from_reader(&bytes[3..]);
-            Ok(rdr.records().map(|r| r.unwrap()).collect())
-        };
-        for name in ["results.csv", "skipped.csv"] {
-            for row in read_rows(name)?.iter().skip(1) {
-                for (i, cell) in row.iter().enumerate() {
-                    // item_type（種別）は固定ラベルなので対象外
-                    if name == "results.csv" && i == 4 {
-                        continue;
-                    }
-                    assert!(
-                        cell.starts_with('\''),
-                        "{name} 列{i} にクォートが前置されていない: {cell:?}"
-                    );
+        for (path, fixed_column) in [
+            // item_type（種別）は固定ラベルなので対象外
+            (&targets.results_csv, Some(4)),
+            (&targets.skipped_csv, None),
+        ] {
+            let rows = read_rows(path)?;
+            assert_eq!(rows.len(), 2, "{path:?}");
+            for (i, cell) in rows[1].iter().enumerate() {
+                if Some(i) == fixed_column {
+                    continue;
                 }
+                assert!(
+                    cell.starts_with('\''),
+                    "{path:?} 列{i} にクォートが前置されていない: {cell:?}"
+                );
             }
         }
         Ok(())

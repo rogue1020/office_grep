@@ -131,7 +131,7 @@ main.rs
        │    └─ searcher.rs [start_search() → compile_patterns()（主検索は main_search_patterns()） / enumerate_target_files() / build_thread_pool() / process_files(), search_file_with_timeout(), FileSearchError]
        │         ├─ criteria.rs [SearchCriteria]
        │         ├─ matcher.rs [build_pattern(), highlight()]
-       │         ├─ result.rs [MatchResult, save_results_to_folder()]
+       │         ├─ result.rs [MatchResult, save_targets(), existing_conflicts(), save_results()]
        │         ├─ zip_util.rs [PartFailures, read_zip_entry_result(), zip_names(), read_doc_props(), parse_rels(), make_rels_path(), normalize_zip_path()]
        │         ├─ xml_util.rs [wml_is_on, dml_is_strike, RunFilter, WmlRunState, DmlRunState, make_xml_reader, TextBuffer, XmlParseHandler, Truncated, XmlTruncated, run_xml_loop, run_xml_loop_with, collect_tag_texts, extract_chart_texts, extract_diagram_texts]
        │         ├─ parser_registry.rs [FileSearcher trait, all_parsers(), dispatch_with_warnings(), dispatch()]
@@ -166,6 +166,7 @@ main.rs
 | egui-notify | トースト通知ウィジェット（検索完了・保存成功・保存エラー・コピー）。自前実装はアニメーション/スタッキング実装コストが高く、外部クレートに委ねる方が合理的（2026-07-23 検討・現状維持） |
 | egui_table | 仮想スクロールテーブル（rerun-io 製。結果テーブル・全件連続表示）。仮想スクロールの自作は高コストで代替クレートも実質デファクトのため代替なし（2026-07-23 検討・現状維持） |
 | rfd | ネイティブのファイル/フォルダ選択ダイアログと、起動失敗のメッセージ（DP-UI-13） |
+| windows-sys | 結果を保存するときの置き換え・削除の確認（`confirm_overwrite()`）。`rfd::MessageDialog` は既定のボタンを選べないため、`MessageBoxW` を `MB_DEFBUTTON2` 付きで直接呼ぶ。`rfd` と同じ系列の版に揃える |
 | walkdir | ディレクトリ再帰探索。並列版の `jwalk` を検討したが、crates.io の説明文が「`dua-core` を使うこと」に置き換わった事実上の非推奨クレートで、後継の `dua-core` も特定アプリ（dua CLI）専用の内部クレート（公開ドキュメントなし）のため不採用。`ignore`（ripgrep傘下、`WalkBuilder::build_parallel` で並列化可能）も検討した。ただし内部で walkdir 自体に依存しており「置き換え」にはならない。`crossbeam-deque`（rayon-core 経由）・`same-file`/`winapi-util`（walkdir 経由）は既にツリーに存在するため、実際の純増は `globset`（とその依存）のみに留まる。その効果もネットワーク共有等 I/O レイテンシが高い環境に限られ実測なしには見込めず、`enumerate_target_files`（`searcher.rs`）のコールバック方式への書き換えコストに見合わないため不採用（2026-09-14 検討） |
 | zip | ZIP展開（Office形式はすべてZIPベース） |
 | open | ファイル/URLを外部アプリで開く |
@@ -195,7 +196,7 @@ main.rs
 | `proptest` | 1 | `office_grep` | 性質テスト（`matcher::property_tests`）。`default-features = false, features = ["std"]` で、既定の `fork` / `timeout`（`rusty-fork`）は引き込まない。失敗した入力は `proptest-regressions/` に保存されるので git 管理に含める |
 
 上表（実行時依存）のうち GUI 層に属するのは egui / eframe / egui_extras / egui-notify /
-egui_inbox / egui_table / rfd で、それ以外はすべてパーサー層。`open` と `chrono` は
+egui_inbox / egui_table / rfd / windows-sys で、それ以外はすべてパーサー層。`open` と `chrono` は
 両方から参照される。バージョンはルート `Cargo.toml` の `[workspace.dependencies]` に集約。
 
 ---
@@ -232,6 +233,7 @@ UI フォーム入力・表示制御・ファイル保存通知のみを保持�
 |-----------|---|------|
 | `search` | `SearchController` | 検索ライフサイクル全体（状態・進捗・結果）を委譲 |
 | `form` | `FormState` | 検索フォームの全入力値（永続化可能なスナップショット）。詳細は `session.rs` 参照 |
+| `searched_form` | `FormState` | 直近に始めた検索の条件（検証で止まった検索では変わらない）。「結果を保存」の条件 JSON に使う |
 | `drilldown_files` | `Vec<PathBuf>` | ドリルダウン対象ファイルリスト（空=通常検索）。結果ツールバーの「この N ファイルで再検索」が `cached_drilldown_files` から設定し、その場で再検索する（`start_drilldown_search`） |
 | `regex_error` | `Option<String>` | 正規表現のコンパイルエラー文言（`input_panel::regex_error_band` が表示） |
 | `input_error` | `Option<InputErrorField>` | 検索開始の検証で弾かれた欄（`Folder` / `Pattern`）。該当欄の枠を警告色にする。その欄を編集するか検索が始まるとクリア。詳細条件（更新日時・サイズ上限・タイムアウト）の不正な値も検索開始時に弾くが、枠は付けず `status_message` だけで知らせる（`advanced_value_error`。`build_criteria` は不正な値を既定値に倒すので、その前で止める） |
@@ -272,6 +274,7 @@ egui に非依存の検索ライフサイクル管理層。単体テスト可能
 | `cancel()` | cancel_flag を true に + is_searching = false（status_message は AppState 側でセット） |
 | `poll()` | try_recv() でメッセージ回収・内部状態更新（results に蓄積） |
 | `reset()` | 次の検索に備えて結果・進捗をクリア（is_searching/cancel_flag は start() が管理） |
+| `search_folder()` | 直近の `start()` の検索フォルダ。フォーム欄は検索後に変えられるので、結果の保存ではこの値を使う（`reset()` で空になる） |
 | `current_file` | 処理中ファイルの生パス（shorten_path は UI 側で呼ぶ） |
 | `skipped_files` / `not_target_files` | エラー・対象外ファイル一覧 |
 | `status_message` | 現在のステータス文字列（エラー・完了メッセージ含む） |
@@ -622,8 +625,14 @@ eframe::App::update() 毎フレーム
   │   → ファイル別表示のときだけ第3段（cached_group_key → cached_rows）: DP-SORT-10
   │   → egui_table の仮想スクロールで全件を連続描画（ページ送りなし）
   ├─ ドリルダウン: drilldown_files にファイルリストをセット → その場で再検索（start_drilldown_search）
-  ├─ 検索結果保存: save_results_to_folder() を別スレッドで実行、egui_inbox::Sender<CsvResult> で結果通知
-  │   results.csv + skipped.csv（スキップあり時） + 条件 JSON を同一フォルダに出力
+  ├─ 検索結果保存: AppState::save_data() で結果・スキップ一覧・検索フォルダ・検索時の条件（searched_form）を複製し、別スレッドで実行
+  │   → rfd の save_file() で結果 CSV のパスを選ぶ
+  │   → save_targets() で同じフォルダの <基本名>.csv / <基本名>_スキップ.csv / <基本名>_条件.json を決める
+  │   → existing_conflicts() が空でなければ confirm_overwrite() で 1 回確認する（既定は「いいえ」。いいえなら何もしない）。
+  │      選んだ CSV の上書きは OS の保存画面が確認するので含めない
+  │   → save_results(): 結果 CSV、スキップ一覧（0 件なら古い同名ファイルを削除）、条件 JSON の順に書く
+  │   → egui_inbox::Sender<CsvResult> で結果通知
+  │   スキップ一覧 CSV のパスは SearchController::search_folder() を基準にフルパスにする（画面の表示は相対のまま）
   └─ 条件保存: save_session() / load_session()（FormState ↔ JSON）
 ```
 
@@ -1140,7 +1149,7 @@ UI 再設計（2026-10）で、詳細設定をインラインで開閉する仕�
 
 **結論**: `BINARY_EXTS` に載せるのは、同じ拡張子を使う有名なテキスト形式が存在しないものだけ。`obj`（Wavefront OBJ）・`pdb`（Protein Data Bank）・`lib`（SPICE/KiCad ライブラリ）・`db`・`class`（独自形式の日本語テキストとしての利用例がある）は載せず、未知拡張子として中身で判定する。中身の判定は「先頭 512 バイトに NUL があればバイナリ」だが、先頭が UTF-16 BOM（`FF FE` / `FE FF`）のときは NUL 判定を飛ばして `text::decode_bytes()` に渡す。
 **理由**: 未知拡張子には NUL 判定という安全網があるため、表から外しても本物のバイナリは除外される（理由の表示が「バイナリ形式（拡張子）」から「バイナリファイル（テキスト検索対象外）」に変わるだけ）。逆に表に載っているテキストには安全網がなく、取りこぼしを利用者が知る手段がない。誤りのコストが非対称なので、迷う拡張子は載せない側に倒す。MSVC の `.pdb`・`.lib` は実ファイルで最初の NUL がそれぞれオフセット 29・68（0 始まり。2026-09-28 `target/` 内で確認）、Java class は `CA FE BA BE 00`、SQLite は `SQLite format 3\0` で、いずれも 512 バイト以内に NUL がある。UTF-16 は ASCII 文字が必ず `xx 00` になるので、BOM の例外がないと `decode_bytes()` が対応しているのに手前で落ちていた（regedit の `.reg` 等）。
-サイズ上限（S-6）は中身の判定より先に走るため、そのままだと上限を超えた未知拡張子のバイナリ（50MB を超えるデバッグビルドの `.pdb` 等）は中身を見ずに「スキップ（サイズ超過）」になり、スキップ一覧・`skipped.csv` を埋めてしまう。そこでサイズ判定で上限を超えた未知拡張子のファイルに限り `head_looks_binary()` で先頭 512 バイトを読み、バイナリなら対象外（`BINARY_CONTENT_REASON`）として通知する。テキストなら従来どおりサイズ超過でスキップ。
+サイズ上限（S-6）は中身の判定より先に走るため、そのままだと上限を超えた未知拡張子のバイナリ（50MB を超えるデバッグビルドの `.pdb` 等）は中身を見ずに「スキップ（サイズ超過）」になり、スキップ一覧とその CSV を埋めてしまう。そこでサイズ判定で上限を超えた未知拡張子のファイルに限り `head_looks_binary()` で先頭 512 バイトを読み、バイナリなら対象外（`BINARY_CONTENT_REASON`）として通知する。テキストなら従来どおりサイズ超過でスキップ。
 **トレードオフ**: 表から外した拡張子はファイルを開いて 512 バイト読むぶん遅くなる（ビルドフォルダの `.obj`/`.pdb` など）。S-6 の「本体は読まない」は、上限超過の未知拡張子ファイルについて先頭 512 バイトの読み込みだけ緩む（S-13 と同じ上限つきの読み込みで、メモリ量は増えない）。BOM のない UTF-16 は引き続きバイナリ扱い（`docs/KNOWN_LIMITATIONS.md`）。UTF-32LE BOM（`FF FE 00 00`）は先頭が UTF-16LE BOM と同じだが、`decode_bytes()` が UTF-16LE として化けさせるため例外から外し、バイナリ扱いにする。
 **回帰テスト**: `tests/integration/search_conditions.rs` の `test_ambiguous_ext_with_text_content_is_searched` / `test_ambiguous_ext_with_binary_content_is_not_target_by_content` / `test_utf16_with_bom_unknown_ext_is_searched` / `test_utf16_without_bom_and_utf32le_bom_are_not_target` / `test_oversized_unknown_ext_binary_is_not_target_not_skipped` / `test_oversized_known_format_is_skipped_not_binary`（例外が未知拡張子に限られること）。
 

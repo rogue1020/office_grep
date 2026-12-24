@@ -1,6 +1,6 @@
 use egui::Ui;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use office_grep::app_logic::{
     FilterOrderKey, GroupOrder, ResultColumn, ResultRow, SortOrderKey, build_criteria,
@@ -146,6 +146,75 @@ enum CsvResult {
     SessionMsg(String),
 }
 
+/// 「結果を保存」で書き出す値。保存ダイアログを別スレッドで開く前に複製する。
+struct SaveData {
+    results: Vec<MatchResult>,
+    skipped: Vec<(String, String)>,
+    /// 結果を出した検索のフォルダと条件（フォーム欄の今の値ではない）
+    search_folder: PathBuf,
+    criteria: office_grep::session::FormState,
+}
+
+impl SaveData {
+    /// 保存画面で選んだ `selected` を基準に保存し、通知する内容を返す。
+    /// `confirm` は既存ファイルを置き換え・削除する前に呼び、`false` なら何もせず `None` を返す。
+    fn save(&self, selected: &Path, confirm: impl FnOnce(&str) -> bool) -> Option<CsvResult> {
+        use office_grep::result::{
+            existing_conflicts, overwrite_message, save_results, save_targets,
+        };
+        let targets = save_targets(selected);
+        let conflicts = existing_conflicts(selected, &targets);
+        if !conflicts.is_empty()
+            && !confirm(&overwrite_message(&conflicts, &targets, self.skipped.len()))
+        {
+            return None;
+        }
+        if let Err(e) = save_results(
+            &targets,
+            &self.results,
+            &self.skipped,
+            &self.search_folder,
+            &self.criteria,
+        ) {
+            return Some(CsvResult::CsvError(format!("⚠ 保存エラー: {}", e)));
+        }
+        let path = targets.results_csv.display();
+        let msg = if self.skipped.is_empty() {
+            format!("保存完了 — {}件\n保存先: {}", self.results.len(), path)
+        } else {
+            format!(
+                "保存完了 — 結果 {}件、スキップ {}件\n保存先: {}",
+                self.results.len(),
+                self.skipped.len(),
+                path
+            )
+        };
+        Some(CsvResult::CsvSuccess(msg))
+    }
+}
+
+/// 置き換え・削除の確認ダイアログを出し、「はい」なら `true` を返す。
+/// Enter の連打で削除まで進まないよう、既定のボタンは「いいえ」にする。
+/// `rfd::MessageDialog` は既定のボタンを選べないので、`MessageBoxW` を直接呼ぶ。
+fn confirm_overwrite(message: &str) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO, MessageBoxW,
+    };
+    let to_wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let text = to_wide(message);
+    let title = to_wide("検索結果を保存");
+    // SAFETY: どちらの文字列も NUL で終わり、呼び出しが終わるまで有効。親ウィンドウの NULL は許されている。
+    let pressed = unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        )
+    };
+    pressed == IDYES
+}
+
 /// スキップ一覧（ポップオーバー）のタブ選択
 #[derive(PartialEq, Clone, Copy)]
 pub(crate) enum SkippedTab {
@@ -238,6 +307,8 @@ pub(crate) enum InputErrorField {
 pub struct AppState {
     // ─── フォームフィールド（永続化可能） ───
     pub form: office_grep::session::FormState,
+    /// 直近に始めた検索の条件。`form` は検索後に変えられるので、結果と一緒に保存するのはこちら
+    searched_form: office_grep::session::FormState,
 
     // ─── 検索コントローラ ───
     pub search: SearchController,
@@ -343,6 +414,7 @@ impl Default for AppState {
     fn default() -> Self {
         Self {
             form: office_grep::session::FormState::default(),
+            searched_form: office_grep::session::FormState::default(),
             search: SearchController::new(),
             regex_error: None,
             input_error: None,
@@ -611,6 +683,7 @@ impl AppState {
             actual_exclude,
             self.drilldown_files.clone(),
         );
+        self.searched_form = self.to_session();
         self.search.start(criteria);
         true
     }
@@ -735,48 +808,39 @@ impl AppState {
         }
     }
 
+    fn save_data(&self) -> SaveData {
+        SaveData {
+            results: self
+                .cached_filtered_indices
+                .iter()
+                .map(|&i| self.search.results[i].clone())
+                .collect(),
+            skipped: self.search.skipped_files.clone(),
+            search_folder: self.search.search_folder().to_path_buf(),
+            criteria: self.searched_form.clone(),
+        }
+    }
+
     /// 検索結果保存ダイアログを開く（絞り込み中は絞り込み結果のみ保存）
     pub(crate) fn save_results_dialog(&self) {
-        let results: Vec<MatchResult> = self
-            .cached_filtered_indices
-            .iter()
-            .map(|&i| self.search.results[i].clone())
-            .collect();
-
-        let skipped = self.search.skipped_files.clone();
-        let timestamp = chrono::Local::now().format("%Y%m%d_%H%M").to_string();
-        let session_data = self.to_session();
-        let result_count = results.len();
-        let skip_count = skipped.len();
+        let data = self.save_data();
+        let default_name = format!(
+            "OfficeGrep_結果_{}.csv",
+            chrono::Local::now().format("%Y%m%d_%H%M")
+        );
         let sender = self.csv_inbox.sender();
 
         std::thread::spawn(move || {
-            if let Some(folder) = rfd::FileDialog::new()
-                .set_title("検索結果を保存するフォルダを選択")
-                .pick_folder()
-            {
-                let csv_result =
-                    office_grep::result::save_results_to_folder(&folder, &results, &skipped);
-                let json_path = folder.join(format!("OfficeGrep_条件_{}.json", timestamp));
-                let json_result = office_grep::session::save_session(&session_data, &json_path);
-
-                match (csv_result, json_result) {
-                    (Ok(()), Ok(())) => {
-                        let folder_str = folder.to_string_lossy().into_owned();
-                        let msg = if skip_count > 0 {
-                            format!(
-                                "保存完了 — 結果 {}件、スキップ {}件\n保存先: {}",
-                                result_count, skip_count, folder_str
-                            )
-                        } else {
-                            format!("保存完了 — {}件\n保存先: {}", result_count, folder_str)
-                        };
-                        let _ = sender.send(CsvResult::CsvSuccess(msg));
-                    }
-                    (Err(e), _) | (_, Err(e)) => {
-                        let _ = sender.send(CsvResult::CsvError(format!("⚠ 保存エラー: {}", e)));
-                    }
-                }
+            let Some(selected) = rfd::FileDialog::new()
+                .set_title("検索結果を保存")
+                .add_filter("CSV", &["csv"])
+                .set_file_name(&default_name)
+                .save_file()
+            else {
+                return;
+            };
+            if let Some(notice) = data.save(&selected, confirm_overwrite) {
+                let _ = sender.send(notice);
             }
         });
     }
@@ -3147,5 +3211,119 @@ b: 0 件"
                 "結果の 1 行目 {row:?} を隠す（{case}）"
             );
         }
+    }
+
+    // ─── 結果の保存 ───
+
+    fn save_data_with_one_skip(dir: &std::path::Path) -> SaveData {
+        let mut state = crate::test_support::state_with_hits(&[("a.docx", 2)]);
+        state.refresh_view_order();
+        let mut data = state.save_data();
+        data.search_folder = dir.to_path_buf();
+        data.skipped = vec![("b.docx".into(), "理由".into())];
+        data
+    }
+
+    /// 検索の後に入力欄を書き換えても、保存する条件とスキップ一覧の基準は検索時のもの。
+    /// 検証で止まって始まらなかった検索の条件にも変わらない。
+    #[test]
+    fn save_data_keeps_the_criteria_of_the_search_after_the_form_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = AppState::default();
+        state.form.folder_path = dir.path().to_string_lossy().into_owned();
+        state.form.search_pattern = "語".into();
+        assert!(state.start_search());
+        state.form.folder_path = "Z:\\別のフォルダ".into();
+        state.form.search_pattern = "別の語".into();
+        state.form.target_excel = false;
+        assert!(!state.start_search(), "フォルダが無いので始まらない");
+
+        let data = state.save_data();
+
+        assert_eq!(data.search_folder, dir.path());
+        assert_eq!(data.criteria.folder_path, dir.path().to_string_lossy());
+        assert_eq!(data.criteria.search_pattern, "語");
+        assert!(data.criteria.target_excel);
+        assert_eq!(
+            state.to_session().search_pattern,
+            "別の語",
+            "画面の条件は変えない"
+        );
+    }
+
+    #[test]
+    fn declining_the_confirmation_writes_and_deletes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("x_スキップ.csv"), "old").unwrap();
+        let mut data = save_data_with_one_skip(dir.path());
+        data.skipped.clear();
+        let mut asked = String::new();
+
+        let notice = data.save(&dir.path().join("x.csv"), |message| {
+            asked = message.to_owned();
+            false
+        });
+
+        assert!(notice.is_none(), "通知しない: {notice:?}");
+        assert!(asked.contains("x_スキップ.csv"), "{asked}");
+        assert!(asked.contains("削除"), "{asked}");
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["x_スキップ.csv"]);
+        let old = std::fs::read_to_string(dir.path().join("x_スキップ.csv")).unwrap();
+        assert_eq!(old, "old");
+    }
+
+    #[test]
+    fn save_notice_names_the_results_csv_and_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = save_data_with_one_skip(dir.path());
+
+        let notice = data.save(&dir.path().join("x"), |_| panic!("確認する対象は無い"));
+
+        let Some(CsvResult::CsvSuccess(msg)) = notice else {
+            panic!("{notice:?}");
+        };
+        assert_eq!(
+            msg,
+            format!(
+                "保存完了 — 結果 2件、スキップ 1件\n保存先: {}",
+                dir.path().join("x.csv").display()
+            )
+        );
+        assert!(dir.path().join("x_スキップ.csv").exists());
+    }
+
+    #[test]
+    fn save_after_confirmation_replaces_and_reports_without_skip_count() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("x_条件.json"), "old").unwrap();
+        let mut data = save_data_with_one_skip(dir.path());
+        data.skipped.clear();
+
+        let notice = data.save(&dir.path().join("x.csv"), |_| true);
+
+        let Some(CsvResult::CsvSuccess(msg)) = notice else {
+            panic!("{notice:?}");
+        };
+        assert!(msg.starts_with("保存完了 — 2件\n保存先: "), "{msg}");
+        let json = std::fs::read_to_string(dir.path().join("x_条件.json")).unwrap();
+        assert_ne!(json, "old");
+    }
+
+    #[test]
+    fn save_failure_is_reported_as_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("x.csv")).unwrap();
+        let data = save_data_with_one_skip(dir.path());
+
+        let notice = data.save(&dir.path().join("x.csv"), |_| true);
+
+        assert!(
+            matches!(&notice, Some(CsvResult::CsvError(m)) if m.starts_with("⚠ 保存エラー: ")),
+            "{notice:?}"
+        );
     }
 }

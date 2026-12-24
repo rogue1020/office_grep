@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Instant;
@@ -36,6 +37,9 @@ pub struct SearchController {
     /// 直近の `start()` の主検索パターン `(general, pdf, ignore_width)`（`searcher::main_search_patterns`）。
     /// 詳細ペインの全文の印に使う。入力欄は検索後に変えられるので、検索時の値を保存する（DP-UI-7）
     highlight: Option<(regex::Regex, regex::Regex, bool)>,
+    /// 直近の `start()` の検索フォルダ。`skipped_files` の相対パスの基準で、保存時に使う。
+    /// 入力欄は検索後に変えられるので、検索時の値を保存する
+    search_folder: PathBuf,
     receiver: Option<mpsc::Receiver<SearchMsg>>,
 
     // ─── 進捗 ───
@@ -55,6 +59,12 @@ pub struct SearchController {
     pub status_message: String,
 }
 
+/// 検索開始から総数が届くまでのステータス。
+/// 下と合わせて「検索中」で始める（GUI 側は、この書き出しのときだけ完了の文言に置き換える）。
+const STATUS_ENUMERATING: &str = "検索中... ファイルを列挙しています";
+/// 総数が届いた後のステータス。件数と処理中のファイルは結果ツールバーに出る。
+const STATUS_SEARCHING: &str = "検索中...";
+
 impl SearchController {
     pub fn new() -> Self {
         Self {
@@ -62,6 +72,7 @@ impl SearchController {
             cancel_flag: Arc::new(AtomicBool::new(false)),
             search_terms: Vec::new(),
             highlight: None,
+            search_folder: PathBuf::new(),
             receiver: None,
             progress_done: 0,
             progress_total: 0,
@@ -134,6 +145,11 @@ impl SearchController {
             .map(|(general, pdf)| (general, pdf, criteria.ignore_width()));
     }
 
+    /// 直近の `start()` の検索フォルダ（検索前・`reset()` の後は空）。
+    pub fn search_folder(&self) -> &Path {
+        &self.search_folder
+    }
+
     pub fn result_count(&self) -> usize {
         self.results.len()
     }
@@ -199,9 +215,10 @@ impl SearchController {
         self.highlight = crate::searcher::main_search_patterns(&criteria)
             .ok()
             .map(|(general, pdf)| (general, pdf, criteria.ignore_width()));
+        self.search_folder = criteria.folder_path.clone();
         self.is_searching = true;
         self.search_start_time = Some(Instant::now());
-        self.status_message = "検索中... ファイルを列挙しています".to_string();
+        self.status_message = STATUS_ENUMERATING.to_string();
 
         let (tx, rx) = mpsc::channel();
         self.receiver = Some(rx);
@@ -251,6 +268,10 @@ impl SearchController {
                 SearchMsg::Progress(done, total) => {
                     self.progress_done = done;
                     self.progress_total = total;
+                    // 総数は列挙が終わってから届く。列挙中に出たエラーは消さない
+                    if self.status_message == STATUS_ENUMERATING {
+                        self.status_message = STATUS_SEARCHING.to_string();
+                    }
                 }
                 SearchMsg::CurrentFile(path) => {
                     // 生パスを保持する。shorten_path() は UI 描画側（results_toolbar::running_row）で呼ぶ
@@ -286,6 +307,7 @@ impl SearchController {
         self.skipped_files.clear();
         self.not_target_files.clear();
         self.search_start_time = None;
+        self.search_folder.clear();
         // status_message は start() 側でセットするため、ここではクリアしない
     }
 }
@@ -342,6 +364,39 @@ mod tests {
 
         assert!(c.search_done);
         assert_eq!(c.status_message, "検索中...");
+    }
+
+    /// 総数が届いたら列挙は終わっているので、「列挙しています」を消す。
+    /// 「検索中」で始まる文言は残す（GUI 側が完了の文言に置き換える条件）。
+    #[test]
+    fn poll_stops_saying_enumerating_once_total_arrives() {
+        let (tx, rx) = mpsc::channel();
+        let mut c = searching_with(rx);
+        c.status_message = "検索中... ファイルを列挙しています".to_string();
+
+        c.poll();
+        assert!(
+            c.status_message.contains("列挙"),
+            "総数が届くまでは列挙中と出す"
+        );
+
+        tx.send(SearchMsg::Progress(0, 3)).unwrap();
+        c.poll();
+        assert_eq!(c.status_message, "検索中...");
+    }
+
+    /// 列挙中に届いたエラーは、後から届く総数で消さない。
+    #[test]
+    fn poll_keeps_error_when_total_arrives_after_it() {
+        let (tx, rx) = mpsc::channel();
+        let mut c = searching_with(rx);
+        c.status_message = "検索中... ファイルを列挙しています".to_string();
+        tx.send(SearchMsg::Error("対象なし".to_string())).unwrap();
+        tx.send(SearchMsg::Progress(0, 0)).unwrap();
+
+        c.poll();
+
+        assert_eq!(c.status_message, "エラー: 対象なし");
     }
 
     /// 送信側が生きていてメッセージが無いだけなら、検索は続いている。
@@ -417,6 +472,22 @@ mod tests {
             c.full_text_markup(&hit("a.docx", "前ガ後")).as_deref(),
             Some("前ガ後")
         );
+    }
+
+    #[test]
+    fn search_folder_is_that_of_the_last_started_search_until_reset() {
+        let mut c = SearchController::new();
+        assert_eq!(c.search_folder(), Path::new(""));
+        for folder in ["Z:\\存在しないフォルダ1", "Z:\\存在しないフォルダ2"] {
+            c.start(SearchCriteria {
+                search_pattern: "語".into(),
+                folder_path: PathBuf::from(folder),
+                ..Default::default()
+            });
+            assert_eq!(c.search_folder(), Path::new(folder));
+        }
+        c.reset();
+        assert_eq!(c.search_folder(), Path::new(""));
     }
 
     /// 起動時のステータス文は、実在するボタンの表示名（`SEARCH_BUTTON_LABEL`）を

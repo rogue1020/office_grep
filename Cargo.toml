@@ -52,6 +52,8 @@ egui-notify = "0.24"
 egui_inbox  = "0.14"
 egui_table  = "0.11"
 rfd         = "0.18"
+# rfd と同じ系列に揃える（MessageBoxW の既定ボタンの指定だけに使う）
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 # --- dev ---
 tempfile      = "3"

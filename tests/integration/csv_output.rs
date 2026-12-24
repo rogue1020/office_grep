@@ -1,4 +1,5 @@
-use office_grep::result::{ItemType, MatchResult, save_results_to_folder};
+use office_grep::result::{ItemType, MatchResult, save_results, save_targets};
+use office_grep::session::FormState;
 
 fn dummy_result(file_path: &str) -> MatchResult {
     MatchResult {
@@ -23,23 +24,29 @@ fn read_csv(path: &std::path::Path) -> String {
     }
 }
 
-/// results.csv は常に生成されること
+/// `dir` の `results.csv` を選んで保存する。
+fn save(dir: &std::path::Path, results: &[MatchResult], skipped: &[(String, String)]) {
+    let targets = save_targets(&dir.join("results.csv"));
+    save_results(&targets, results, skipped, dir, &FormState::default()).unwrap();
+}
+
+/// 結果 CSV は常に生成されること
 #[test]
 fn results_csv_always_created() {
     let dir = tempfile::TempDir::new().unwrap();
-    save_results_to_folder(dir.path(), &[dummy_result("result.xlsx")], &[]).unwrap();
+    save(dir.path(), &[dummy_result("result.xlsx")], &[]);
     assert!(dir.path().join("results.csv").exists());
 }
 
-/// results.csv は8列のヘッダーで始まること
+/// 結果 CSV は8列のヘッダーで始まること
 #[test]
 fn results_csv_has_header_row() {
     let dir = tempfile::TempDir::new().unwrap();
-    save_results_to_folder(dir.path(), &[dummy_result("result.xlsx")], &[]).unwrap();
+    save(dir.path(), &[dummy_result("result.xlsx")], &[]);
     let content = read_csv(&dir.path().join("results.csv"));
     assert!(
         content.starts_with("ファイルパス"),
-        "results.csv はヘッダー行から始まること: {:?}",
+        "結果 CSV はヘッダー行から始まること: {:?}",
         &content[..content.len().min(80)]
     );
 }
@@ -49,7 +56,7 @@ fn results_csv_has_header_row() {
 #[test]
 fn results_csv_header_has_matched_terms_between_kind_and_match() {
     let dir = tempfile::TempDir::new().unwrap();
-    save_results_to_folder(dir.path(), &[dummy_result("result.xlsx")], &[]).unwrap();
+    save(dir.path(), &[dummy_result("result.xlsx")], &[]);
     let content = read_csv(&dir.path().join("results.csv"));
     let header = content.lines().next().unwrap();
     let cols: Vec<&str> = header.split(',').collect();
@@ -76,7 +83,7 @@ fn results_csv_contains_matched_terms_value() {
     let dir = tempfile::TempDir::new().unwrap();
     let mut r = dummy_result("multi.xlsx");
     r.matched_terms = vec!["apple".to_string(), "banana".to_string()];
-    save_results_to_folder(dir.path(), &[r], &[]).unwrap();
+    save(dir.path(), &[r], &[]);
     let content = read_csv(&dir.path().join("results.csv"));
     assert!(
         content.contains("apple; banana"),
@@ -85,33 +92,29 @@ fn results_csv_contains_matched_terms_value() {
     );
 }
 
-/// results.csv に検索結果の内容が含まれること
+/// 結果 CSV に検索結果の内容が含まれること
 #[test]
 fn results_csv_contains_result_rows() {
     let dir = tempfile::TempDir::new().unwrap();
-    save_results_to_folder(dir.path(), &[dummy_result("my_file.xlsx")], &[]).unwrap();
+    save(dir.path(), &[dummy_result("my_file.xlsx")], &[]);
     let content = read_csv(&dir.path().join("results.csv"));
     assert!(content.contains("my_file.xlsx"));
     assert!(content.contains("matched text"));
 }
 
-/// results.csv は結果0件でもヘッダーのみ出力されること
+/// 結果 CSV は結果0件でもヘッダーのみ出力されること
 #[test]
 fn results_csv_header_only_when_empty() {
     let dir = tempfile::TempDir::new().unwrap();
-    save_results_to_folder(dir.path(), &[], &[]).unwrap();
+    save(dir.path(), &[], &[]);
     let content = read_csv(&dir.path().join("results.csv"));
     // ヘッダー行のみ（行数=1）
     let lines: Vec<&str> = content.lines().collect();
-    assert_eq!(
-        lines.len(),
-        1,
-        "結果0件のとき results.csv はヘッダー1行のみ"
-    );
+    assert_eq!(lines.len(), 1, "結果0件のとき結果 CSV はヘッダー1行のみ");
     assert!(lines[0].starts_with("ファイルパス"));
 }
 
-/// スキップあり: skipped.csv が生成されること
+/// スキップあり: スキップ一覧 CSV が生成されること
 #[test]
 fn skipped_csv_created_when_skips_exist() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -119,22 +122,22 @@ fn skipped_csv_created_when_skips_exist() {
         "path/to/scan.pdf".to_string(),
         "スキャンPDF（テキスト未検出）".to_string(),
     )];
-    save_results_to_folder(dir.path(), &[], &skipped).unwrap();
-    assert!(dir.path().join("skipped.csv").exists());
+    save(dir.path(), &[], &skipped);
+    assert!(dir.path().join("results_スキップ.csv").exists());
 }
 
-/// スキップなし: skipped.csv は生成されないこと
+/// スキップなし: スキップ一覧 CSV は生成されないこと
 #[test]
 fn skipped_csv_not_created_when_no_skips() {
     let dir = tempfile::TempDir::new().unwrap();
-    save_results_to_folder(dir.path(), &[dummy_result("result.xlsx")], &[]).unwrap();
+    save(dir.path(), &[dummy_result("result.xlsx")], &[]);
     assert!(
-        !dir.path().join("skipped.csv").exists(),
-        "スキップ0件のとき skipped.csv は生成されないこと"
+        !dir.path().join("results_スキップ.csv").exists(),
+        "スキップ0件のときスキップ一覧 CSV は生成されないこと"
     );
 }
 
-/// skipped.csv の内容にパスと理由が含まれること
+/// スキップ一覧 CSV の内容にパスと理由が含まれること
 #[test]
 fn skipped_csv_contains_path_and_reason() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -142,13 +145,13 @@ fn skipped_csv_contains_path_and_reason() {
         "path/to/scan.pdf".to_string(),
         "スキャンPDF（テキスト未検出）".to_string(),
     )];
-    save_results_to_folder(dir.path(), &[], &skipped).unwrap();
-    let content = read_csv(&dir.path().join("skipped.csv"));
+    save(dir.path(), &[], &skipped);
+    let content = read_csv(&dir.path().join("results_スキップ.csv"));
     assert!(content.contains("path/to/scan.pdf"));
     assert!(content.contains("スキャンPDF（テキスト未検出）"));
 }
 
-/// skipped.csv は純粋2列CSV（混在セクションなし）であること
+/// スキップ一覧 CSV は純粋2列CSV（混在セクションなし）であること
 #[test]
 fn skipped_csv_is_pure_two_column() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -156,12 +159,12 @@ fn skipped_csv_is_pure_two_column() {
         "a.pdf".to_string(),
         "スキャンPDF（テキスト未検出）".to_string(),
     )];
-    save_results_to_folder(dir.path(), &[], &skipped).unwrap();
-    let content = read_csv(&dir.path().join("skipped.csv"));
+    save(dir.path(), &[], &skipped);
+    let content = read_csv(&dir.path().join("results_スキップ.csv"));
     // セクションヘッダー（#...）が含まれないこと
     assert!(
         !content.contains("# "),
-        "skipped.csv にセクションヘッダーが混在しないこと"
+        "スキップ一覧 CSV にセクションヘッダーが混在しないこと"
     );
     // ヘッダー行が「ファイルパス」から始まること
     assert!(content.starts_with("ファイルパス"));
@@ -173,7 +176,7 @@ fn highlighted_markers_converted_to_brackets_in_csv() {
     let dir = tempfile::TempDir::new().unwrap();
     let mut r = dummy_result("test.xlsx");
     r.highlighted = "before \x01matched\x02 after".to_string();
-    save_results_to_folder(dir.path(), &[r], &[]).unwrap();
+    save(dir.path(), &[r], &[]);
     let content = read_csv(&dir.path().join("results.csv"));
     assert!(
         content.contains("【matched】"),
@@ -189,7 +192,7 @@ fn formula_injection_prefix_added_for_equals() {
     let dir = tempfile::TempDir::new().unwrap();
     let mut r = dummy_result("test.xlsx");
     r.full_value = "=SUM(A1:B2)".to_string();
-    save_results_to_folder(dir.path(), &[r], &[]).unwrap();
+    save(dir.path(), &[r], &[]);
     let content = read_csv(&dir.path().join("results.csv"));
     assert!(
         content.contains("'=SUM(A1:B2)"),
@@ -198,7 +201,7 @@ fn formula_injection_prefix_added_for_equals() {
     );
 }
 
-/// 複数スキップ: 全件が skipped.csv に含まれること
+/// 複数スキップ: 全件がスキップ一覧 CSV に含まれること
 #[test]
 fn skipped_csv_multiple_entries_all_present() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -213,8 +216,8 @@ fn skipped_csv_multiple_entries_all_present() {
         ),
         ("c.xlsx".to_string(), "サイズ超過 (150.0 MB)".to_string()),
     ];
-    save_results_to_folder(dir.path(), &[], &skipped).unwrap();
-    let content = read_csv(&dir.path().join("skipped.csv"));
+    save(dir.path(), &[], &skipped);
+    let content = read_csv(&dir.path().join("results_スキップ.csv"));
     assert!(content.contains("a.pdf"));
     assert!(content.contains("b.pdf"));
     assert!(content.contains("c.xlsx"));
