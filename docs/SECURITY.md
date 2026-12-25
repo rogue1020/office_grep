@@ -19,5 +19,7 @@
 | S-13 | `searcher.rs: search_file()` | 未知拡張子のバイナリ判定を `fs::read`（全体読み込み）から先頭 512 バイトのみの `File::read` に変更（メモリ枯渇防止） |
 | S-14 | `searcher.rs: enumerate_target_files()` | 検索ルート配下のシンボリックリンク・ジャンクションを追跡しない（リンク先の UNC による S-9 迂回防止）。追跡しないリンクは対象外として通知。**例外**: 検索ルート自体がリンクの場合は追跡される（walkdir 既定 `follow_root_links(true)`）ため、UNC を指すリンクをルートに指定されると S-9 を迂回しうる。シンボリックリンク作成に特権が要るため未対処（`ARCHITECTURE.md` DP-PARSER-13） |
 | S-15 | `results_view.rs: open_file()` / `app_logic.rs: is_executable_file()` | 実行系ファイル（`.bat` `.cmd` `.ps1` `.vbs` `.js` `.exe` `.lnk` など）は、結果のダブルクリック・Enter・詳細ペインの「ファイルを開く」で OS の関連付けに渡さず、親フォルダを開く（他人から受け取ったフォルダの検索結果から意図せず実行される事故の防止）。末尾の `.` と空白は Windows が無視するため取り除いて判定する。実行系の拡張子の一覧は `app_logic.rs` の `EXECUTABLE_EXTENSIONS`（網羅的ではない。関連付け次第で実行されうる種類が増えたら追記する） |
+| S-16 | `odf/mod.rs: push_spaces()` | ODF の空白要素 `<text:s text:c="N"/>` から展開する空白は、1 要素あたり 100 個まで（数十バイトの要素に巨大な個数を指定してメモリを使い切る攻撃への対策。`ARCHITECTURE.md` DP-XML-12） |
+| S-17 | `xlsx.rs: MAX_SHARED_HIT_BYTES` | xlsx の共有文字列を参照するセルのヒットは、文字列の合計が 1 ファイル 256MB まで。超えた分は結果から省き、スキップ一覧に理由を載せる（長い共有文字列 1 つを多数のセルから参照してメモリを使い切る攻撃への対策。`ARCHITECTURE.md` DP-XLSX-8） |
 
 **注:** S-4/S-9/S-11/S-12 は検索実行時に `SearchCriteria` を構築する経路（`build_criteria()` / `start_search()`）で適用され、値の入力元（フォーム直接入力かセッション JSON 読み込みか）を区別しない。S-10（`max_search_threads` のクランプ）はこれらと異なり `apply_session()`（セッション JSON 読み込み時点）でのみ適用される。詳細: `docs/KNOWN_LIMITATIONS.md`「セッション JSON 読み込み時の値は検索実行時のガード・読み込み時点のクランプに依存する」。

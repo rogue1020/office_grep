@@ -140,7 +140,9 @@ impl WmlRunState {
     }
 
     /// End イベントを処理する。
-    /// `</t>` でテキストが確定したとき `Some(text)` を返す。
+    /// `</t>` でテキストが確定したとき `Some(text)` を返し、バッファを空にする。
+    /// `on_start` で受け付けていない `<t>` の終了タグには `None` を返す
+    /// （前の文字列を返すと、空の `<t></t>` を並べるだけで何度でも複製させられる）。
     /// `RunFilter` の条件に該当する run（取り消し線・隠し文字）は `None` を返す。
     pub fn on_end(&mut self, e: &BytesEnd) -> Option<String> {
         match e.local_name().as_ref() {
@@ -148,15 +150,12 @@ impl WmlRunState {
                 self.in_rpr = false;
                 None
             }
-            "t" => {
+            "t" if self.in_t => {
                 self.in_t = false;
+                let text = std::mem::take(&mut self.t_buf);
                 let excluded = (self.filter.skip_strikethrough && self.run_strike)
                     || (self.filter.exclude_hidden && self.run_vanish);
-                if excluded {
-                    None
-                } else {
-                    Some(self.t_buf.clone())
-                }
+                (!excluded).then_some(text)
             }
             "r" if self.in_r => {
                 self.in_r = false;
@@ -206,13 +205,11 @@ impl DmlRunState {
 
     pub fn on_end(&mut self, e: &BytesEnd, skip_strikethrough: bool) -> Option<String> {
         match e.local_name().as_ref() {
-            "t" => {
+            // 受け付けていない `<t>` の終了タグは無視する（`WmlRunState::on_end` と同じ）
+            "t" if self.in_t => {
                 self.in_t = false;
-                if skip_strikethrough && self.run_strike {
-                    None
-                } else {
-                    Some(self.t_buf.clone())
-                }
+                let text = std::mem::take(&mut self.t_buf);
+                (!(skip_strikethrough && self.run_strike)).then_some(text)
             }
             "r" if self.in_r => {
                 self.in_r = false;
@@ -244,6 +241,57 @@ mod tests {
     }
 
     // ─── wml_is_on ──────────────────────────────────────
+
+    /// `t` の開始を受け付けていない状態で `</t>` が来ても、前の文字列を返さない
+    #[test]
+    fn wml_run_state_ignores_end_tag_without_accepted_start() {
+        let t = BytesEnd::new("t");
+        let mut run = WmlRunState::default();
+        run.on_start(&first_elem("<t/>"), true);
+        run.on_text("X");
+        assert_eq!(run.on_end(&t).as_deref(), Some("X"));
+        run.on_start(&first_elem("<t/>"), false);
+        assert_eq!(run.on_end(&t), None);
+        assert!(run.t_buf.is_empty(), "取り出した後は空にする");
+    }
+
+    #[test]
+    fn wml_run_state_empties_buffer_of_excluded_run() {
+        let mut run = WmlRunState::new(RunFilter {
+            skip_strikethrough: true,
+            exclude_hidden: false,
+        });
+        run.on_start(&first_elem("<r/>"), true);
+        run.on_start(&first_elem("<rPr/>"), true);
+        run.on_start(&first_elem("<strike/>"), true);
+        run.on_start(&first_elem("<t/>"), true);
+        run.on_text("X");
+        assert_eq!(run.on_end(&BytesEnd::new("t")), None);
+        assert!(run.t_buf.is_empty());
+    }
+
+    #[test]
+    fn dml_run_state_ignores_end_tag_without_accepted_start() {
+        let t = BytesEnd::new("t");
+        let mut run = DmlRunState::default();
+        run.on_start(&first_elem("<t/>"), true);
+        run.on_text("X");
+        assert_eq!(run.on_end(&t, false).as_deref(), Some("X"));
+        run.on_start(&first_elem("<t/>"), false);
+        assert_eq!(run.on_end(&t, false), None);
+        assert!(run.t_buf.is_empty(), "取り出した後は空にする");
+    }
+
+    #[test]
+    fn dml_run_state_empties_buffer_of_excluded_run() {
+        let mut run = DmlRunState::default();
+        run.on_start(&first_elem("<r/>"), true);
+        run.on_start(&first_elem("<rPr strike=\"sngStrike\"/>"), true);
+        run.on_start(&first_elem("<t/>"), true);
+        run.on_text("X");
+        assert_eq!(run.on_end(&BytesEnd::new("t"), true), None);
+        assert!(run.t_buf.is_empty());
+    }
 
     #[test]
     fn wml_on_no_attr_is_true() {

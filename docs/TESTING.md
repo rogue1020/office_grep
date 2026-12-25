@@ -525,7 +525,7 @@ curl -fsSL -o "$DEST/libreoffice/sc_TableEmptyHeaders.xlsx" "$LO_BASE/sc/qa/unit
 
 - **パーサーの新機能**: `docx_parser.rs` / `pptx_parser.rs` に XML 単体テストを追加してから実装する（TDD）
 - **新しい検索オプション**: `search_conditions.rs` にテストケースを追加する
-- **セキュリティ制約（S-1〜S-15、一覧は `docs/SECURITY.md`）の対応テスト:**
+- **セキュリティ制約（S-1〜S-17、一覧は `docs/SECURITY.md`）の対応テスト:**
 
   | 制約 | 専用テスト |
   |---|---|
@@ -538,6 +538,8 @@ curl -fsSL -o "$DEST/libreoffice/sc_TableEmptyHeaders.xlsx" "$LO_BASE/sc/qa/unit
   | S-9 | `security.rs`、`app_logic.rs`（ミューテーション検査用の lib テスト） |
   | S-10 | `app.rs`（`crates/gui/src/`内） |
   | S-15 | `app_logic.rs`（判定）、`results_view.rs`（`crates/gui/src/`内。開き方） |
+  | S-16 | `odf/mod.rs`・`odt.rs`・`ods.rs`・`odp.rs`（`src/`内） |
+  | S-17 | `excel/xlsx.rs`（`src/`内の `shared_hit_limit_tests`） |
 
   S-8（`office_opener.rs`）のみ例外: `is_office_file` / `normalize_registry_path` 等の機能テストはあるが、シェル非経由起動・レジストリ読み取り専用アクセスという安全性そのものを検証する専用テストは無く、実装レビューでの妥当性確認に留まる。
   - **S-2（ZIP展開サイズ50MB上限）のテスト構成**（2026-09-09。実装は `ARCHITECTURE.md` DP-PARSER-11）: 2層に分かれている。(1) `s2_forged_header_size_does_not_bypass_entry_limit` は宣言サイズを偽った実寸 50MB の xlsx を `search_xlsx_file` に通し、**xlsx が防御を通っているかという配線**を見る（実際に壊れていたのはここ）。(2) 残りの `s2_*` は `read_zip_entry_result_with_limit()` に 64 バイトの上限を注入し、境界値・宣言値の偽装・「不在」と「読み取り失敗」の区別を `MAX_ENTRY_BYTES` に依存せず 0.02 秒で検証する。

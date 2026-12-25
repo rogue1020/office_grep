@@ -343,9 +343,9 @@ impl XmlParseHandler for CommentHandler {
     }
     fn on_end(&mut self, e: &BytesEnd<'_>) {
         match e.local_name().as_ref() {
-            "t" => {
+            "t" if self.in_t => {
                 self.in_t = false;
-                self.comment_buf.push(&self.t_buf);
+                self.comment_buf.push(&std::mem::take(&mut self.t_buf));
             }
             "comment" => {
                 self.in_comment = false;
@@ -407,9 +407,9 @@ impl XmlParseHandler for TrackedDeletionHandler {
     }
     fn on_end(&mut self, e: &BytesEnd<'_>) {
         match e.local_name().as_ref() {
-            "delText" => {
+            "delText" if self.in_del_text => {
                 self.in_del_text = false;
-                self.del_buf.push(&self.t_buf);
+                self.del_buf.push(&std::mem::take(&mut self.t_buf));
             }
             "del" => {
                 self.in_del = false;
@@ -791,6 +791,58 @@ mod tests {
     use super::*;
 
     // ─── extract_tracked_deletions（テスト完全空白）─────────
+
+    // 以下は、開始タグを受け付けていない `</t>`（`</delText>`）で、直前の文字列が
+    // もう一度追加されないことを固定する。内側の要素が閉じると外側の残りは受け付けなく
+    // なるので、そこに空の要素を並べる
+
+    #[test]
+    fn stray_end_tags_do_not_repeat_text_in_paragraph() {
+        let xml = "<body><p><p><r><t>X</t></r></p><t></t><t></t></p></body>";
+        assert_eq!(
+            extract_paragraphs(xml, RunFilter::default()).unwrap(),
+            vec!["X".to_string()]
+        );
+    }
+
+    #[test]
+    fn stray_end_tags_do_not_repeat_text_in_table_cell() {
+        let xml = "<tbl><tr><tc><tc><p><r><t>X</t></r></p></tc><t></t><t></t></tc></tr></tbl>";
+        assert_eq!(
+            extract_table_cells(xml, RunFilter::default()).unwrap(),
+            vec![(0, 0, 0, "X".to_string())]
+        );
+    }
+
+    #[test]
+    fn stray_end_tags_do_not_fill_textbox_buffer() {
+        // テキストボックスの外で追加された分は結果に出ないので、バッファを直接見る
+        let mut handler = TextBoxHandler {
+            results: Vec::new(),
+            in_txbx: 0,
+            run: WmlRunState::default(),
+            txbx_buf: TextBuffer::default(),
+        };
+        let xml = "<body><txbx><p><r><t>X</t></r></p></txbx><t></t><t></t></body>";
+        run_xml_loop(xml, &mut handler).unwrap();
+        assert_eq!(handler.results, vec!["X".to_string()]);
+        assert_eq!(handler.txbx_buf.take(), None);
+    }
+
+    #[test]
+    fn stray_end_tags_do_not_repeat_text_in_comment() {
+        let xml = "<comments><comment><comment><p><r><t>X</t></r></p></comment><t></t><t></t></comment></comments>";
+        assert_eq!(extract_comments(xml).unwrap(), vec!["X".to_string()]);
+    }
+
+    #[test]
+    fn stray_end_tags_do_not_repeat_text_in_tracked_deletion() {
+        let xml = "<body><del><del><r><delText>X</delText></r></del><delText></delText><delText></delText></del></body>";
+        assert_eq!(
+            extract_tracked_deletions(xml).unwrap(),
+            vec!["X".to_string()]
+        );
+    }
 
     #[test]
     fn tracked_deletions_extracts_del_text() {

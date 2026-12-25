@@ -21,11 +21,9 @@ fn cell_search_texts(cell: &Data, is_1904: bool) -> Option<Vec<String>> {
         Data::Float(f) => f.to_string(),
         Data::Int(i) => i.to_string(),
         Data::DateTime(dt) => {
-            return Some(cell_texts(
-                &dt.as_f64().to_string(),
-                dt.is_datetime(),
-                is_1904,
-            ));
+            let stored = dt.as_f64().to_string();
+            let texts = cell_texts(&stored, dt.is_datetime(), is_1904);
+            return Some(texts.into_iter().map(|t| t.into_owned()).collect());
         }
         _ => return None,
     };

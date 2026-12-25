@@ -190,13 +190,7 @@ impl XmlParseHandler for OdpXmlHandler<'_> {
         } else if self.annotation_depth > 0 && self.inner_p_depth > 0 {
             match e.local_name().as_ref() {
                 "s" => {
-                    let count = e
-                        .attributes()
-                        .flatten()
-                        .find(|a| a.key.local_name().as_ref() == "c")
-                        .and_then(|a| attr_str(&a.value).parse::<usize>().ok())
-                        .unwrap_or(1);
-                    self.inner_buf.extend(std::iter::repeat_n(' ', count));
+                    super::push_spaces(&mut self.inner_buf, e);
                 }
                 "tab" => self.inner_buf.push('\t'),
                 _ => {}
@@ -204,13 +198,7 @@ impl XmlParseHandler for OdpXmlHandler<'_> {
         } else if self.outer_p_depth > 0 {
             match e.local_name().as_ref() {
                 "s" => {
-                    let count = e
-                        .attributes()
-                        .flatten()
-                        .find(|a| a.key.local_name().as_ref() == "c")
-                        .and_then(|a| attr_str(&a.value).parse::<usize>().ok())
-                        .unwrap_or(1);
-                    self.outer_buf.extend(std::iter::repeat_n(' ', count));
+                    super::push_spaces(&mut self.outer_buf, e);
                 }
                 "tab" => self.outer_buf.push('\t'),
                 _ => {}
@@ -355,13 +343,7 @@ impl XmlParseHandler for OdpMasterHandler<'_> {
         if self.in_master > 0 && self.p_depth > 0 && self.strike_depth == 0 {
             match e.local_name().as_ref() {
                 "s" => {
-                    let count = e
-                        .attributes()
-                        .flatten()
-                        .find(|a| a.key.local_name().as_ref() == "c")
-                        .and_then(|a| attr_str(&a.value).parse::<usize>().ok())
-                        .unwrap_or(1);
-                    self.p_buf.extend(std::iter::repeat_n(' ', count));
+                    super::push_spaces(&mut self.p_buf, e);
                 }
                 "tab" => self.p_buf.push('\t'),
                 _ => {}
@@ -483,6 +465,32 @@ mod tests {
     </draw:master-page>
   </office:master-styles>
 </office:document-styles>"#;
+
+    #[test]
+    fn odp_text_s_count_is_capped_in_slide_and_comment() {
+        let xml = r#"<office:document-content xmlns:office="o" xmlns:draw="d" xmlns:text="t"><office:body><office:presentation><draw:page><draw:text-box><text:p>head<text:s text:c="150"/>tail</text:p></draw:text-box><office:annotation><text:p>note<text:s text:c="150"/>end</text:p></office:annotation></draw:page></office:presentation></office:body></office:document-content>"#;
+        let pattern = build_pattern("head|note", true, false, false).unwrap();
+        let results = parse_odp_xml(xml, &make_criteria(), &pattern, &Default::default()).unwrap();
+        let values: Vec<&str> = results.iter().map(|r| r.full_value.as_str()).collect();
+        let slide = format!("head{}tail", " ".repeat(100));
+        let comment = format!("note{}end", " ".repeat(100));
+        assert_eq!(values.len(), 2, "{values:?}");
+        assert!(values.contains(&slide.as_str()), "スライド本文: {values:?}");
+        assert!(values.contains(&comment.as_str()), "コメント: {values:?}");
+    }
+
+    #[test]
+    fn odp_text_s_count_is_capped_in_master() {
+        let xml = r#"<office:document-styles xmlns:office="o" xmlns:draw="d" xmlns:text="t"><office:master-styles><draw:master-page><draw:text-box><text:p>head<text:s text:c="150"/>tail</text:p></draw:text-box></draw:master-page></office:master-styles></office:document-styles>"#;
+        let pattern = build_pattern("head", false, false, false).unwrap();
+        let results =
+            parse_odp_masters(xml, &make_criteria(), &pattern, &Default::default()).unwrap();
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert_eq!(
+            results[0].full_value,
+            format!("head{}tail", " ".repeat(100))
+        );
+    }
 
     #[test]
     fn odp_slide_text_matched() {

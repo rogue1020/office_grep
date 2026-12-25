@@ -323,13 +323,7 @@ impl XmlParseHandler for OdtXmlHandler<'_> {
         };
         match e.local_name().as_ref() {
             "s" => {
-                let count = e
-                    .attributes()
-                    .flatten()
-                    .find(|a| a.key.local_name().as_ref() == "c")
-                    .and_then(|a| attr_str(&a.value).parse::<usize>().ok())
-                    .unwrap_or(1);
-                buf.extend(std::iter::repeat_n(' ', count));
+                super::push_spaces(buf, e);
             }
             "tab" => buf.push('\t'),
             _ => {}
@@ -476,6 +470,18 @@ mod tests {
     </office:text>
   </office:body>
 </office:document-content>"#;
+
+    #[test]
+    fn odt_text_s_count_is_capped() {
+        let xml = r#"<office:document-content xmlns:office="o" xmlns:text="t"><office:body><office:text><text:p>head<text:s text:c="150"/>tail</text:p></office:text></office:body></office:document-content>"#;
+        let pattern = build_pattern("head", false, false, false).unwrap();
+        let results = parse_odt_xml(xml, &make_criteria(), &pattern, &Default::default()).unwrap();
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert_eq!(
+            results[0].full_value,
+            format!("head{}tail", " ".repeat(100))
+        );
+    }
 
     #[test]
     fn odt_body_paragraph_matched() {

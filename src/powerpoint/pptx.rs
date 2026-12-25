@@ -770,6 +770,23 @@ impl crate::parser_registry::FileSearcher for PptxParser {
 mod tests {
     use super::*;
 
+    /// 段落の外に並んだ `<a:t></a:t>` で、直前の文字列がバッファに積まれないこと。
+    /// この分は結果に出ないので、バッファを直接見る
+    #[test]
+    fn stray_end_tags_do_not_fill_slide_paragraph_buffer() {
+        let mut handler = ParagraphHandler {
+            skip_strikethrough: false,
+            paragraphs: Vec::new(),
+            in_para: false,
+            run: DmlRunState::default(),
+            para_buf: TextBuffer::default(),
+        };
+        let xml = "<sld><p><r><t>X</t></r></p><t></t><t></t></sld>";
+        run_xml_loop(xml, &mut handler).unwrap();
+        assert_eq!(handler.paragraphs, vec!["X".to_string()]);
+        assert_eq!(handler.para_buf.take(), None);
+    }
+
     #[test]
     fn slide_number_normal() {
         assert_eq!(slide_number("ppt/slides/slide1.xml"), 1);

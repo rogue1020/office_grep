@@ -1,5 +1,6 @@
 use regex::Regex;
 use std::path::Path;
+use std::rc::Rc;
 use zip::ZipArchive;
 
 use super::date_text::{cell_texts, first_match};
@@ -20,6 +21,34 @@ use crate::zip_util::{
 
 /// ブックの rels。シートの Target はこのパートを基準に解決する
 const WORKBOOK_RELS_PATH: &str = "xl/_rels/workbook.xml.rels";
+
+/// 共有文字列のセルのヒットで作る `full_value` の、1 ファイル（全シート）の合計の上限。
+///
+/// 共有文字列テーブルは S-2 で大きさが抑えられるが、多数のセルが同じ長い文字列を
+/// 参照すると、結果はセル数に比例して大きくなる。
+const MAX_SHARED_HIT_BYTES: usize = 256 * 1024 * 1024;
+
+/// 共有文字列のヒットの残り容量。一度超えたら、以降はすべて省く。
+struct SharedHitBudget {
+    remaining: usize,
+    exhausted: bool,
+}
+
+impl SharedHitBudget {
+    /// `len` バイトの結果を作ってよければ残りから差し引いて `true` を返す。
+    fn take(&mut self, len: usize) -> bool {
+        match self.remaining.checked_sub(len) {
+            Some(rest) if !self.exhausted => {
+                self.remaining = rest;
+                true
+            }
+            _ => {
+                self.exhausted = true;
+                false
+            }
+        }
+    }
+}
 
 const HF_KINDS: [&str; 2] = ["ヘッダー", "フッター"];
 const HF_PAGES: [&str; 3] = ["", "偶数ページ・", "最初のページ・"];
@@ -70,6 +99,17 @@ pub fn search_xlsx_file_with_warnings(
     file_path: &Path,
     criteria: &SearchCriteria,
     pattern: &Regex,
+) -> Result<(Vec<MatchResult>, Vec<String>), String> {
+    search_xlsx_with_shared_hit_limit(file_path, criteria, pattern, MAX_SHARED_HIT_BYTES)
+}
+
+/// [`search_xlsx_file_with_warnings`] の本体。上限値はテストで小さい値を渡せるように
+/// 引数で受ける。
+fn search_xlsx_with_shared_hit_limit(
+    file_path: &Path,
+    criteria: &SearchCriteria,
+    pattern: &Regex,
+    shared_hit_limit: usize,
 ) -> Result<(Vec<MatchResult>, Vec<String>), String> {
     let mut failures = PartFailures::default();
     let mut results = Vec::new();
@@ -138,7 +178,7 @@ pub fn search_xlsx_file_with_warnings(
     // 存在したうえでの読み取りエラー・S-2 の上限超過は検索ヒット漏れを招くため
     // Err として返す。この使い分けのために ZIP を直接開くと S-2 の実読み取り量
     // 制限を自前で持つことになるので、read_zip_entry_result 側に寄せている。
-    let shared_strings: Vec<String> = match read_zip_entry_result(&mut zf, "xl/sharedStrings.xml")?
+    let shared_strings: Vec<Rc<str>> = match read_zip_entry_result(&mut zf, "xl/sharedStrings.xml")?
     {
         None => Vec::new(),
         Some(s) => require(
@@ -199,6 +239,10 @@ pub fn search_xlsx_file_with_warnings(
     };
 
     // --- 各シートを処理 ---
+    let mut shared_hits = SharedHitBudget {
+        remaining: shared_hit_limit,
+        exhausted: false,
+    };
     for (sheet_name, rid, state) in &sheets {
         let is_hidden = state == "hidden" || state == "veryHidden";
         if is_hidden && criteria.exclude_hidden {
@@ -270,15 +314,33 @@ pub fn search_xlsx_file_with_warnings(
             ),
         );
         for cell in cells {
+            let is_shared = cell.cell_type == "s";
+            // 上限を超えた後の共有文字列のセルは、結果に加えないので照合もしない
+            if is_shared && shared_hits.exhausted {
+                continue;
+            }
             let texts = cell_texts(&cell.text, cell.is_date, is_1904);
             if let Some((h, text)) = first_match(texts, pattern, criteria.ignore_width()) {
+                // 本文を複製する前に上限を判定する
+                if is_shared && !shared_hits.take(text.len()) {
+                    // 警告は 1 ファイルにつき 1 回。同じパートの別の失敗（XML の打ち切り）に
+                    // 上書きされないよう、専用のキーにする
+                    failures.record(
+                        "xl/sharedStrings.xml のヒット",
+                        format!(
+                            "ヒットしたセルの文字列の合計が上限（{}MB）を超えたため、以降の文字列セルの結果を省きました",
+                            MAX_SHARED_HIT_BYTES / (1024 * 1024)
+                        ),
+                    );
+                    continue;
+                }
                 add(
                     &mut results,
                     sheet_name,
                     cell.cell_ref,
                     ItemType::Cell,
                     h,
-                    text,
+                    text.into_owned(),
                 );
             }
         }
@@ -617,6 +679,111 @@ impl crate::parser_registry::FileSearcher for ExcelXlsxParser {
         pattern: &regex::Regex,
     ) -> Result<(Vec<crate::result::MatchResult>, Vec<String>), String> {
         search_xlsx_file_with_warnings(path, criteria, pattern)
+    }
+}
+
+/// 共有文字列のセルのヒットの合計に上限があること（[`MAX_SHARED_HIT_BYTES`]）。
+#[cfg(test)]
+mod shared_hit_limit_tests {
+    use super::*;
+    use std::io::Write;
+    use zip::write::{SimpleFileOptions, ZipWriter};
+
+    const WORKBOOK: &str = r#"<workbook xmlns:r="r"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/><sheet name="S2" sheetId="2" r:id="rId2"/></sheets></workbook>"#;
+    const RELS: &str = r#"<Relationships><Relationship Id="rId1" Type="x/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="x/worksheet" Target="worksheets/sheet2.xml"/></Relationships>"#;
+    /// 10 バイトの共有文字列 1 つ
+    const SHARED: &str = r#"<sst><si><t>hit-shared</t></si></sst>"#;
+    const SHEET1: &str = r#"<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>0</v></c><c r="C1" t="s"><v>0</v></c><c r="D1" t="inlineStr"><is><t>hit-inline</t></is></c></row></sheetData></worksheet>"#;
+    const SHEET2: &str = r#"<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1"><f>hit-formula</f><v>1</v></c><c r="C1" t="str"><v>hit-str</v></c></row></sheetData></worksheet>"#;
+
+    fn run(limit: usize) -> (Vec<(String, String, String)>, Vec<String>) {
+        run_with_sheet1(limit, SHEET1)
+    }
+
+    fn run_with_sheet1(limit: usize, sheet1: &str) -> (Vec<(String, String, String)>, Vec<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.xlsx");
+        let mut zip = ZipWriter::new(std::fs::File::create(&path).unwrap());
+        for (name, body) in [
+            ("xl/workbook.xml", WORKBOOK),
+            ("xl/_rels/workbook.xml.rels", RELS),
+            ("xl/sharedStrings.xml", SHARED),
+            ("xl/worksheets/sheet1.xml", sheet1),
+            ("xl/worksheets/sheet2.xml", SHEET2),
+        ] {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        let criteria = SearchCriteria {
+            include_formulas: true,
+            ..Default::default()
+        };
+        let pattern = Regex::new("hit-").unwrap();
+        let (results, warnings) =
+            search_xlsx_with_shared_hit_limit(&path, &criteria, &pattern, limit).unwrap();
+        let hits = results
+            .into_iter()
+            .map(|r| (r.sheet_or_section, r.location, r.full_value))
+            .collect();
+        (hits, warnings)
+    }
+
+    fn hit(sheet: &str, cell: &str, value: &str) -> (String, String, String) {
+        (sheet.to_string(), cell.to_string(), value.to_string())
+    }
+
+    #[test]
+    fn shared_hits_over_the_limit_are_omitted_with_one_warning() {
+        // 25 バイトでは 2 件まで。3 件目以降は、別のシートの分も省く
+        let (hits, warnings) = run(25);
+        assert_eq!(
+            hits,
+            vec![
+                hit("S1", "A1", "hit-shared"),
+                hit("S1", "B1", "hit-shared"),
+                hit("S1", "D1", "hit-inline"),
+                hit("S2", "C1", "hit-str"),
+                hit("S2", "B1", "hit-formula"),
+            ]
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(
+            warnings[0].matches("上限（256MB）を超えた").count(),
+            1,
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn budget_stays_exhausted_after_the_first_overflow() {
+        // 超えた後は、残りに収まる短い文字列も加えない（警告の「以降のセル」と合わせる）
+        let mut budget = SharedHitBudget {
+            remaining: 10,
+            exhausted: false,
+        };
+        assert!(budget.take(8));
+        assert!(!budget.take(5));
+        assert!(!budget.take(1));
+    }
+
+    #[test]
+    fn limit_warning_is_not_overwritten_by_truncation_warning() {
+        let cut = SHEET1.trim_end_matches("</sheetData></worksheet>");
+        let (_, warnings) = run_with_sheet1(25, cut);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("上限（256MB）を超えた")
+                && warnings[0].contains("XML が途中で壊れています"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn shared_hits_up_to_the_limit_are_all_kept_without_warning() {
+        let (hits, warnings) = run(40);
+        assert_eq!(hits.len(), 7, "{hits:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 }
 

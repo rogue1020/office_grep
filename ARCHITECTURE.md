@@ -1325,6 +1325,13 @@ ODF 3パーサー共通の「trim → `highlight_match` → `results.push`」ヘ
 **残る限界**: (1) 判定は各図形自身の `hidden` 属性だけで、非表示にしたグループの中の図形は、図形自身に `hidden` が付いていなければ除外されない。(2) docx の `w:del`（変更履歴で削除）内の `docPr` は除外しない。(3) 実ファイルでの再現は未確認。`tests/fixtures/GIF/` の Office ファイルには、Fallback 内の名前付き図形も `hidden="1"` の図形も無く、テストは合成 XML による。
 **回帰テスト**: `xml_util.rs` の `collect_shape_attr_values_*`、`xlsx.rs`・`docx.rs`・`pptx.rs` の `truncation_tests` 内 `shape_name_and_alt_text_in_fallback_are_not_duplicated`・`hidden_shape_is_excluded_only_when_exclude_hidden_is_set`。
 
+#### DP-XML-12: **ファイルに書かれた個数や要素の繰り返しで、出力を入力より桁違いに大きくさせない**（`xml_util.rs::WmlRunState`・`DmlRunState` / `odf/mod.rs::push_spaces`）
+
+**結論**: (1) 終了タグで文字列を確定する処理は、対応する開始タグを受け付けたとき（`in_t` などのフラグが立っているとき）だけ行い、バッファは複製せずに取り出して空にする。(2) ODF の `<text:s text:c="N"/>` は、1 要素あたり `MAX_SPACES_PER_ELEMENT`（100 個）で切り詰める。
+**壊れ方**: 展開サイズの上限（S-2）は入力の大きさしか抑えない。(1) 以前は `</t>` のたびにバッファの複製を返していたので、段落の外に `<t></t>` を並べると、直前の長い文字列がその数だけ追加された。(2) 以前は `text:c` の値をそのまま使っていたので、1KB 未満の .odt でメモリの確保に失敗した。確保の失敗はプロセスの異常終了になり、ファイルごとのスレッド分離やタイムアウトでは止められない。
+**トレードオフ**: ODF で 100 個を超える空白を 1 要素で表している箇所は、100 個として照合・表示する。上限を 100 個にしたのは、要素は接頭辞を省いても（`<s c="100"/>`）12 バイト要り、`content.xml` の上限 50MB いっぱいに並べても展開後が約 440MB に収まるため（計算値）。
+**回帰テスト**: `xml_util.rs` の `*_run_state_ignores_end_tag_without_accepted_start`、`docx.rs`・`pptx.rs`・`xlsx_xml.rs` の `stray_*`・`nested_*`、`odf/` の `push_spaces_follows_text_c_up_to_limit`・`*_text_s_count_is_capped*`。
+
 ### Excel 固有
 
 #### DP-XLSX-1: **`CellContext`（excel/xlsx_xml.rs）はセル単位のスキップ判定を集約する構造体**
@@ -1380,6 +1387,15 @@ sharedStrings が `</si>` で run を連結するのと粒度を揃えないと�
 **トレードオフ**: ピボットキャッシュは基本的に元ワークシートのセル値の複製であり、対応済みの「ワークシート上のセルの検索」と重複ヒットになる可能性が高い（再検討条件は `docs/KNOWN_LIMITATIONS.md`「xlsx の `pivotCache`（ピボットテーブルのキャッシュデータ）は未対応」参照）。
 
 手元の実 fixture（`tests/fixtures/GIF/` の xlsx 5件）には `xl/pivotCache/` が1件も存在せず、実データなしに設計すると憶測実装になるため見送っていた。2026-09-14 に LibreOffice core の qa fixture（`tests/fixtures/external_corpus/libreoffice/sc_PivotTable_CachedDefinitionAndDataInSync.xlsx`。出典・ライセンス・取得方法は `docs/TESTING.md`「外部OSS実ファイル fixture（external_corpus/）」参照）で実ファイルを確保し、中身を確認した。その結果、`cacheSource` は `worksheetSource ref="A1:K5" sheet="Sheet1"` を指しており、`cacheField` のフィールド名（`"A"`〜`"K"`）は由来ワークシートの見出しセルと同一だった。`pivotCacheRecords1.xml` の各レコードは、11フィールド中10個が直接の数値（`<n v="..."/>`）である。残る1個も `<x v="0"/>`/`<x v="1"/>` という形で `cacheField name="K"` の `sharedItems`（`<n v="1"/><n v="2"/>`、これも数値）へのインデックス参照にすぎない。いずれの経路でも文字列は登場しない。この実データ確認（2026-09-14）をもって、対応見送りを判断した。
+
+#### DP-XLSX-8: **共有文字列はセルの間で共有し、ヒットで作る複製には合計の上限を設ける**（`excel/xlsx_xml.rs::SheetCell` / `excel/xlsx.rs::SharedHitBudget`）
+
+**結論**: 共有文字列テーブルと `SheetCell.text` は `Rc<str>` で本文を共有し、照合も借用で行う（`date_text::cell_texts` は `Cow` を返す）。本文を複製するのはヒットしたセルの `full_value` を作るときだけで、共有文字列のセルの分は 1 ファイルの合計を `MAX_SHARED_HIT_BYTES`（256MB）までにする。
+**壊れ方**: 以前はセルごとに複製し、シート全体の分をためてから照合していた。S-2 はパートごとの大きさしか抑えないので、約 49MB の共有文字列 1 つを多数のセルから参照すると「セル数 × 文字列長」のメモリを使った。
+**上限を超えたとき**: それ以降の共有文字列のセルは、短いものも含めて結果に加えず、`PartFailures` で 1 回だけ警告する。共有文字列でないセルや、数式・コメントなどの検索は続ける（文字列がシートの XML に直接書かれているので、シート 1 枚の中では共有文字列のような増え方をしない）。
+**トレードオフ**: `full_value` も共有すれば上限は要らないが、`MatchResult` を使う GUI・CSV・後判定まで型の変更が及ぶので見送った。
+**残る限界**: (1) 照合の一時メモリと時間は抑えていない。長い共有文字列を多数のセルが参照すると、セルごとに文字列全体を照合する。`highlighted`（抜粋）の大きさも合計に数えない。(2) 上限の対象は、共有文字列のセルの `full_value` だけ。S-2 の上限はパートごとなので、それ以外の文字列の複製の合計は抑えない。
+**回帰テスト**: `xlsx.rs` の `shared_hit_limit_tests`、`xlsx_xml.rs` の `cells_referring_to_the_same_shared_string_share_one_allocation`。
 
 ### 結果テーブルの並べ替え・絞り込み
 

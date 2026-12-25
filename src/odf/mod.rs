@@ -125,6 +125,29 @@ pub(super) fn push_if_match(
     }
 }
 
+/// `<text:s>` 1 要素から展開する空白の上限。
+///
+/// `text:c` は任意の大きさを指定できるので、上限がないと数十バイトの要素で
+/// メモリを使い切れる（確保の失敗はプロセスの異常終了になる）。要素は
+/// 接頭辞を省いても（`<s c="100"/>`）12 バイト要るため、content.xml の上限 50MB（S-2）
+/// いっぱいに並べても、展開後は約 440MB に収まる。100 個を超える連続した空白の数を区別して
+/// 検索する用途は考えにくい。
+const MAX_SPACES_PER_ELEMENT: usize = 100;
+
+/// `<text:s text:c="N"/>` が表す空白を `buf` に追記する。
+/// `text:c` がない、または解釈できないときは 1 個とし、
+/// [`MAX_SPACES_PER_ELEMENT`] を超える指定はその値に切り詰める。
+pub(super) fn push_spaces(buf: &mut String, e: &BytesStart) {
+    let count = e
+        .attributes()
+        .flatten()
+        .find(|a| a.key.local_name().as_ref() == "c")
+        .and_then(|a| attr_str(&a.value).parse::<usize>().ok())
+        .unwrap_or(1)
+        .min(MAX_SPACES_PER_ELEMENT);
+    buf.extend(std::iter::repeat_n(' ', count));
+}
+
 /// 列インデックス（1始まり）を A1 記法のカラムラベルに変換する
 pub(super) fn col_to_label(col: usize) -> String {
     let mut n = col;
@@ -217,6 +240,37 @@ impl XmlParseHandler for StrikeStylesHandler<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `<text:s>` の属性部分を指定して、`push_spaces` が追記した文字列を返す
+    fn spaces(attrs: &str) -> String {
+        let xml = format!("<text:s{attrs}/>");
+        let mut reader = quick_xml::Reader::from_str(&xml);
+        let quick_xml::events::Event::Empty(e) = reader.read_event().unwrap() else {
+            panic!("空要素のはず: {xml}");
+        };
+        let mut buf = String::from("a");
+        push_spaces(&mut buf, &e);
+        buf
+    }
+
+    #[test]
+    fn push_spaces_follows_text_c_up_to_limit() {
+        for (attrs, expected) in [
+            ("", 1),
+            (" text:c=\"0\"", 0),
+            (" text:c=\"3\"", 3),
+            (" text:c=\"100\"", 100),
+            (" text:c=\"101\"", 100),
+            (" text:c=\"abc\"", 1),
+            (" text:c=\"-1\"", 1),
+        ] {
+            assert_eq!(
+                spaces(attrs),
+                format!("a{}", " ".repeat(expected)),
+                "属性: {attrs:?}"
+            );
+        }
+    }
 
     #[test]
     fn col_to_label_basic() {

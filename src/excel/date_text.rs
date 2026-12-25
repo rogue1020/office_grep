@@ -3,6 +3,8 @@
 //! 日付・時刻の書式が付いた数値セルは、格納値（シリアル値）ではなくこの候補で照合する
 //! （`ARCHITECTURE.md` DP-PARSER-14）。
 
+use std::borrow::Cow;
+
 /// シリアル値を照合用の文字列の候補にする。先頭が表示に使う書き方。
 ///
 /// 日付の範囲外の値（負の値・非有限の値・9999/12/31 より後）は `None`
@@ -57,14 +59,14 @@ pub fn date_texts(serial: f64, is_1904: bool) -> Option<Vec<String>> {
 /// 候補を順に照合し、最初にヒットした候補の `(ハイライト, 全文)` を返す。
 ///
 /// 全文には一致した書き方を出す（`2026年4月1日` で検索したら全文も `2026年4月1日`）。
-pub fn first_match(
-    texts: Vec<String>,
+pub fn first_match<T: AsRef<str>>(
+    texts: Vec<T>,
     pattern: &regex::Regex,
     ignore_width: bool,
-) -> Option<(String, String)> {
+) -> Option<(String, T)> {
     texts.into_iter().find_map(|t| {
         crate::matcher::highlight_match(
-            &t,
+            t.as_ref(),
             pattern,
             ignore_width,
             crate::matcher::MATCH_CONTEXT_CHARS,
@@ -74,19 +76,33 @@ pub fn first_match(
 }
 
 /// セルの照合候補。日付セルは [`date_texts`]、範囲外の日付と日付以外は格納値そのもの。
-pub fn cell_texts(stored: &str, is_date: bool, is_1904: bool) -> Vec<String> {
+///
+/// 格納値は複製せずに借用で返す（共有文字列は長くなりうるので、照合のたびに複製しない）。
+pub fn cell_texts(stored: &str, is_date: bool, is_1904: bool) -> Vec<Cow<'_, str>> {
     if is_date
         && let Ok(serial) = stored.trim().parse::<f64>()
         && let Some(texts) = date_texts(serial, is_1904)
     {
-        return texts;
+        return texts.into_iter().map(Cow::Owned).collect();
     }
-    vec![stored.to_string()]
+    vec![Cow::Borrowed(stored)]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cell_texts_borrows_the_stored_value_unless_it_is_a_date() {
+        for is_date in [false, true] {
+            // 日付の範囲外の値は、日付の書式でも格納値のまま照合する
+            let texts = cell_texts("-1", is_date, false);
+            assert!(
+                matches!(texts[..], [Cow::Borrowed("-1")]),
+                "is_date={is_date}: {texts:?}"
+            );
+        }
+    }
 
     #[test]
     fn date_only_serial_gives_slash_padded_and_kanji_forms() {

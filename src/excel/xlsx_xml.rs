@@ -2,6 +2,7 @@ use quick_xml::Reader;
 use quick_xml::XmlVersion;
 use quick_xml::events::{BytesEnd, BytesStart, Event};
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use crate::xml_util::{
     RunFilter, TextBuffer, Truncated, WmlRunState, XmlParseHandler, XmlTruncated,
@@ -356,7 +357,7 @@ fn skip_hf_color(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
 /// `parse_shared_strings` 用ハンドラー
 struct ParseSharedStringsHandler {
     filter: RunFilter,
-    strings: Vec<String>,
+    strings: Vec<Rc<str>>,
     in_si: bool,
     run: WmlRunState,
     current: String,
@@ -402,7 +403,8 @@ impl XmlParseHandler for ParseSharedStringsHandler {
     fn on_end(&mut self, e: &BytesEnd<'_>) {
         match e.local_name().as_ref() {
             "si" => {
-                self.strings.push(self.current.clone());
+                self.strings
+                    .push(Rc::from(std::mem::take(&mut self.current)));
                 self.in_si = false;
                 self.in_rph = false;
             }
@@ -410,9 +412,8 @@ impl XmlParseHandler for ParseSharedStringsHandler {
                 self.in_rph = false;
             }
             _ => {
-                // `WmlRunState::on_end` は `"t"` で `in_t` に関係なく Some を返すため、
-                // 呼んだうえで `in_rph` のときだけ結果を捨てる
-                // （`on_start` 側のゲートが将来緩んでも取りこぼさないため）
+                // `on_start` 側で `<rPh>` 配下の `<t>` は委譲していないが、そのゲートが
+                // 将来緩んでも本文に混ざらないよう、`in_rph` のときは結果を捨てる
                 let text = self.run.on_end(e);
                 if !self.in_rph
                     && let Some(t) = text
@@ -427,10 +428,15 @@ impl XmlParseHandler for ParseSharedStringsHandler {
 /// sharedStrings.xml を解析して文字列テーブルを返す
 /// skip_strikethrough=true のとき <strike/> を持つ run のテキストを除外する
 /// ふりがな（`<rPh>`）配下のテキストは除外する（理由: 上の解説ブロック）
+///
+/// 各文字列を `Rc<str>` で返すのは、参照するセル（[`SheetCell`]）の間で本文を共有するため。
+/// セルごとに複製すると、長い文字列を多数のセルが参照するブックで
+/// 「セル数 × 文字列長」のメモリを使う。
+#[allow(clippy::type_complexity)] // T を 2 回書く Result<T, Truncated<T>>。別名にすると cargo-mutants が戻り値を Result と認識できない（DP-XML-9）
 pub(crate) fn parse_shared_strings(
     xml: &str,
     skip_strikethrough: bool,
-) -> Result<Vec<String>, Truncated<Vec<String>>> {
+) -> Result<Vec<Rc<str>>, Truncated<Vec<Rc<str>>>> {
     let filter = RunFilter {
         skip_strikethrough,
         exclude_hidden: false,
@@ -665,7 +671,7 @@ impl<'a> CellContext<'a> {
 /// ただし `<rPh>`（ふりがな）配下の `<t>` は本文ではないので委譲しない
 /// （理由と実装上の注意: 上の「ふりがな（`<rPh>`）の扱い」）。
 struct ParseSheetCellsHandler<'a> {
-    shared_strings: &'a [String],
+    shared_strings: &'a [Rc<str>],
     ctx: CellContext<'a>,
     /// 日付・時刻の表示形式を持つ xf の番号（`parse_date_xf_indices`）
     date_xf_indices: &'a HashSet<u32>,
@@ -730,11 +736,11 @@ impl XmlParseHandler for ParseSheetCellsHandler<'_> {
     }
     fn on_end(&mut self, e: &BytesEnd<'_>) {
         match e.local_name().as_ref() {
-            "v" => {
+            "v" if self.in_v => {
                 self.in_v = false;
                 // セル値を確定: 型に応じて共有文字列解決または直接利用
                 if !self.ctx.should_skip_cell() {
-                    let text = if self.ctx.cell_type == "s" {
+                    let text: Rc<str> = if self.ctx.cell_type == "s" {
                         // 共有文字列インデックス
                         self.value_buf
                             .trim()
@@ -751,10 +757,10 @@ impl XmlParseHandler for ParseSheetCellsHandler<'_> {
                         || self.ctx.cell_type == "n"
                         || self.ctx.cell_type.is_empty()
                     {
-                        self.value_buf.clone()
+                        Rc::from(std::mem::take(&mut self.value_buf))
                     } else {
                         // 真偽値（b）・エラー（e）・ISO 日付（d）はスキップ
-                        String::new()
+                        Rc::default()
                     };
                     if !text.is_empty() {
                         let is_number = self.ctx.cell_type == "n" || self.ctx.cell_type.is_empty();
@@ -783,7 +789,7 @@ impl XmlParseHandler for ParseSheetCellsHandler<'_> {
                     self.results.push(SheetCell {
                         cell_ref: self.ctx.cell_ref.clone(),
                         cell_type: self.ctx.cell_type.clone(),
-                        text: self.is_buf.clone(),
+                        text: Rc::from(std::mem::take(&mut self.is_buf)),
                         is_date: false,
                     });
                 }
@@ -791,10 +797,9 @@ impl XmlParseHandler for ParseSheetCellsHandler<'_> {
             "rPh" => {
                 self.in_rph = false;
             }
-            // `WmlRunState::on_end` は `"t"` で `in_t` に関係なく Some を返すため、
-            // セル外・ふりがな配下の `</t>` を拾わないよう `in_c` / `in_rph` で門を閉じる
-            // （`on_start` 側のゲートが将来緩んでも取りこぼさないよう、
-            //   `on_end` は呼んだうえで結果を捨てる）
+            // `on_start` 側でセル外・ふりがな配下の `<t>` は委譲していないが、そのゲートが
+            // 将来緩んでも本文に混ざらないよう、`in_c` / `in_rph` でも確認する
+            // （状態を進めるため、`on_end` は呼んだうえで結果を捨てる）
             _ => {
                 let text = self.run.on_end(e);
                 if self.in_c
@@ -818,10 +823,11 @@ fn parse_sheet_cells(
     strike_xf_indices: &HashSet<u32>,
     skip_strikethrough: bool,
 ) -> Vec<(String, String, String)> {
+    let shared_strings: Vec<Rc<str>> = shared_strings.iter().map(|s| Rc::from(&**s)).collect();
     // returns vec of (cell_ref, cell_type, text_value)。日付の判定は行わない
     parse_sheet_cells_with_dates(
         xml,
-        shared_strings,
+        &shared_strings,
         exclude_hidden,
         strike_xf_indices,
         skip_strikethrough,
@@ -829,7 +835,7 @@ fn parse_sheet_cells(
     )
     .unwrap()
     .into_iter()
-    .map(|c| (c.cell_ref, c.cell_type, c.text))
+    .map(|c| (c.cell_ref, c.cell_type, c.text.to_string()))
     .collect()
 }
 
@@ -838,8 +844,9 @@ fn parse_sheet_cells(
 pub struct SheetCell {
     pub cell_ref: String,
     pub cell_type: String,
-    /// 格納値（数値セルはシリアル値などの格納値のまま）
-    pub text: String,
+    /// 格納値（数値セルはシリアル値などの格納値のまま）。
+    /// 共有文字列のセル（`cell_type == "s"`）は、共有文字列テーブルと本文を共有する
+    pub text: Rc<str>,
     /// 日付・時刻の表示形式を持つ数値セルか（呼び出し側が `date_text::date_texts` で照合文字列にする）
     pub is_date: bool,
 }
@@ -856,7 +863,7 @@ pub struct SheetCell {
 /// bare bool を受けて内部で `RunFilter` を組むのは `parse_shared_strings` と同じ形。
 pub(crate) fn parse_sheet_cells_with_dates(
     xml: &str,
-    shared_strings: &[String],
+    shared_strings: &[Rc<str>],
     exclude_hidden: bool,
     strike_xf_indices: &HashSet<u32>,
     skip_strikethrough: bool,
@@ -954,8 +961,9 @@ impl XmlParseHandler for ParseCellFormulasHandler<'_> {
                 self.in_f = false;
             }
             "c" if !self.formula_buf.is_empty() && !self.ctx.should_skip_cell() => {
-                self.results
-                    .push((self.ctx.cell_ref.clone(), self.formula_buf.clone()));
+                // `<c>` が入れ子でも同じ数式を繰り返し追加しないよう、取り出して空にする
+                let formula = std::mem::take(&mut self.formula_buf);
+                self.results.push((self.ctx.cell_ref.clone(), formula));
             }
             _ => {}
         }
@@ -1045,9 +1053,11 @@ impl XmlParseHandler for ParseConditionalFormatsHandler {
             "cfRule" => {
                 self.in_cf_rule = false;
                 self.in_formula = false;
-                if !self.formula_parts.is_empty() {
-                    let combined = self.formula_parts.join(", ");
-                    self.results.push((self.current_sqref.clone(), combined));
+                // 受け付けていない `</cfRule>` で同じ数式を追加しないよう、取り出して空にする
+                let parts = std::mem::take(&mut self.formula_parts);
+                if !parts.is_empty() {
+                    self.results
+                        .push((self.current_sqref.clone(), parts.join(", ")));
                 }
             }
             "conditionalFormatting" => {
@@ -1128,15 +1138,16 @@ impl XmlParseHandler for ParseCommentsXmlHandler {
     }
     fn on_end(&mut self, e: &BytesEnd<'_>) {
         match e.local_name().as_ref() {
-            "t" if self.in_comment => {
+            "t" if self.in_t => {
                 self.in_t = false;
                 if !self.text_buf.is_empty() {
-                    self.comment_texts.push(self.text_buf.clone());
+                    self.comment_texts.push(std::mem::take(&mut self.text_buf));
                 }
             }
             "comment" => {
                 self.in_comment = false;
-                let combined = self.comment_texts.join("");
+                // `<comment>` が入れ子でも同じ文字列を繰り返し追加しないよう、取り出して空にする
+                let combined = std::mem::take(&mut self.comment_texts).concat();
                 if !combined.is_empty() {
                     self.results.push((self.current_ref.clone(), combined));
                 }
@@ -1458,9 +1469,10 @@ impl XmlParseHandler for ParseDataValidationsHandler {
             "dataValidation" => {
                 self.in_dv = false;
                 self.in_formula = false;
-                if !self.formula_parts.is_empty() {
-                    let combined = self.formula_parts.join(", ");
-                    self.results.push((self.current_sqref.clone(), combined));
+                let parts = std::mem::take(&mut self.formula_parts);
+                if !parts.is_empty() {
+                    self.results
+                        .push((self.current_sqref.clone(), parts.join(", ")));
                 }
             }
             _ => {}
@@ -1509,6 +1521,123 @@ mod tests {
     // ─── col_str_to_num ─────────────────────────────────────
 
     #[test]
+    fn cells_referring_to_the_same_shared_string_share_one_allocation() {
+        let shared = parse_shared_strings("<sst><si><t>long</t></si></sst>", false).unwrap();
+        let xml = r#"<worksheet><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>0</v></c></row></worksheet>"#;
+        let cells = parse_sheet_cells_with_dates(
+            xml,
+            &shared,
+            false,
+            &HashSet::new(),
+            false,
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(cells.len(), 2);
+        for cell in &cells {
+            assert!(Rc::ptr_eq(&cell.text, &shared[0]), "{cell:?}");
+        }
+    }
+
+    // 以下は、終了タグが重なったり余ったりしても、同じ文字列が繰り返し追加されないことを
+    // 固定する
+
+    #[test]
+    fn stray_end_tags_do_not_fill_shared_string_buffer() {
+        let mut handler = ParseSharedStringsHandler {
+            filter: RunFilter::default(),
+            strings: Vec::new(),
+            in_si: false,
+            run: WmlRunState::default(),
+            current: String::new(),
+            in_rph: false,
+        };
+        let xml = "<sst><si><t>X</t></si><t></t><t></t></sst>";
+        run_xml_loop(xml, &mut handler).unwrap();
+        assert_eq!(handler.strings.len(), 1);
+        assert_eq!(handler.current, "");
+    }
+
+    #[test]
+    fn stray_end_tags_do_not_repeat_text_in_nested_shared_string() {
+        let xml = "<sst><si><si><t>X</t></si><t></t><t></t></si></sst>";
+        let strings = parse_shared_strings(xml, false).unwrap();
+        let strings: Vec<&str> = strings.iter().map(|s| &**s).collect();
+        assert_eq!(strings, vec!["X", ""]);
+    }
+
+    #[test]
+    fn nested_text_end_tags_do_not_repeat_comment_text() {
+        let xml = r#"<comments><comment ref="A1"><text><t><t><t>X</t></t></t></text></comment></comments>"#;
+        assert_eq!(
+            parse_comments_xml(xml).unwrap(),
+            vec![("A1".to_string(), "X".to_string())]
+        );
+    }
+
+    #[test]
+    fn nested_comment_end_tags_do_not_repeat_comment_text() {
+        let xml = r#"<comments><comment ref="A1"><comment ref="A1"><comment ref="A1"><text><t>X</t></text></comment></comment></comment></comments>"#;
+        assert_eq!(
+            parse_comments_xml(xml).unwrap(),
+            vec![("A1".to_string(), "X".to_string())]
+        );
+    }
+
+    #[test]
+    fn stray_cf_rule_end_tags_do_not_repeat_formula() {
+        let xml = r#"<worksheet><conditionalFormatting sqref="A1"><cfRule><formula>X</formula></cfRule></conditionalFormatting><cfRule></cfRule><cfRule></cfRule></worksheet>"#;
+        assert_eq!(
+            parse_conditional_formats(xml).unwrap(),
+            vec![("A1".to_string(), "X".to_string())]
+        );
+    }
+
+    #[test]
+    fn nested_data_validation_end_tags_do_not_repeat_formula() {
+        let xml = r#"<worksheet><dataValidation sqref="A1"><dataValidation sqref="A1"><formula1>X</formula1></dataValidation></dataValidation></worksheet>"#;
+        assert_eq!(
+            parse_data_validations(xml).unwrap(),
+            vec![("A1".to_string(), "X".to_string())]
+        );
+    }
+
+    #[test]
+    fn nested_cell_end_tags_do_not_repeat_cell_formula() {
+        let xml = r#"<worksheet><row r="1"><c r="A1"><c r="A1"><f>X</f></c></c></row></worksheet>"#;
+        assert_eq!(
+            parse_cell_formulas(xml, false, &HashSet::new()).unwrap(),
+            vec![("A1".to_string(), "X".to_string())]
+        );
+    }
+
+    #[test]
+    fn nested_cell_end_tags_do_not_repeat_cell_value() {
+        for xml in [
+            r#"<worksheet><row r="1"><c r="A1" t="inlineStr"><c r="A1" t="inlineStr"><is><t>X</t></is></c></c></row></worksheet>"#,
+            r#"<worksheet><row r="1"><c r="A1" t="str"><v><v><v>X</v></v></v></c></row></worksheet>"#,
+        ] {
+            let cells = parse_sheet_cells(xml, &[], false, &HashSet::new(), false);
+            assert_eq!(cells.len(), 1, "{xml}: {cells:?}");
+        }
+    }
+
+    #[test]
+    fn nested_value_end_tags_do_not_repeat_shared_string_cell() {
+        let xml = r#"<worksheet><row r="1"><c r="A1" t="s"><v><v>0</v></v></c></row></worksheet>"#;
+        let cells = parse_sheet_cells(xml, &["X".to_string()], false, &HashSet::new(), false);
+        assert_eq!(cells.len(), 1, "{cells:?}");
+    }
+
+    #[test]
+    fn inline_string_text_after_phonetic_run_is_kept() {
+        let xml = r#"<worksheet><row r="1"><c r="A1" t="inlineStr"><is><rPh><t>ヨミ</t></rPh><r><t>本文</t></r></is></c></row></worksheet>"#;
+        let cells = parse_sheet_cells(xml, &[], false, &HashSet::new(), false);
+        assert_eq!(cells.len(), 1, "{cells:?}");
+        assert_eq!(cells[0].2, "本文");
+    }
+
+    #[test]
     fn col_str_to_num_single_letter() {
         assert_eq!(col_str_to_num("A1"), 1);
         assert_eq!(col_str_to_num("B5"), 2);
@@ -1538,8 +1667,8 @@ mod tests {
         </sst>"#;
         let ss = parse_shared_strings(xml, false).unwrap();
         assert_eq!(ss.len(), 2);
-        assert_eq!(ss[0], "Hello");
-        assert_eq!(ss[1], "World");
+        assert_eq!(&*ss[0], "Hello");
+        assert_eq!(&*ss[1], "World");
     }
 
     #[test]
@@ -1553,7 +1682,7 @@ mod tests {
         </sst>"#;
         let ss = parse_shared_strings(xml, false).unwrap();
         assert_eq!(ss.len(), 1);
-        assert_eq!(ss[0], "AaaBbb");
+        assert_eq!(&*ss[0], "AaaBbb");
     }
 
     #[test]
@@ -1567,7 +1696,7 @@ mod tests {
         </sst>"#;
         let ss = parse_shared_strings(xml, true).unwrap();
         assert_eq!(ss.len(), 1);
-        assert_eq!(ss[0], "visible");
+        assert_eq!(&*ss[0], "visible");
     }
 
     #[test]
@@ -1580,7 +1709,7 @@ mod tests {
         </sst>"#;
         let ss = parse_shared_strings(xml, true).unwrap();
         assert_eq!(ss.len(), 1);
-        assert_eq!(ss[0], "kept");
+        assert_eq!(&*ss[0], "kept");
     }
 
     // ─── ふりがな（<rPh>）の除外 ────────────────────────────
@@ -1602,7 +1731,7 @@ mod tests {
         </sst>"#;
         let ss = parse_shared_strings(xml, false).unwrap();
         assert_eq!(
-            ss,
+            ss.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
             vec!["経費".to_string()],
             "ふりがなが本文に連結されている"
         );
@@ -1622,7 +1751,7 @@ mod tests {
         </sst>"#;
         let ss = parse_shared_strings(xml, false).unwrap();
         assert_eq!(
-            ss,
+            ss.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
             vec!["経費精算".to_string()],
             "run は連結し、ふりがなだけを落とすこと"
         );
@@ -1647,7 +1776,7 @@ mod tests {
         </sst>"#;
         let ss = parse_shared_strings(xml, false).unwrap();
         assert_eq!(
-            ss,
+            ss.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
             vec!["経費".to_string(), "合計".to_string()],
             "空の <rPh/> の後でテキストが落ちている"
         );

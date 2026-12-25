@@ -235,18 +235,12 @@ impl XmlParseHandler for OdsXmlHandler<'_> {
                 self.col_counter += repeated;
             }
             "s" if (self.outer_p_depth > 0 || self.inner_p_depth > 0) && self.strike_depth == 0 => {
-                let count = e
-                    .attributes()
-                    .flatten()
-                    .find(|a| a.key.local_name().as_ref() == "c")
-                    .and_then(|a| attr_str(&a.value).parse::<usize>().ok())
-                    .unwrap_or(1);
                 let target = if self.annotation_depth > 0 {
                     &mut self.inner_buf
                 } else {
                     &mut self.outer_buf
                 };
-                target.extend(std::iter::repeat_n(' ', count));
+                super::push_spaces(target, e);
             }
             "tab"
                 if (self.outer_p_depth > 0 || self.inner_p_depth > 0) && self.strike_depth == 0 =>
@@ -397,6 +391,33 @@ mod tests {
     </office:spreadsheet>
   </office:body>
 </office:document-content>"#;
+
+    #[test]
+    fn ods_text_s_count_is_capped_in_cell_and_comment() {
+        let xml = r#"<office:document-content xmlns:office="o" xmlns:table="tb" xmlns:text="t"><office:body><office:spreadsheet><table:table table:name="S"><table:table-row><table:table-cell><text:p>head<text:s text:c="150"/>tail</text:p><office:annotation><text:p>note<text:s text:c="150"/>end</text:p></office:annotation></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"#;
+        let pattern = build_pattern("head|note", true, false, false).unwrap();
+        let results = parse_ods_xml(xml, &make_criteria(), &pattern, &Default::default()).unwrap();
+        let values: Vec<&str> = results.iter().map(|r| r.full_value.as_str()).collect();
+        let cell = format!("head{}tail", " ".repeat(100));
+        let comment = format!("note{}end", " ".repeat(100));
+        assert_eq!(values.len(), 2, "{values:?}");
+        assert!(values.contains(&cell.as_str()), "セル本文: {values:?}");
+        assert!(values.contains(&comment.as_str()), "コメント: {values:?}");
+    }
+
+    #[test]
+    fn ods_text_s_in_struck_span_is_skipped() {
+        let xml = r#"<office:document-content xmlns:office="o" xmlns:table="tb" xmlns:text="t"><office:body><office:spreadsheet><table:table table:name="S"><table:table-row><table:table-cell><text:p>head<text:span text:style-name="T1">x<text:s text:c="3"/></text:span>tail</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"#;
+        let criteria = SearchCriteria {
+            skip_strikethrough: true,
+            ..make_criteria()
+        };
+        let strike_styles = std::collections::HashSet::from(["T1".to_string()]);
+        let pattern = build_pattern("head", true, false, false).unwrap();
+        let results = parse_ods_xml(xml, &criteria, &pattern, &strike_styles).unwrap();
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert_eq!(results[0].full_value, "headtail");
+    }
 
     #[test]
     fn ods_cell_matched() {
