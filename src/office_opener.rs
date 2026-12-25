@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::shell_open::open_path;
+
 /// 指定パスが Excel または PowerPoint ファイルかどうかを判定する
 pub fn is_office_file(path: &Path) -> bool {
     matches!(
@@ -14,6 +16,7 @@ pub fn is_office_file(path: &Path) -> bool {
 }
 
 /// Office 実行ファイルのパスをキャッシュし、ファイルを適切に開くヘルパー
+#[derive(Clone)]
 pub struct OfficeOpener {
     excel_path: Option<PathBuf>,
     powerpnt_path: Option<PathBuf>,
@@ -28,9 +31,10 @@ impl OfficeOpener {
         }
     }
 
-    /// ファイルを開く。Excel/PowerPoint は別プロセス起動、それ以外は open::that。
+    /// ファイルを開く。Excel/PowerPoint は別プロセス起動、それ以外は `shell_open::open_path`。
     /// read_only=true: 読み取り専用、false: 編集可能
-    pub fn open(&self, path: &Path, read_only: bool) {
+    /// `Err` は利用者に見せる理由。戻らないことがあるので、UI スレッドからは呼ばない。
+    pub fn open(&self, path: &Path, read_only: bool) -> Result<(), String> {
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
@@ -41,9 +45,7 @@ impl OfficeOpener {
             "pptx" | "ppsx" | "pptm" => {
                 self.open_with_args(path, &self.powerpnt_path, false, read_only)
             }
-            _ => {
-                let _ = open::that(path);
-            }
+            _ => open_path(path),
         }
     }
 
@@ -55,7 +57,7 @@ impl OfficeOpener {
         exe_path: &Option<PathBuf>,
         use_new_instance: bool,
         read_only: bool,
-    ) {
+    ) -> Result<(), String> {
         if let Some(exe) = exe_path {
             let mut cmd = Command::new(exe);
             if use_new_instance {
@@ -65,10 +67,12 @@ impl OfficeOpener {
                 cmd.arg("/r");
             }
             cmd.arg(path);
-            let _ = cmd.spawn();
+            cmd.spawn()
+                .map(drop)
+                .map_err(|e| format!("Office を起動できませんでした（{e}）: {}", path.display()))
         } else {
             // Office が見つからない場合は OS デフォルトで開く
-            let _ = open::that(path);
+            open_path(path)
         }
     }
 }
@@ -143,6 +147,60 @@ mod tests {
     #[test]
     fn office_opener_new_does_not_panic() {
         let _opener = OfficeOpener::new();
+    }
+
+    /// Office が見つからない状態の `OfficeOpener`。
+    fn opener_without_office() -> OfficeOpener {
+        OfficeOpener {
+            excel_path: None,
+            powerpnt_path: None,
+        }
+    }
+
+    // 以下の 4 件は存在しないパスだけを渡すので、何も起動しない。
+    #[test]
+    fn office_launch_failure_returns_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let opener = OfficeOpener {
+            excel_path: Some(dir.path().join("missing-excel.exe")),
+            powerpnt_path: None,
+        };
+        let message = opener
+            .open(&dir.path().join("book.xlsx"), true)
+            .unwrap_err();
+        assert!(message.contains("book.xlsx"), "{message}");
+    }
+
+    #[test]
+    fn powerpoint_files_are_opened_with_powerpnt() {
+        let dir = tempfile::tempdir().unwrap();
+        let opener = OfficeOpener {
+            excel_path: None,
+            powerpnt_path: Some(dir.path().join("missing-powerpnt.exe")),
+        };
+        let message = opener
+            .open(&dir.path().join("deck.pptx"), true)
+            .unwrap_err();
+        assert!(
+            message.contains("Office を起動できませんでした"),
+            "{message}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn non_office_open_failure_returns_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = opener_without_office().open(&dir.path().join("missing.txt"), true);
+        assert!(result.unwrap_err().contains("missing.txt"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fallback_without_office_returns_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let result = opener_without_office().open(&dir.path().join("missing.xlsx"), true);
+        assert!(result.unwrap_err().contains("missing.xlsx"));
     }
 
     #[test]

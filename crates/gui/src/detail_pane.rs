@@ -155,7 +155,7 @@ fn buttons(ui: &mut Ui, state: &mut AppState, r: &MatchResult) {
     if button(ui, DETAIL_OPEN_FOLDER).clicked()
         && let Some(dir) = Path::new(&r.file_path).parent()
     {
-        (state.open_path)(dir);
+        state.launch_path(dir);
     }
     if button(ui, DETAIL_COPY_LOCATION).clicked() {
         let copy = location_copy_text(r);

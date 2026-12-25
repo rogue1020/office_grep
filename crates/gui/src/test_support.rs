@@ -219,8 +219,8 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// `AppState::open_path` に差し込む記録用の関数（`open::that` を呼ばずにパスだけ残す）。
-pub fn record_open(p: &std::path::Path) {
+/// `AppState::open_path` に差し込む記録用の関数（何も開かずにパスだけ残す）。
+pub fn record_open(p: &std::path::Path, _sender: crate::app::CsvSender) {
     OPENED.with(|v| v.borrow_mut().push(p.to_path_buf()));
 }
 
@@ -240,6 +240,7 @@ pub fn record_office_open(
     _opener: &office_grep::office_opener::OfficeOpener,
     p: &std::path::Path,
     read_only: bool,
+    _sender: crate::app::CsvSender,
 ) {
     OFFICE_OPENED.with(|v| v.borrow_mut().push((p.to_path_buf(), read_only)));
 }

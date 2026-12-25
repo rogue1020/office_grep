@@ -223,7 +223,7 @@ egui_kittest でウィンドウのレイアウト回帰とウィジェットの 
 - `click_at` / `double_click_at` / `double_click_button_at`: 要素の外側の位置や、右ダブルクリックなど
   kittest の Node にない操作。
 - `record_open` / `opened_paths` と `record_office_open` / `office_opens`: `AppState.open_path` /
-  `open_office` に差し込む記録用の関数。実際に `open` や Excel を起動せず、渡された引数だけを検証する。
+  `open_office` に差し込む記録用の関数。実際にアプリや Excel を起動せず、渡された引数だけを検証する。
 - `copied_text`: 直近フレームでコピーされた文字列。
 
 ウィンドウサイズを変えられることがこの種のテストの要で、「低いウィンドウでボタン行が
@@ -537,7 +537,7 @@ curl -fsSL -o "$DEST/libreoffice/sc_TableEmptyHeaders.xlsx" "$LO_BASE/sc/qa/unit
   | S-2 / S-11 / S-12 / S-13 | `security.rs` |
   | S-9 | `security.rs`、`app_logic.rs`（ミューテーション検査用の lib テスト） |
   | S-10 | `app.rs`（`crates/gui/src/`内） |
-  | S-15 | `app_logic.rs`（判定）、`results_view.rs`（`crates/gui/src/`内。開き方） |
+  | S-15 | `app_logic.rs`（判定）、`shell_open.rs`（`src/`内。PIDL と開く前の検査）、`results_view.rs`（`crates/gui/src/`内。開き方） |
   | S-16 | `odf/mod.rs`・`odt.rs`・`ods.rs`・`odp.rs`（`src/`内） |
   | S-17 | `excel/xlsx.rs`（`src/`内の `shared_hit_limit_tests`） |
 

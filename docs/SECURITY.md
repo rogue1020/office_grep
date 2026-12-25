@@ -12,13 +12,13 @@
 | S-6 | `searcher.rs: files.retain()` | ファイルサイズ上限（OS メタデータで判定し、本体は読まない。上限超過の未知拡張子ファイルに限り、対象外の理由を決めるため先頭 512 バイトだけ読む: `ARCHITECTURE.md` DP-PARSER-12） |
 | S-7 | `searcher.rs: glob フィルタ` | パターン長 200文字上限（バイト数ではなく文字数で数える）、無効パターンはエラー通知して続行 |
 | S-8 | `office_opener.rs` | AV誤検知リスク: `process::Command` で excel.exe/POWERPNT.EXE を直接起動（シェル経由でない）+ HKLM レジストリ読み取り専用アクセス。`windows` クレートはコメントアウトで回避済み |
-| S-9 | `app.rs: start_search()` | UNC パス拒否: `\\server\share` および `//server/share` 形式を検索開始前に拒否。先頭 2 文字が `\` か `/` であれば、`\/server/share` のような区切りの混在も拒否する。NT 名前空間の接頭辞 `\??\` で始まるパス（`\??\UNC\server\share` など）も、UNC かどうかを解析せずに拒否する（SMB 認証によるNTLMハッシュ漏洩防止） |
+| S-9 | `app.rs: start_search()` / `shell_open.rs: checked_path()` | UNC パス拒否: `\\server\share` および `//server/share` 形式を検索開始前に拒否。先頭 2 文字が `\` か `/` であれば、`\/server/share` のような区切りの混在も拒否する。NT 名前空間の接頭辞 `\??\` で始まるパス（`\??\UNC\server\share` など）も、UNC かどうかを解析せずに拒否する（SMB 認証によるNTLMハッシュ漏洩防止）。ファイル・フォルダを開くときも、ドライブ文字で始まらないパスは断る |
 | S-10 | `app.rs: apply_session()` | JSON ロード後に `max_search_threads` を CPU 数上限でクランプ（過大値による rayon プール枯渇防止） |
 | S-11 | `app_logic.rs: build_criteria()` | `max_file_size_mb` / `search_timeout_secs` のパース失敗時フォールバックを安全なデフォルト値（50MB / 60秒）に設定し、上限（10240MB / 86400秒）でクランプ（フェイルオープン防止） |
 | S-12 | `searcher.rs: S-7 チェック` | `exclude_folder_pattern` を S-7 の長さ上限チェック（200文字）に追加 |
 | S-13 | `searcher.rs: search_file()` | 未知拡張子のバイナリ判定を `fs::read`（全体読み込み）から先頭 512 バイトのみの `File::read` に変更（メモリ枯渇防止） |
 | S-14 | `searcher.rs: enumerate_target_files()` | 検索ルート配下のシンボリックリンク・ジャンクションを追跡しない（リンク先の UNC による S-9 迂回防止）。追跡しないリンクは対象外として通知。**例外**: 検索ルート自体がリンクの場合は追跡される（walkdir 既定 `follow_root_links(true)`）ため、UNC を指すリンクをルートに指定されると S-9 を迂回しうる。シンボリックリンク作成に特権が要るため未対処（`ARCHITECTURE.md` DP-PARSER-13） |
-| S-15 | `results_view.rs: open_file()` / `app_logic.rs: is_executable_file()` | 実行系ファイル（`.bat` `.cmd` `.ps1` `.vbs` `.js` `.exe` `.lnk` など）は、結果のダブルクリック・Enter・詳細ペインの「ファイルを開く」で OS の関連付けに渡さず、親フォルダを開く（他人から受け取ったフォルダの検索結果から意図せず実行される事故の防止）。末尾の `.` と空白は Windows が無視するため取り除いて判定する。実行系の拡張子の一覧は `app_logic.rs` の `EXECUTABLE_EXTENSIONS`（網羅的ではない。関連付け次第で実行されうる種類が増えたら追記する） |
+| S-15 | `results_view.rs: open_file()` / `app_logic.rs: is_executable_file()` / `shell_open.rs: open_path()` | 実行系ファイル（`.bat` `.cmd` `.ps1` `.vbs` `.js` `.exe` `.lnk` など）は、結果のダブルクリック・Enter・詳細ペインの「ファイルを開く」で OS の関連付けに渡さず、親フォルダを開く（他人から受け取ったフォルダの検索結果から意図せず実行される事故の防止）。末尾の `.` と空白は Windows が無視するため取り除いて判定する。実行系の拡張子の一覧は `app_logic.rs` の `EXECUTABLE_EXTENSIONS`（網羅的ではない。関連付け次第で実行されうる種類が増えたら追記する）。`README` やフォルダ `docs` を開くときに、隣の `README.bat` / `docs.bat` が代わりに起動しないよう、パスの文字列ではなく PIDL を渡して開く（`shell_open.rs`。`ARCHITECTURE.md` DP-UI-14） |
 | S-16 | `odf/mod.rs: push_spaces()` | ODF の空白要素 `<text:s text:c="N"/>` から展開する空白は、1 要素あたり 100 個まで（数十バイトの要素に巨大な個数を指定してメモリを使い切る攻撃への対策。`ARCHITECTURE.md` DP-XML-12） |
 | S-17 | `xlsx.rs: MAX_SHARED_HIT_BYTES` | xlsx の共有文字列を参照するセルのヒットは、文字列の合計が 1 ファイル 256MB まで。超えた分は結果から省き、スキップ一覧に理由を載せる（長い共有文字列 1 つを多数のセルから参照してメモリを使い切る攻撃への対策。`ARCHITECTURE.md` DP-XLSX-8） |
 

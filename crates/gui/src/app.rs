@@ -137,14 +137,19 @@ pub(crate) const EXCLUDE_HIDDEN_LABEL: &str = "非表示シート・スライド
 
 /// バックグラウンドスレッドから UI への通知型
 #[derive(Debug)]
-enum CsvResult {
+pub(crate) enum CsvResult {
     /// CSV保存成功 → トースト（緑）
     CsvSuccess(String),
     /// CSV保存エラー → トースト（赤・永続）
     CsvError(String),
     /// 条件保存の結果メッセージ → status_message
     SessionMsg(String),
+    /// ファイル・フォルダを開けなかった → トースト（赤・時間で消える）
+    OpenError(String),
 }
+
+/// 開く処理のスレッドが、失敗を UI に送るための送信側。
+pub(crate) type CsvSender = egui_inbox::UiInboxSender<CsvResult>;
 
 /// 「結果を保存」で書き出す値。保存ダイアログを別スレッドで開く前に複製する。
 struct SaveData {
@@ -282,9 +287,12 @@ fn advanced_value_error(form: &office_grep::session::FormState) -> Option<String
     None
 }
 
-/// 既定の「開く」処理（OS の関連付け）。失敗は無視する。
-fn default_open_path(p: &std::path::Path) {
-    let _ = open::that(p.as_os_str());
+/// 既定の「開く」処理（OS の関連付け）。
+fn default_open_path(p: &std::path::Path, sender: CsvSender) {
+    let p = p.to_path_buf();
+    spawn_open(std::thread::Builder::new(), sender, move || {
+        office_grep::shell_open::open_path(&p)
+    });
 }
 
 /// 既定の Office の開き方（`OfficeOpener::open`）。
@@ -292,8 +300,31 @@ fn default_open_office(
     opener: &office_grep::office_opener::OfficeOpener,
     p: &std::path::Path,
     read_only: bool,
+    sender: CsvSender,
 ) {
-    opener.open(p, read_only);
+    let (opener, p) = (opener.clone(), p.to_path_buf());
+    spawn_open(std::thread::Builder::new(), sender, move || {
+        opener.open(&p, read_only)
+    });
+}
+
+/// 開く処理を専用のスレッドで実行し、失敗は `sender` で UI に送る。
+/// 警告画面などで戻らないときに UI を止めないため。
+fn spawn_open(
+    builder: std::thread::Builder,
+    sender: CsvSender,
+    open: impl FnOnce() -> Result<(), String> + Send + 'static,
+) {
+    let report = sender.clone();
+    let spawned = builder.spawn(move || {
+        if let Err(message) = open() {
+            let _ = report.send(CsvResult::OpenError(message));
+        }
+    });
+    if let Err(e) = spawned {
+        let message = format!("開く処理を始められませんでした（{e}）");
+        let _ = sender.send(CsvResult::OpenError(message));
+    }
 }
 
 /// 入力エラーで警告色の枠を付ける欄。
@@ -385,9 +416,10 @@ pub struct AppState {
     /// `text_edit_focused()` だけでは、Enter が検索語欄と選択行の両方に効く）。
     pub(crate) text_edit_focused_at_frame_start: bool,
     /// ファイル・フォルダを開く処理（テストで差し替える）。
-    pub(crate) open_path: fn(&std::path::Path),
+    pub(crate) open_path: fn(&std::path::Path, CsvSender),
     /// Office ファイルを開く処理（テストで差し替える。引数は開く対象と read_only）。
-    pub(crate) open_office: fn(&office_grep::office_opener::OfficeOpener, &std::path::Path, bool),
+    pub(crate) open_office:
+        fn(&office_grep::office_opener::OfficeOpener, &std::path::Path, bool, CsvSender),
 
     // ─── ファイル保存通知 ───
     csv_inbox: egui_inbox::UiInbox<CsvResult>,
@@ -462,6 +494,21 @@ impl Default for AppState {
 }
 
 impl AppState {
+    /// ファイル・フォルダを開く。
+    pub(crate) fn launch_path(&self, path: &Path) {
+        (self.open_path)(path, self.csv_inbox.sender());
+    }
+
+    /// Office ファイルを開く。
+    pub(crate) fn launch_office(&self, path: &Path, read_only: bool) {
+        (self.open_office)(
+            &self.office_opener,
+            path,
+            read_only,
+            self.csv_inbox.sender(),
+        );
+    }
+
     /// バックグラウンドチャネルを受信して状態を更新する（update() の冒頭で呼ぶ）
     fn poll_receiver(&mut self, ui: &egui::Ui) {
         // 検索メッセージ処理を SearchController に委譲
@@ -498,7 +545,7 @@ impl AppState {
             self.show_timed_toast(ui.ctx(), egui_notify::Toast::info, &toast, 4);
         }
 
-        // CSV保存・条件保存の結果通知をUIに反映
+        // CSV保存・条件保存の結果と、開く処理の失敗をUIに反映
         let messages: Vec<CsvResult> = self.csv_inbox.read(ui).collect();
         for result in messages {
             match result {
@@ -510,6 +557,10 @@ impl AppState {
                 }
                 CsvResult::SessionMsg(msg) => {
                     self.search.status_message = msg;
+                }
+                // `show_error_toast` は表示中の保存エラーの通知を消すので使わない。
+                CsvResult::OpenError(msg) => {
+                    self.show_timed_toast(ui.ctx(), egui_notify::Toast::error, &msg, 8);
                 }
             }
         }
@@ -3032,6 +3083,104 @@ b: 0 件"
         };
         assert!(!uv(&fresh).is_empty());
         assert_eq!(uv(&drawn), uv(&fresh), "古いフォントアトラスを参照している");
+    }
+
+    fn send_open_error(h: &mut egui_kittest::Harness<'static, AppState>, msg: &str) {
+        let sender = h.state().csv_inbox.sender();
+        drop(sender.send(CsvResult::OpenError(msg.to_owned())));
+        h.run_steps(8);
+    }
+
+    /// 別スレッドから届く通知が出るまで、フレームを進める。
+    fn wait_for_toast(h: &mut egui_kittest::Harness<'static, AppState>) {
+        for _ in 0..1000 {
+            h.step();
+            if !h.state().toasts.is_empty() {
+                h.run_steps(8);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("通知が出ない");
+    }
+
+    #[test]
+    fn open_error_toast_keeps_the_save_error_toast() {
+        let mut h = app_harness(default_window(), AppState::default());
+        h.run();
+        send_save_error(&mut h, "⚠ 保存エラー: x");
+        send_open_error(&mut h, "開けませんでした: a");
+        drawn_toast_rect(&h, "⚠ 保存エラー: ");
+        drawn_toast_rect(&h, "開けませんでした: a");
+        assert_eq!(h.state().toasts.len(), 2);
+    }
+
+    #[test]
+    fn open_error_toasts_do_not_pile_up() {
+        let mut h = app_harness(default_window(), AppState::default());
+        h.run();
+        // 前の通知が時間切れで消える前に、続けて届ける。
+        for name in ["a", "b", "c"] {
+            let sender = h.state().csv_inbox.sender();
+            drop(sender.send(CsvResult::OpenError(format!("開けませんでした: {name}"))));
+            h.step();
+        }
+        h.run_steps(4);
+        assert_eq!(h.state().toasts.len(), 1);
+        drawn_toast_rect(&h, "開けませんでした: c");
+    }
+
+    // 以下の 2 件は実際の開く処理を通すが、存在しないパスなので何も起動しない。
+    #[test]
+    fn failing_to_open_a_path_shows_a_toast() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = app_harness(default_window(), AppState::default());
+        h.run();
+        h.state().launch_path(&dir.path().join("missing"));
+        wait_for_toast(&mut h);
+        drawn_toast_rect(&h, "開けませんでした");
+    }
+
+    #[test]
+    fn failing_to_open_via_office_opener_shows_a_toast() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = app_harness(default_window(), AppState::default());
+        h.run();
+        // Office の拡張子だと、入っている環境では Office が起動するので使わない。
+        h.state()
+            .launch_office(&dir.path().join("missing.txt"), true);
+        wait_for_toast(&mut h);
+        drawn_toast_rect(&h, "開けませんでした");
+    }
+
+    /// 開く処理が戻らなくても、呼び出した側は先に進む。
+    #[test]
+    fn opening_does_not_block_the_ui_thread() {
+        let mut h = app_harness(default_window(), AppState::default());
+        h.run();
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        spawn_open(
+            std::thread::Builder::new(),
+            h.state().csv_inbox.sender(),
+            move || match blocked.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(()) => Err("呼び出し元は先に戻った".to_owned()),
+                Err(_) => Err("呼び出し元が待たされた".to_owned()),
+            },
+        );
+        release.send(()).expect("開く処理のスレッドが終了している");
+        wait_for_toast(&mut h);
+        drawn_toast_rect(&h, "呼び出し元は先に戻った");
+    }
+
+    #[test]
+    fn failing_to_spawn_the_open_thread_shows_a_toast() {
+        let mut h = app_harness(default_window(), AppState::default());
+        h.run();
+        // 確保できない大きさのスタックを指定して、スレッドの生成を失敗させる。
+        let builder = std::thread::Builder::new().stack_size(1 << (usize::BITS - 2));
+        spawn_open(builder, h.state().csv_inbox.sender(), || Ok(()));
+        wait_for_toast(&mut h);
+        drawn_toast_rect(&h, "開く処理を始められませんでした");
     }
 
     /// 保存エラーの通知は自動で消えないので、「❌」で閉じられる必要がある。

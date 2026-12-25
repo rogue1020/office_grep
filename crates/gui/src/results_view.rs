@@ -156,7 +156,7 @@ fn handle_action_keys(ui: &Ui, state: &mut AppState) {
     if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::E))
         && let Some(dir) = Path::new(&path).parent()
     {
-        (state.open_path)(dir);
+        state.launch_path(dir);
     }
     let label_selected = ctx
         .plugin::<egui::text_selection::LabelSelectionState>()
@@ -942,7 +942,7 @@ fn folder_link(ui: &mut Ui, state: &AppState, file_path: &str, folder: &str, in_
     if activated(ui, &resp)
         && let Some(dir) = Path::new(file_path).parent()
     {
-        (state.open_path)(dir);
+        state.launch_path(dir);
     }
 }
 
@@ -991,14 +991,14 @@ pub(crate) fn open_file(state: &mut AppState, file_path: &str, read_only: bool, 
     }
     let p = Path::new(file_path);
     if office_grep::office_opener::is_office_file(p) {
-        (state.open_office)(&state.office_opener, p, read_only);
+        state.launch_office(p, read_only);
     } else if office_grep::app_logic::is_executable_file(p) {
         // S-15: 実行系のファイルは OS の関連付けで開くと実行されるため、親フォルダを開く。
         if let Some(dir) = p.parent() {
-            (state.open_path)(dir);
+            state.launch_path(dir);
         }
     } else {
-        (state.open_path)(p);
+        state.launch_path(p);
     }
 }
 
@@ -1325,6 +1325,36 @@ mod tests {
             crate::test_support::opened_paths(),
             vec![std::path::PathBuf::from("C:/tmp/note.txt")]
         );
+    }
+
+    /// 拡張子のないファイルと、拡張子に空白を含むように見える名前は、ファイル自体を開く。
+    #[test]
+    fn extensionless_or_spaced_extension_opens_the_file_itself() {
+        let mut state = state_with_hits(&[]);
+        state.open_path = crate::test_support::record_open;
+        crate::test_support::opened_paths();
+        for path in ["C:/tmp/README", "C:/tmp/議事録 1. 概要"] {
+            open_file(&mut state, path, true, &mut false);
+            assert_eq!(
+                crate::test_support::opened_paths(),
+                vec![std::path::PathBuf::from(path)]
+            );
+        }
+    }
+
+    #[test]
+    fn exe_sh_and_ps1_open_the_parent_folder() {
+        let mut state = state_with_hits(&[]);
+        state.open_path = crate::test_support::record_open;
+        crate::test_support::opened_paths();
+        for path in ["C:/tmp/a.exe", "C:/tmp/a.sh", "C:/tmp/a.ps1"] {
+            open_file(&mut state, path, true, &mut false);
+            assert_eq!(
+                crate::test_support::opened_paths(),
+                vec![std::path::PathBuf::from("C:/tmp")],
+                "{path}"
+            );
+        }
     }
 
     #[test]

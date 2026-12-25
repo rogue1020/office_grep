@@ -33,7 +33,6 @@ egui_inbox  = { workspace = true }
 egui_table  = { workspace = true }
 rfd         = { workspace = true }
 windows-sys = { workspace = true }
-open        = { workspace = true }
 chrono      = { workspace = true }
 
 [dev-dependencies]

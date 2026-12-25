@@ -140,7 +140,8 @@ main.rs
        │         ├─ powerpoint/ [pptx.rs, ppt.rs(stub)]
        │         ├─ pdf.rs
        │         └─ text.rs
-       ├─ office_opener.rs [OfficeOpener]
+       ├─ office_opener.rs [OfficeOpener → shell_open.rs]
+       ├─ shell_open.rs [open_path]
        └─ session.rs [FormState, save/load]
 ```
 
@@ -149,7 +150,7 @@ main.rs
 - クレート境界は gui の各モジュールと `app_logic.rs` / `search_controller.rs` の間に引かれている。
   依存は gui → core の一方向のみで、core から gui への参照は存在しない
 - gui のモジュールが core から使うのは `app_logic.rs`（egui 非依存の純粋関数・変換関数）/
-  `search_controller.rs` / `session.rs` / `office_opener.rs` / `result.rs`。チップの要約・場所ラベル・
+  `search_controller.rs` / `session.rs` / `office_opener.rs` / `shell_open.rs` / `result.rs`。チップの要約・場所ラベル・
   グループ行モデルなど「GUI に依存しない判定」は `app_logic.rs` に置き、画面側は描くだけにする（DP-UI-3）
 - パーサー群は `parser_registry::dispatch_with_warnings()` / `dispatch()` 経由で呼ばれる（`searcher.rs` はこれらを呼ぶだけ）
 - 新形式・新拡張子追加時の変更範囲は DP-PARSER-1 を参照
@@ -166,10 +167,9 @@ main.rs
 | egui-notify | トースト通知ウィジェット（検索完了・保存成功・保存エラー・コピー）。自前実装はアニメーション/スタッキング実装コストが高く、外部クレートに委ねる方が合理的（2026-07-23 検討・現状維持） |
 | egui_table | 仮想スクロールテーブル（rerun-io 製。結果テーブル・全件連続表示）。仮想スクロールの自作は高コストで代替クレートも実質デファクトのため代替なし（2026-07-23 検討・現状維持） |
 | rfd | ネイティブのファイル/フォルダ選択ダイアログと、起動失敗のメッセージ（DP-UI-13） |
-| windows-sys | 結果を保存するときの置き換え・削除の確認（`confirm_overwrite()`）。`rfd::MessageDialog` は既定のボタンを選べないため、`MessageBoxW` を `MB_DEFBUTTON2` 付きで直接呼ぶ。`rfd` と同じ系列の版に揃える |
+| windows-sys | 結果を保存するときの置き換え・削除の確認（`confirm_overwrite()`）。`rfd::MessageDialog` は既定のボタンを選べないため、`MessageBoxW` を `MB_DEFBUTTON2` 付きで直接呼ぶ。ファイル・フォルダを開く処理（`shell_open.rs`。DP-UI-14）でも使う。`rfd` と同じ系列の版に揃える |
 | walkdir | ディレクトリ再帰探索。並列版の `jwalk` を検討したが、crates.io の説明文が「`dua-core` を使うこと」に置き換わった事実上の非推奨クレートで、後継の `dua-core` も特定アプリ（dua CLI）専用の内部クレート（公開ドキュメントなし）のため不採用。`ignore`（ripgrep傘下、`WalkBuilder::build_parallel` で並列化可能）も検討した。ただし内部で walkdir 自体に依存しており「置き換え」にはならない。`crossbeam-deque`（rayon-core 経由）・`same-file`/`winapi-util`（walkdir 経由）は既にツリーに存在するため、実際の純増は `globset`（とその依存）のみに留まる。その効果もネットワーク共有等 I/O レイテンシが高い環境に限られ実測なしには見込めず、`enumerate_target_files`（`searcher.rs`）のコールバック方式への書き換えコストに見合わないため不採用（2026-09-14 検討） |
 | zip | ZIP展開（Office形式はすべてZIPベース） |
-| open | ファイル/URLを外部アプリで開く |
 | quick-xml | XLSX/DOCX/PPTX の XMLストリーム解析（属性値は `normalized_value`）。直接依存は `encoding` feature なし。0.42 で全 API が `&[u8]` から `&str` ベースへ移行したため、タグ名比較は `local_name().as_ref() == "tag"`（文字列リテラル）で書く。0.41 以前の `b"tag"` 形式は使わない。`fastxml`（DOM/XPath/XSD検証ライブラリ）・`anyxml`（SAX/StAX/DOM/XPathを備えるフル仕様準拠パーサー）への置き換えを検討したが、fastxml は内部で `quick-xml ^0.37` をラップしているだけで quick-xml 依存自体は解消されず（直接依存の0.42・間接依存の0.41に続く3世代目の quick-xml が増えるだけ）、anyxml は初版公開が2025年と日が浅い新興クレート（最新の0.15.0も2026-08-31公開。累計DL数が quick-xml の桁違いに少なく実績なし）かつ `anyxml-datetime`/`anyxml-base64` 等 office_grep の用途に不要な子クレート群を引き込むため、いずれも不採用。`libxml`（libxml2 への FFI バインディング）も検討したが、C言語実装のため `.cargo/config.toml` の `crt-static` によるセットアップ不要のシングルバイナリ配布方針と衝突し、ビルドに `vcpkg`/`bindgen`(Clang/LLVM) が新たに必要になる上、safe Rust で得ていたメモリ安全性の保証も弱まるため不採用（2026-09-14 検討） |
 | calamine | .xls (BIFF) 読み取り。0.40 を使う（`XlsOptions::max_cells` が要る）。0.39 未満は不可（RUSTSEC-2026-0628。壊れたファイルでのパニックと巨大な確保をまとめて直した版）。0.39 で CFB の処理が自前実装から `cfb` クレートに移り、鎖の循環はエラーになる。DIFAT は `lib.rs` の `open_internal` が既出のセクタを記録して重複を弾き、FAT は `internal/alloc.rs` の `validate` が同じセクタを 2 度指すエントリを弾く（`internal/chain.rs` は開始セクタへの戻りしか見ず、FAT の途中から輪に入る形は `validate` の検査に頼っている）。BIFF8 の Dimensions による `cells.reserve` も 8192 セルで頭打ちになった。残るのは、離れた位置のセルで配列を大きくする経路（利用者向けの説明は `docs/KNOWN_LIMITATIONS.md`）: `Xls` は開く時点で全シートを密な配列にして保持し（`parse_workbook`）、確保量はセル数ではなく、実在するセルの外接範囲で決まる。宣言された寸法（Dimensions）が効くのは上の `reserve` だけなので、寸法を検査しても塞げない。0.40 の `XlsOptions::max_cells` はブック全体の累計（値と数式の配列、空セルを含む）で、各シートの配列を確保する前に判定する。当方は calamine の既定（1 億セル）より低い 4,000 万セル（`excel/xls.rs::MAX_XLS_CELLS`）を指定し、超えるブックはスキップ一覧に載せる。上限の内側では、約 3,998 万セルの合成ファイルでピーク約 2.4GiB を確保する（2026-12-16、release のテストバイナリで実測。`worksheet_range` がシートの配列を複製する分を含む）。並列に開くと積み上がる。確保の失敗はパニックではなくプロセスの異常終了で、`catch_unwind` でも止まらない。0.37 で zip 9系に統一され、zip の重複共存はない（zip 8系は RUSTSEC-2026-0367〜0369 の対象のため、直接依存も 9 に上げた）。quick-xml は直接依存・calamine とも 0.42 で、0.41 が残るのは wayland-scanner（Linux/Wayland 限定チェーンのため Windows ビルドでは未使用）だけ（`cargo tree -i quick-xml@0.41.0 --target all`、2026-10-21 確認）。かつて wayland-scanner 経由で残存していた quick-xml 0.39.4（RUSTSEC-2026-0194/0195 の対象）はツリーから消えており、`deny.toml` の ignore も不要になっている |
 | pdf_oxide | PDF テキスト抽出（テキストベースのみ）。純Rust実装で、CID埋め込み日本語フォント（ToUnicode CMap欠落）も抽出可能。純Rustの代替クレート `oxidize-pdf` はより軽量だが同条件下で抽出時に文字欠落・誤変換が確認されたため不採用（2026-07-23）。同クレートの `search` モジュール（`TextSearcher`）による検索置き換えも検討したが、`extract_spans()` を空白連結したテキストへの `find_iter` にすぎず語の分断は解消しない。加えて `SearchResult` の `start_index`/`end_index` が指す連結後テキストは `pub(crate)`（`SearchPageIndex`）で公開されておらず、文脈付きハイライトと `full_value` を組み立てられないため不採用（2026-08-18）。将来 PDF プレビュー上の矩形ハイライトを実装する場合のみ `bbox`/`span_boxes` 目的で再評価する |
@@ -196,7 +196,7 @@ main.rs
 | `proptest` | 1 | `office_grep` | 性質テスト（`matcher::property_tests`）。`default-features = false, features = ["std"]` で、既定の `fork` / `timeout`（`rusty-fork`）は引き込まない。失敗した入力は `proptest-regressions/` に保存されるので git 管理に含める |
 
 上表（実行時依存）のうち GUI 層に属するのは egui / eframe / egui_extras / egui-notify /
-egui_inbox / egui_table / rfd / windows-sys で、それ以外はすべてパーサー層。`open` と `chrono` は
+egui_inbox / egui_table / rfd で、それ以外はすべてパーサー層。`windows-sys` と `chrono` は
 両方から参照される。バージョンはルート `Cargo.toml` の `[workspace.dependencies]` に集約。
 
 ---
@@ -249,7 +249,7 @@ UI フォーム入力・表示制御・ファイル保存通知のみを保持�
 | `search_elapsed_secs` | `Option<f64>` | 検索にかかった秒数（完了・中断の時点で確定）。結果ツールバーの表示用 |
 | `result_filename_filter` | `String` | 結果のファイル名絞り込み文字列（結果ツールバーの欄） |
 | `open_path` / `open_office` | `fn` ポインタ | ファイル・フォルダ／Office を開く処理。テストが記録用の関数に差し替える（`test_support`） |
-| `csv_inbox` | `egui_inbox::UiInbox<CsvResult>` | CSV 保存スレッドからの通知チャネル（成功/エラー/条件保存）。旧 `Arc<Mutex>` 2本を統合 |
+| `csv_inbox` | `egui_inbox::UiInbox<CsvResult>` | CSV 保存スレッドと、ファイル・フォルダを開くスレッドからの通知チャネル（保存の成功/エラー/条件保存/開けなかった理由）。旧 `Arc<Mutex>` 2本を統合 |
 | `toasts` | `egui_notify::Toasts` | トースト通知ウィジェット（検索完了、CSV保存成功・エラー、コピーなど）。左下に出し、下の余白は `draw_app` がステータスバーの高さから毎フレーム決める（右上は検索ボタンなど、右下は詳細ペイン下端のボタンを隠すため）。egui-notify は文を折り返さないので、通知は `show_timed_toast`・`show_error_toast`・`show_copied_toast`（`app.rs`）から出す。文を折り返し、時間で消える通知を同時に 1 件までにするため（保存エラーを「❌」で閉じた後、通知がすべて消えるまでは 2 件になりうる） |
 | `office_opener` | `OfficeOpener` | Excel/PowerPoint 起動ヘルパー（起動時に初期化済み） |
 | `cached_sort_key` | `Option<SortOrderKey>` | 第1段（並べ替え）のキャッシュキー。ランタイムのみ・セッション保存なし |
@@ -1630,6 +1630,14 @@ TextEdit の内側の余白は、0.36 ではウィジェット内の固定値 `(
 **見直すとき**: GPU が使えない環境で使う必要が出たら。CPU 描画のときに描き直しを減らすことと、`windows` クレートの扱いを併せて決める。内蔵 GPU の実機では確かめていない。
 
 **回帰テスト**: `opengl_failure_states_the_requirement_and_the_cause` / `other_failure_does_not_blame_graphics` / `gl_error_after_start_does_not_state_the_requirement`（文面だけ。ダイアログの表示は Sandbox で目視）。
+
+#### DP-UI-14: **ファイル・フォルダは、パスの文字列ではなく PIDL を渡して開く**（`src/shell_open.rs::open_path`）
+
+**結論**: `SHParseDisplayName` で対象の PIDL（シェルがファイルやフォルダを指す ID）を取得し、`SEE_MASK_IDLIST` で `ShellExecuteExW` に渡す。PIDL を取得できなければ、文字列渡しには切り替えずに失敗とする。
+**壊れ方**: 文字列を渡すと、拡張子のない `README`、フォルダ `docs`、拡張子に空白を含む `memo 1. gaiyo` を開いたときに、隣にある `README.bat` などが起動する（2026-12-26 に Windows 11 で、`ShellExecuteExW` への文字列渡しと、`open` クレート 5.4.5 が使う PowerShell の `Invoke-Item` の両方で再現）。
+**開く前の検査**（`checked_path` と `open_path_with`）: 名前の末尾が `.` か空白のパス（Windows が別の名前に読み替える。`std::path::absolute` も末尾の `.` を落とすので、その前に調べる）、ドライブ文字で始まらないパス、実行系のファイルを断る。最後の 1 つは `open_file` の判定（`docs/SECURITY.md` S-15）との二重の防御で、実行系の拡張子を持つ名前のフォルダは開けるように、フォルダかどうかを PIDL の属性で見る（ディスクを見て調べると、PIDL を取得するまでに同名のファイルへ差し替えられうる）。
+**スレッド**: 警告画面の表示中などに呼び出しが戻らないことがあるので、`app.rs::spawn_open` が専用のスレッドで実行する。失敗は `csv_inbox` に送り、時間で消える通知で出す（`show_error_toast` は表示中の保存エラーの通知を消すので使わない）。
+**回帰テスト**: `shell_open.rs` の `tests`（隣に `.bat` を置き、開く直前の PIDL が元のファイルを指すことを見る。実際には開かない）
 
 ### ビルド・依存管理
 

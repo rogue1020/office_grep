@@ -13,6 +13,7 @@ pub mod result;
 pub mod search_controller;
 pub mod searcher;
 pub mod session;
+pub mod shell_open;
 pub mod text;
 pub mod word;
 pub mod xml_util;
