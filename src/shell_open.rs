@@ -159,6 +159,16 @@ mod imp {
         }
     }
 
+    /// Win32 のエラーを包んだ HRESULT（`0x8007xxxx`）は、下位 16 ビットのエラー番号に直す。
+    pub(super) fn hresult_error(hr: i32) -> std::io::Error {
+        let code = if hr as u32 & 0xFFFF_0000 == 0x8007_0000 {
+            hr & 0xFFFF
+        } else {
+            hr
+        };
+        std::io::Error::from_raw_os_error(code)
+    }
+
     /// `open_path` の本体。テストでは `launch` を差し替えて、実際には開かない。
     pub(super) fn open_path_with(
         path: &Path,
@@ -185,7 +195,7 @@ mod imp {
         if hr < 0 {
             return Err(format!(
                 "開けませんでした（{}）: {}",
-                std::io::Error::from_raw_os_error(hr),
+                hresult_error(hr),
                 path.display()
             ));
         }
@@ -310,6 +320,22 @@ mod tests {
         file(dir.path(), "only.bat");
         let message = rejected(&dir.path().join("only"));
         assert!(message.contains("only"), "{message}");
+    }
+
+    /// `SHParseDisplayName` の HRESULT は、Win32 のエラー番号に直して示す。
+    #[test]
+    fn missing_path_error_shows_win32_error_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let message = rejected(&dir.path().join("missing.txt"));
+        assert!(message.contains("os error 2)"), "{message}");
+    }
+
+    #[test]
+    fn only_wrapped_win32_hresults_are_unwrapped() {
+        let code = |hr: u32| hresult_error(hr as i32).raw_os_error();
+        assert_eq!(code(0x8007_0005), Some(5));
+        // E_FAIL はそのまま
+        assert_eq!(code(0x8000_4005), Some(0x8000_4005_u32 as i32));
     }
 
     #[test]

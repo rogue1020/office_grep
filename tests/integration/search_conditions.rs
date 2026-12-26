@@ -1058,7 +1058,7 @@ fn run_search_collect_walk_outcome(criteria: SearchCriteria) -> WalkOutcome {
 
 /// 走査できなかったフォルダはスキップ一覧に載る（黙って消えると「該当なし」と区別できない）。
 ///
-/// アクセス拒否のサブフォルダを移植性のある形で作れないため、同じ WalkDir の
+/// アクセス拒否のサブフォルダを移植性のある形で作れないため、同じ走査の
 /// エラー経路を通る「存在しないルート」で代用する。
 #[test]
 fn test_unreadable_folder_is_reported_as_skipped() {

@@ -3,6 +3,8 @@ pub mod app_logic;
 pub mod criteria;
 pub mod excel;
 pub mod file_format;
+#[doc(hidden)]
+pub mod folder_check;
 pub mod matcher;
 pub mod odf;
 pub mod office_opener;
@@ -14,6 +16,8 @@ pub mod search_controller;
 pub mod searcher;
 pub mod session;
 pub mod shell_open;
+#[cfg(all(test, windows))]
+mod test_links;
 pub mod text;
 pub mod word;
 pub mod xml_util;

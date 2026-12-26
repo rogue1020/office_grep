@@ -11,7 +11,7 @@ OfficeGrep はファイル形式に依存しない統一結果モデル（`Match
 ```mermaid
 flowchart LR
     subgraph input[" 入力層 "]
-        FS["ファイルシステム\n(WalkDir)"]
+        FS["ファイルシステム\n(walk_folder)"]
         FMT["FileFormat\n(拡張子判定)"]
     end
     subgraph parsers[" パーサー層 "]
@@ -131,7 +131,7 @@ main.rs
        │    └─ searcher.rs [start_search() → compile_patterns()（主検索は main_search_patterns()） / enumerate_target_files() / build_thread_pool() / process_files(), search_file_with_timeout(), FileSearchError]
        │         ├─ criteria.rs [SearchCriteria]
        │         ├─ matcher.rs [build_pattern(), highlight()]
-       │         ├─ result.rs [MatchResult, save_targets(), existing_conflicts(), save_results()]
+       │         ├─ result.rs [MatchResult, save_targets(), existing_conflicts(), reject_link_targets(), save_results()]
        │         ├─ zip_util.rs [PartFailures, read_zip_entry_result(), zip_names(), read_doc_props(), parse_rels(), make_rels_path(), normalize_zip_path()]
        │         ├─ xml_util.rs [wml_is_on, dml_is_strike, RunFilter, WmlRunState, DmlRunState, make_xml_reader, TextBuffer, XmlParseHandler, Truncated, XmlTruncated, run_xml_loop, run_xml_loop_with, collect_tag_texts, extract_chart_texts, extract_diagram_texts]
        │         ├─ parser_registry.rs [FileSearcher trait, all_parsers(), dispatch_with_warnings(), dispatch()]
@@ -142,6 +142,7 @@ main.rs
        │         └─ text.rs
        ├─ office_opener.rs [OfficeOpener → shell_open.rs]
        ├─ shell_open.rs [open_path]
+       ├─ folder_check.rs [leads_to_network()（検索フォルダのリンクの行き先）]
        └─ session.rs [FormState, save/load]
 ```
 
@@ -150,7 +151,7 @@ main.rs
 - クレート境界は gui の各モジュールと `app_logic.rs` / `search_controller.rs` の間に引かれている。
   依存は gui → core の一方向のみで、core から gui への参照は存在しない
 - gui のモジュールが core から使うのは `app_logic.rs`（egui 非依存の純粋関数・変換関数）/
-  `search_controller.rs` / `session.rs` / `office_opener.rs` / `shell_open.rs` / `result.rs`。チップの要約・場所ラベル・
+  `search_controller.rs` / `session.rs` / `office_opener.rs` / `shell_open.rs` / `folder_check.rs` / `result.rs`。チップの要約・場所ラベル・
   グループ行モデルなど「GUI に依存しない判定」は `app_logic.rs` に置き、画面側は描くだけにする（DP-UI-3）
 - パーサー群は `parser_registry::dispatch_with_warnings()` / `dispatch()` 経由で呼ばれる（`searcher.rs` はこれらを呼ぶだけ）
 - 新形式・新拡張子追加時の変更範囲は DP-PARSER-1 を参照
@@ -168,7 +169,6 @@ main.rs
 | egui_table | 仮想スクロールテーブル（rerun-io 製。結果テーブル・全件連続表示）。仮想スクロールの自作は高コストで代替クレートも実質デファクトのため代替なし（2026-07-23 検討・現状維持） |
 | rfd | ネイティブのファイル/フォルダ選択ダイアログと、起動失敗のメッセージ（DP-UI-13） |
 | windows-sys | 結果を保存するときの置き換え・削除の確認（`confirm_overwrite()`）。`rfd::MessageDialog` は既定のボタンを選べないため、`MessageBoxW` を `MB_DEFBUTTON2` 付きで直接呼ぶ。ファイル・フォルダを開く処理（`shell_open.rs`。DP-UI-14）でも使う。`rfd` と同じ系列の版に揃える |
-| walkdir | ディレクトリ再帰探索。並列版の `jwalk` を検討したが、crates.io の説明文が「`dua-core` を使うこと」に置き換わった事実上の非推奨クレートで、後継の `dua-core` も特定アプリ（dua CLI）専用の内部クレート（公開ドキュメントなし）のため不採用。`ignore`（ripgrep傘下、`WalkBuilder::build_parallel` で並列化可能）も検討した。ただし内部で walkdir 自体に依存しており「置き換え」にはならない。`crossbeam-deque`（rayon-core 経由）・`same-file`/`winapi-util`（walkdir 経由）は既にツリーに存在するため、実際の純増は `globset`（とその依存）のみに留まる。その効果もネットワーク共有等 I/O レイテンシが高い環境に限られ実測なしには見込めず、`enumerate_target_files`（`searcher.rs`）のコールバック方式への書き換えコストに見合わないため不採用（2026-09-14 検討） |
 | zip | ZIP展開（Office形式はすべてZIPベース） |
 | quick-xml | XLSX/DOCX/PPTX の XMLストリーム解析（属性値は `normalized_value`）。直接依存は `encoding` feature なし。0.42 で全 API が `&[u8]` から `&str` ベースへ移行したため、タグ名比較は `local_name().as_ref() == "tag"`（文字列リテラル）で書く。0.41 以前の `b"tag"` 形式は使わない。`fastxml`（DOM/XPath/XSD検証ライブラリ）・`anyxml`（SAX/StAX/DOM/XPathを備えるフル仕様準拠パーサー）への置き換えを検討したが、fastxml は内部で `quick-xml ^0.37` をラップしているだけで quick-xml 依存自体は解消されず（直接依存の0.42・間接依存の0.41に続く3世代目の quick-xml が増えるだけ）、anyxml は初版公開が2025年と日が浅い新興クレート（最新の0.15.0も2026-08-31公開。累計DL数が quick-xml の桁違いに少なく実績なし）かつ `anyxml-datetime`/`anyxml-base64` 等 office_grep の用途に不要な子クレート群を引き込むため、いずれも不採用。`libxml`（libxml2 への FFI バインディング）も検討したが、C言語実装のため `.cargo/config.toml` の `crt-static` によるセットアップ不要のシングルバイナリ配布方針と衝突し、ビルドに `vcpkg`/`bindgen`(Clang/LLVM) が新たに必要になる上、safe Rust で得ていたメモリ安全性の保証も弱まるため不採用（2026-09-14 検討） |
 | calamine | .xls (BIFF) 読み取り。0.40 を使う（`XlsOptions::max_cells` が要る）。0.39 未満は不可（RUSTSEC-2026-0628。壊れたファイルでのパニックと巨大な確保をまとめて直した版）。0.39 で CFB の処理が自前実装から `cfb` クレートに移り、鎖の循環はエラーになる。DIFAT は `lib.rs` の `open_internal` が既出のセクタを記録して重複を弾き、FAT は `internal/alloc.rs` の `validate` が同じセクタを 2 度指すエントリを弾く（`internal/chain.rs` は開始セクタへの戻りしか見ず、FAT の途中から輪に入る形は `validate` の検査に頼っている）。BIFF8 の Dimensions による `cells.reserve` も 8192 セルで頭打ちになった。残るのは、離れた位置のセルで配列を大きくする経路（利用者向けの説明は `docs/KNOWN_LIMITATIONS.md`）: `Xls` は開く時点で全シートを密な配列にして保持し（`parse_workbook`）、確保量はセル数ではなく、実在するセルの外接範囲で決まる。宣言された寸法（Dimensions）が効くのは上の `reserve` だけなので、寸法を検査しても塞げない。0.40 の `XlsOptions::max_cells` はブック全体の累計（値と数式の配列、空セルを含む）で、各シートの配列を確保する前に判定する。当方は calamine の既定（1 億セル）より低い 4,000 万セル（`excel/xls.rs::MAX_XLS_CELLS`）を指定し、超えるブックはスキップ一覧に載せる。上限の内側では、約 3,998 万セルの合成ファイルでピーク約 2.4GiB を確保する（2026-12-16、release のテストバイナリで実測。`worksheet_range` がシートの配列を複製する分を含む）。並列に開くと積み上がる。確保の失敗はパニックではなくプロセスの異常終了で、`catch_unwind` でも止まらない。0.37 で zip 9系に統一され、zip の重複共存はない（zip 8系は RUSTSEC-2026-0367〜0369 の対象のため、直接依存も 9 に上げた）。quick-xml は直接依存・calamine とも 0.42 で、0.41 が残るのは wayland-scanner（Linux/Wayland 限定チェーンのため Windows ビルドでは未使用）だけ（`cargo tree -i quick-xml@0.41.0 --target all`、2026-10-21 確認）。かつて wayland-scanner 経由で残存していた quick-xml 0.39.4（RUSTSEC-2026-0194/0195 の対象）はツリーから消えており、`deny.toml` の ignore も不要になっている |
@@ -604,7 +604,7 @@ normalize_zip_path(rels_path, target) -> String   ← ZIP 内パス文字列を�
        └─ start_search(criteria, sender, cancel) でバックグラウンドスレッド起動
 
 バックグラウンドスレッド（searcher.rs）
-  ├─ WalkDir（走査エラーは Skipped、リンクは追跡せず NotTarget: DP-PARSER-13）→ 拡張子フィルタ（3層）→ サイズフィルタ（S-6。超過した未知拡張子は先頭でバイナリ判定: DP-PARSER-12）→ グロブフィルタ（S-7）
+  ├─ walk_folder（走査エラーは Skipped、リンクは追跡せず NotTarget: DP-PARSER-13。扱えない名前も NotTarget: DP-PARSER-17）→ 拡張子フィルタ（3層）→ サイズフィルタ（S-6。超過した未知拡張子は先頭でバイナリ判定: DP-PARSER-12）→ グロブフィルタ（S-7）
   │   拡張子フィルタ3層: ①既知Office→収集 ②BINARY_EXTS→「対象外」スキップ ③未知+target_text→収集（NULL判定は後段）
   ├─ .doc/.ppt を seq_files、それ以外を other_files に分離
   ├─ other_files: rayon par_iter → search_file_with_timeout()
@@ -1109,7 +1109,7 @@ UI 再設計（2026-10）で、詳細設定をインラインで開閉する仕�
 
 相対パスは `searcher::relative_display_path` が作る（結果の `file_name`・スキップ／対象外の通知・走査エラーで共通）。区切りは Windows の `\`（Windows 専用ツールで、検索フォルダ欄やエクスプローラーの表記と揃えるため。2026-10 に `/` から変更）。例: `subdir1\subdir2\報告書.xlsx`。ZIP 内のパス（`zip_util.rs`）は仕様どおり `/` のままで、別物。`\`（0x5C）は数字より大きいので、フォルダ順の並べ替えでは `a\b` が `a1` より後ろに来る（`/` だった頃は前。DP-SORT-1 の連鎖は文字列比較のまま）。
 
-#### DP-PARSER-5: **ドリルダウン時は WalkDir をスキップ**
+#### DP-PARSER-5: **ドリルダウン時はフォルダを走査しない**（リンクへの差し替えは調べる: DP-PARSER-17）
 
 `restrict_to_files` が空でない場合はリストをそのまま使う。「対象外」スキップ通知が発生しない。
 
@@ -1155,8 +1155,8 @@ UI 再設計（2026-10）で、詳細設定をインラインで開閉する仕�
 
 #### DP-PARSER-13: **フォルダ走査で拾えなかったものは必ず通知する**（`searcher.rs::enumerate_target_files` / `walk_error_msg`）
 
-WalkDir の走査エラー（アクセス拒否のサブフォルダ・存在しないルート等）は `Skipped`（理由「フォルダを読み取れません（OS のエラー文）」）として通知する。以前は `filter_map(|e| e.ok())` で捨てていたため、読めなかったフォルダが「該当なし」と区別できなかった（DP-PARSER-11 と同じ「無言の取りこぼしを作らない」原則）。
-シンボリックリンク・ジャンクションは追跡しない（walkdir の既定 `follow_links(false)` のまま）。リンク先が `\\server\share` だと S-9（UNC 拒否）を迂回して SMB 認証が走るため。ツリー内を指すリンクによる重複ヒットも防げる。追跡しないリンクは `NotTarget`（理由「リンク（シンボリックリンク・ジャンクションは追跡しない）」）として通知する。ジャンクションの `file_type` は dir ではなく symlink なので、フォルダ除外パターンはリンクにも名前で適用する（除外したリンクで対象外一覧を埋めないため）。検索ルート自体がリンクの場合は walkdir の既定 `follow_root_links(true)` により追跡される（S-14 の例外）。
+走査エラー（アクセス拒否のサブフォルダ・存在しないルート等）は `Skipped`（理由「フォルダを読み取れません（OS のエラー文）」）として通知する。以前は `filter_map(|e| e.ok())` で捨てていたため、読めなかったフォルダが「該当なし」と区別できなかった（DP-PARSER-11 と同じ「無言の取りこぼしを作らない」原則）。
+シンボリックリンク・ジャンクションは追跡しない。リンク先が `\\server\share` だと S-9（UNC 拒否）を迂回して SMB 認証が走るため。ツリー内を指すリンクによる重複ヒットも防げる。追跡しないリンクは `NotTarget`（理由「リンク（シンボリックリンク・ジャンクションは追跡しない）」）として通知する。ジャンクションの `file_type` は dir ではなく symlink なので、フォルダ除外パターンはリンクにも名前で適用する（除外したリンクで対象外一覧を埋めないため）。検索ルート自体がリンクの場合は、行き先がローカルなら追跡する（ネットワーク上なら検索を始めない: DP-PARSER-17）。
 **回帰テスト**: `tests/integration/search_conditions.rs` の `test_unreadable_folder_is_reported_as_skipped` / `test_junction_is_not_followed_and_reported_as_not_target` / `test_excluded_junction_is_not_reported`（ジャンクションは管理者権限なしで作れるため、こちらで検証する）。走査エラーのテストは「存在しないルート」で代用しており、サブフォルダのエラーを相対パスで表示する分岐は未テスト（アクセス拒否フォルダを移植性のある形で作れないため）。
 
 #### DP-PARSER-14: **表計算の数値セルは格納値で、日付・時刻の書式のセルは日付の書き方で照合する**（`excel/date_text.rs` / `excel/xlsx_xml.rs::parse_date_xf_indices`・`is_date_format_code`・`parse_date1904`・`parse_sheet_cells_with_dates` / `excel/xls.rs::cell_search_texts`）
@@ -1188,6 +1188,18 @@ ods は `<text:p>` の表示文字列を読むため、この項目の対象外�
 **再発防止**: `read_zip_entry()` は削除した。失敗を潰す読み取り関数が無いので、新しいパーサーでも `PartFailures` か `Result` を扱うことになる。`read_doc_props()` も `PartFailures` を受け取る。
 **回帰テスト**: `tests/integration/security.rs` の `s2_oversized_*` ほか。宣言サイズだけを上限超にした手組みの ZIP を `start_search` に通し、本物の `MAX_ENTRY_BYTES` で、パーサーからスキップ一覧までを見る（`s2_real_oversized_sheet_is_reported` だけは偽装なしの実寸）。全パートの呼び出し箇所をテストで見てはおらず、`read_zip_entry()` が無いことで守っている。
 **残る限界**: (1) UTF-16 の XML パートは読めず「不正な UTF-8」と表示される（中身が不正なわけではないが、検索できていないのは事実）。(2) pptx のノートの rels を読めないと、ファイル名の番号でスライドを推定するので、`exclude_hidden` のときに非表示スライドのノートがヒットすることがある（警告は出る）。(3) シート以外の不在のパートは通知しない（rels が指すコメントやグラフが ZIP に無い場合など）。(4) シートの Target は ZIP のエントリ名とバイト単位で照合する。URL エンコード（`sheet%201.xml`）や大文字小文字の違いは OPC では同じパートを指しうるが、検索できず警告になる（頻度は未確認）。
+
+#### DP-PARSER-17: **フォルダは、名前とリンクを調べてから開く**（`searcher.rs::walk_folder` / `rejected_name_reason` / `has_link_below`、`folder_check.rs::leads_to_network`）
+
+**結論**: 走査は `std::fs::read_dir` の自前のループで行い、フォルダ除外・名前・リンクの検査を通ったフォルダだけを開く。`walkdir` は使わない。
+**壊れ方**: Windows はパスの末尾の `.` を無視するので、フォルダ `link.` を開くと、隣のリンク `link` の行き先が開かれる。行き先が UNC なら、開いた時点で SMB 認証が走る（S-9 の迂回）。`walkdir` 2.5.1 は `filter_entry` の判定より先にフォルダを開くので、除外しても接続は防げない。また、`x` と `x.` を各階層に置くと、走査の量が階層ごとに倍になる。
+**扱わない名前**: 末尾が `.` か空白の名前と、Windows の予約名（`NUL`・`COM3`・`AUX.txt` など）は `NotTarget` にする。Windows 11 では、`NUL` 以外の予約名は普通のファイルとして読めた（2026-12-26 実測）が、デバイスとして開く版で読み取りが止まるのを避けるため、まとめて外す。
+**検索フォルダ**: `start_search` が `std::path::absolute` で正規化し、`leads_to_network` で途中の要素も含めてリンクの行き先を 1 段ずつ調べる。行き先を開く API（`metadata`・`canonicalize` など）はそれだけで接続になるので、`symlink_metadata` と `read_link` だけを使う。名前が読み替えられないように、`\\?\` を付けて調べる。行き先がローカルだと確かめられたリンクだけを検索できる。
+**確かめられずに断る検索フォルダ**: (1) 正規化しても、末尾が `.` か空白の名前が途中に残るもの。(2) `\` で始まりドライブのない行き先のリンク。`\Device\Mup\...` のような、ネットワークに届く NT のパスと区別できない。(3) ほかのリンクをたどった先にある、`..` を含む相対リンク。Windows は、たどる前のパスから `..` を数える。(4) `..` を含む絶対パスの行き先と、`C:dir` のようなドライブ相対の行き先。(5) 属性や行き先を読めないもの（「存在しない」以外のエラー）。(6) たどるリンクが 40 個を超えるもの。(7) 名前に `:` などの使えない文字を含むもの（リンクの行き先も同じ）。`link:s` は代替データストリームの指定で、リンク自体を調べると「存在しない」になるが、開くとリンクをたどる。
+**ドリルダウン**: 前回の検索の後にファイルや途中のフォルダがリンクへ差し替わっていれば、読まずに `NotTarget` にする。リンクかどうかを確認できなければ `Skipped` にする。フォルダの欄を書き換えていても、結果を出した検索のフォルダ（`SearchController::search_folder`）を基準にする。欄のフォルダを基準にすると、結果のフォルダがローカルのリンクだったときに、全件が「リンク」と判定されて外れる。
+**残る限界**: 調べてから開くまでの間に差し替えられると防げない（`docs/KNOWN_LIMITATIONS.md`「検索中にリンクへ差し替えられたファイルは、リンク先が読まれることがある」）。ドライブ文字はローカルとして扱うので、ネットワークドライブを指すリンクは断らない（ドライブ文字での指定を認めているのと同じ）。
+**トレードオフ**: 1 万ファイル（100 フォルダ）の列挙は、`walkdir` の約 304ms に対して約 331ms（2026-12-26、release、中央値。前後を交互には測っていない）。並列走査のクレート `jwalk`（非推奨）・`dua-core`（特定アプリ専用）・`ignore`（書き換えの割に効果が見込めない）は 2026-09-14 に検討し、不採用とした。
+**回帰テスト**: `searcher.rs` の `walk_never_opens_*`・`walk_does_not_connect_through_a_trailing_dot_folder_beside_a_unc_link`・`drilldown_*`、`folder_check.rs` の `tests`、`app.rs` の `start_search_refuses_*`・`drilldown_search_uses_the_folder_of_the_results`
 
 ### 非同期処理・スレッド
 

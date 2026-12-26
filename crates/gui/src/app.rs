@@ -165,9 +165,13 @@ impl SaveData {
     /// `confirm` は既存ファイルを置き換え・削除する前に呼び、`false` なら何もせず `None` を返す。
     fn save(&self, selected: &Path, confirm: impl FnOnce(&str) -> bool) -> Option<CsvResult> {
         use office_grep::result::{
-            existing_conflicts, overwrite_message, save_results, save_targets,
+            existing_conflicts, overwrite_message, reject_link_targets, save_results, save_targets,
         };
         let targets = save_targets(selected);
+        let failed = |e: std::io::Error| Some(CsvResult::CsvError(format!("⚠ 保存エラー: {}", e)));
+        if let Err(e) = reject_link_targets(selected, &targets) {
+            return failed(e);
+        }
         let conflicts = existing_conflicts(selected, &targets);
         if !conflicts.is_empty()
             && !confirm(&overwrite_message(&conflicts, &targets, self.skipped.len()))
@@ -181,7 +185,7 @@ impl SaveData {
             &self.search_folder,
             &self.criteria,
         ) {
-            return Some(CsvResult::CsvError(format!("⚠ 保存エラー: {}", e)));
+            return failed(e);
         }
         let path = targets.results_csv.display();
         let msg = if self.skipped.is_empty() {
@@ -650,22 +654,70 @@ impl AppState {
         self.start_search();
     }
 
+    /// 検索フォルダの問題を画面に出して `false` を返す。再検索のフォルダ（`reused`）は欄の値と
+    /// 違うことがあるので、欄に枠を付けず、文言にフォルダを入れる。
+    fn refuse_folder(&mut self, folder: &Path, reused: bool, message: &str) -> bool {
+        self.input_error = (!reused).then_some(InputErrorField::Folder);
+        self.search.status_message = if reused {
+            format!("{message}（再検索の対象: {}）", folder.display())
+        } else {
+            message.to_string()
+        };
+        false
+    }
+
     /// 検索を始めたら `true`。入力の検証で止まったら、理由を画面に出して `false`。
     pub(crate) fn start_search(&mut self) -> bool {
         // バリデーション
         // G-1: UNC パス拒否（SMB 認証による NTLM ハッシュ漏洩防止）
         // Windows では \\server\share も //server/share も UNC パスとして有効
-        let trimmed_path = self.form.folder_path.trim();
-        if office_grep::app_logic::is_unc_path(trimmed_path) {
-            self.input_error = Some(InputErrorField::Folder);
-            self.search.status_message = "⚠ UNC パス（\\\\server\\share）は対象外です".to_string();
-            return false;
+        // 再検索は、欄を書き換えていても、結果を出した検索のフォルダを基準にする
+        // （別のフォルダを基準にすると、リンクの検査の対象が変わる）
+        let reuses_results_folder =
+            !self.drilldown_files.is_empty() && !self.search.search_folder().as_os_str().is_empty();
+        let requested = if reuses_results_folder {
+            self.search.search_folder().to_path_buf()
+        } else {
+            PathBuf::from(self.form.folder_path.trim())
+        };
+        // 正規化した後にも調べる（カレントが UNC の場合）。以後は正規化後のパスを使う
+        // （`C:\work.` のまま検索すると、結果のファイルを開けない）。正規化できない入力
+        // （空欄など）はそのまま使い、下の `is_dir` で断る。
+        let is_unc = office_grep::app_logic::is_unc_path;
+        let folder = std::path::absolute(&requested).unwrap_or_else(|_| requested.clone());
+        if is_unc(&requested.to_string_lossy()) || is_unc(&folder.to_string_lossy()) {
+            return self.refuse_folder(
+                &folder,
+                reuses_results_folder,
+                "⚠ UNC パス（\\\\server\\share）は対象外です",
+            );
         }
-        let folder = PathBuf::from(self.form.folder_path.trim());
+        // 使えない文字のうち `:` はストリーム名の指定になり、リンクの検査を通り抜ける
+        if office_grep::folder_check::has_forbidden_name(&folder) {
+            return self.refuse_folder(
+                &folder,
+                reuses_results_folder,
+                "⚠ 検索フォルダに、フォルダ名に使えない文字（< > : \" | ? *）があります",
+            );
+        }
+        // 調べる側と開く側で別の名前にならないようにする（最後の要素の `.` は正規化で落ちる）
+        if office_grep::folder_check::has_dot_or_space_suffix(&folder) {
+            return self.refuse_folder(
+                &folder,
+                reuses_results_folder,
+                "⚠ 末尾が「.」か空白の名前を含むフォルダは検索できません",
+            );
+        }
+        // `is_dir` はリンクをたどって接続するので、行き先の検査を先にする（S-9）
+        if office_grep::folder_check::leads_to_network(&folder) {
+            return self.refuse_folder(
+                &folder,
+                reuses_results_folder,
+                "⚠ 検索フォルダのリンクの行き先がネットワーク上か、確認できないため、検索できません",
+            );
+        }
         if !folder.is_dir() {
-            self.input_error = Some(InputErrorField::Folder);
-            self.search.status_message = "⚠ フォルダが存在しません".to_string();
-            return false;
+            return self.refuse_folder(&folder, reuses_results_folder, "⚠ フォルダが存在しません");
         }
         if self.form.search_pattern.trim().is_empty() {
             self.input_error = Some(InputErrorField::Pattern);
@@ -728,13 +780,18 @@ impl AppState {
         self.search_elapsed_secs = None;
         self.result_filename_filter.clear();
         // SearchCriteria を組み立てて検索開始
-        let criteria = build_criteria(
+        let mut criteria = build_criteria(
             &self.form,
             actual_pattern,
             actual_exclude,
             self.drilldown_files.clone(),
         );
-        self.searched_form = self.to_session();
+        criteria.folder_path = folder;
+        let mut searched_form = self.to_session();
+        if reuses_results_folder {
+            searched_form.folder_path = std::mem::take(&mut self.searched_form.folder_path);
+        }
+        self.searched_form = searched_form;
         self.search.start(criteria);
         true
     }
@@ -901,6 +958,13 @@ impl AppState {
     }
 
     fn apply_session(&mut self, data: office_grep::session::FormState) {
+        // 欄でフォルダを変えたときと同じく、ドリルダウンを解除する（D2）
+        // 欄を書き換えて再検索した後は、欄と結果のフォルダが違うので、両方と比べる
+        if self.form.folder_path != data.folder_path
+            || self.searched_form.folder_path != data.folder_path
+        {
+            self.drilldown_files.clear();
+        }
         self.form = data;
         // フォームを丸ごと置き換えるので、入力エラーの枠も解除する（D14）
         self.input_error = None;
@@ -1969,6 +2033,227 @@ mod tests {
         assert_eq!(s.input_error, Some(InputErrorField::Folder));
     }
 
+    /// ジャンクションを作る（管理者権限は要らない）。
+    fn junction(link: &Path, target: &Path) {
+        let out = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "mklink /J に失敗: {out:?}");
+    }
+
+    const NETWORK_LINK_MESSAGE: &str =
+        "⚠ 検索フォルダのリンクの行き先がネットワーク上か、確認できないため、検索できません";
+
+    fn assert_refused_as_network_link(folder: &Path) {
+        let mut s = AppState::default();
+        s.form.folder_path = folder.to_string_lossy().into_owned();
+        s.form.search_pattern = "x".into();
+        assert!(!s.start_search(), "{folder:?}");
+        assert_eq!(s.input_error, Some(InputErrorField::Folder), "{folder:?}");
+        assert_eq!(s.search.status_message, NETWORK_LINK_MESSAGE, "{folder:?}");
+    }
+
+    /// 検査が壊れても外に出ないよう、行き先はループバックにする。
+    #[test]
+    fn start_search_refuses_a_folder_linked_to_the_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let unc = dir.path().join("unc");
+        match std::os::windows::fs::symlink_dir(r"\\127.0.0.1\og-no-such-share", &unc) {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(1314) => {
+                eprintln!("シンボリックリンクを作る権限がないので、このテストは終える: {e}");
+                return;
+            }
+            Err(e) => panic!("シンボリックリンクを作れない: {e}"),
+        }
+        let hop = dir.path().join("hop");
+        junction(&hop, &unc);
+
+        assert_refused_as_network_link(&unc);
+        assert_refused_as_network_link(&unc.join("sub"));
+        assert_refused_as_network_link(&hop);
+    }
+
+    #[test]
+    fn start_search_refuses_a_link_loop_and_accepts_a_local_junction() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        junction(&a, &b);
+        junction(&b, &a);
+        assert_refused_as_network_link(&a);
+
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let local = dir.path().join("local");
+        junction(&local, &real);
+        let mut s = AppState::default();
+        s.form.folder_path = local.to_string_lossy().into_owned();
+        s.form.search_pattern = "x".into();
+        assert!(s.start_search(), "{}", s.search.status_message);
+        s.search.cancel();
+    }
+
+    /// `C:\work.` や `C:/work` で検索しても、結果のパスは開ける形（正規化後）になる。
+    #[test]
+    fn start_search_uses_the_normalized_folder_and_keeps_the_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        std::fs::write(work.join("a.txt"), "needle").unwrap();
+        let base = dir.path().to_string_lossy().into_owned();
+        for input in [
+            format!(r"{base}\work."),
+            format!("{}/work", base.replace('\\', "/")),
+        ] {
+            let mut s = AppState::default();
+            s.form.folder_path = input.clone();
+            s.form.search_pattern = "needle".into();
+            assert!(s.start_search(), "{input}");
+            let started = std::time::Instant::now();
+            while s.search.is_running() {
+                assert!(started.elapsed().as_secs() < 30, "検索が終わらない");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                s.search.poll();
+            }
+
+            let paths: Vec<&str> = s
+                .search
+                .results
+                .iter()
+                .map(|r| r.file_path.as_str())
+                .collect();
+            assert_eq!(paths, [work.join("a.txt").to_str().unwrap()], "{input}");
+            assert_eq!(s.form.folder_path, input);
+            assert_eq!(s.searched_form.folder_path, input);
+        }
+    }
+
+    /// 正規化した後にも UNC（デバイスを含む）かを調べる。`NUL` は `\\.\NUL` になる。
+    #[test]
+    fn start_search_checks_for_unc_again_after_normalizing() {
+        let mut s = AppState::default();
+        s.form.folder_path = "NUL".into();
+        assert!(!s.start_search());
+        assert_eq!(s.input_error, Some(InputErrorField::Folder));
+        assert!(
+            s.search.status_message.contains("UNC"),
+            "{}",
+            s.search.status_message
+        );
+    }
+
+    /// 途中の末尾が「.」や空白の名前は、調べる側と開く側で別の名前になりうるので断る。
+    #[test]
+    fn start_search_refuses_names_ending_with_dot_or_space() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["foo ", "bar.."] {
+            let mut s = AppState::default();
+            s.form.folder_path = dir
+                .path()
+                .join(name)
+                .join("sub")
+                .to_string_lossy()
+                .into_owned();
+            s.form.search_pattern = "x".into();
+            assert!(!s.start_search(), "{name:?}");
+            assert_eq!(s.input_error, Some(InputErrorField::Folder), "{name:?}");
+            assert_eq!(
+                s.search.status_message, "⚠ 末尾が「.」か空白の名前を含むフォルダは検索できません",
+                "{name:?}"
+            );
+        }
+    }
+
+    /// `link:s` のようなストリーム名と、引用符付きで貼り付けたパスを、文字の問題として知らせる。
+    #[test]
+    fn start_search_refuses_characters_not_allowed_in_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let quoted = format!("\"{}\"", dir.path().display());
+        for folder in [
+            quoted,
+            dir.path().join("link:s").to_string_lossy().into_owned(),
+            dir.path().join("a<b").to_string_lossy().into_owned(),
+        ] {
+            let mut s = AppState::default();
+            s.form.folder_path = folder.clone();
+            s.form.search_pattern = "x".into();
+            assert!(!s.start_search(), "{folder}");
+            assert_eq!(s.input_error, Some(InputErrorField::Folder), "{folder}");
+            assert_eq!(
+                s.search.status_message,
+                "⚠ 検索フォルダに、フォルダ名に使えない文字（< > : \" | ? *）があります",
+                "{folder}"
+            );
+        }
+    }
+
+    /// 欄と違うフォルダの再検索が止まったときは、どのフォルダの問題かを知らせる。
+    #[test]
+    fn a_refused_drilldown_names_the_folder_of_the_results() {
+        let parent = tempfile::tempdir().unwrap();
+        let old = parent.path().join("old");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("a.txt"), "needle").unwrap();
+        let mut s = AppState::default();
+        s.form.folder_path = old.to_string_lossy().into_owned();
+        s.form.search_pattern = "needle".into();
+        assert!(s.start_search());
+        wait_for_search(&mut s);
+        std::fs::remove_dir_all(&old).unwrap();
+        s.form.folder_path = parent.path().to_string_lossy().into_owned();
+
+        s.start_drilldown_search();
+
+        assert_eq!(s.input_error, None, "欄のフォルダの問題ではない");
+        assert_eq!(
+            s.search.status_message,
+            format!(
+                "⚠ フォルダが存在しません（再検索の対象: {}）",
+                old.display()
+            )
+        );
+    }
+
+    fn wait_for_search(s: &mut AppState) {
+        let started = std::time::Instant::now();
+        while s.search.is_running() {
+            assert!(started.elapsed().as_secs() < 30, "検索が終わらない");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            s.search.poll();
+        }
+        s.refresh_view_order();
+    }
+
+    /// 再検索は、欄を書き換えても、結果を出した検索のフォルダを基準にする。
+    #[test]
+    fn drilldown_search_uses_the_folder_of_the_results() {
+        let real = tempfile::tempdir().unwrap();
+        std::fs::write(real.path().join("a.txt"), "needle").unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let link = parent.path().join("link");
+        junction(&link, real.path());
+        let mut s = AppState::default();
+        s.form.folder_path = link.to_string_lossy().into_owned();
+        s.form.search_pattern = "needle".into();
+        assert!(s.start_search());
+        wait_for_search(&mut s);
+        assert_eq!(s.search.results.len(), 1);
+
+        let typed = parent.path().to_string_lossy().into_owned();
+        s.form.folder_path = typed.clone();
+        s.start_drilldown_search();
+        wait_for_search(&mut s);
+
+        assert_eq!(s.search.search_folder(), link);
+        assert_eq!(s.search.results.len(), 1, "{:?}", s.search.not_target_files);
+        assert_eq!(s.form.folder_path, typed);
+        // 保存する条件は、実際に検索したフォルダにする
+        assert_eq!(s.searched_form.folder_path, link.to_string_lossy());
+    }
+
     #[test]
     fn successful_start_search_clears_the_input_error() {
         let dir = tempfile::tempdir().unwrap();
@@ -2379,6 +2664,28 @@ mod tests {
             .sum();
         let width = DEFAULT_WINDOW_SIZE[0] - crate::detail_pane::DETAIL_PANE_WIDTH;
         assert!(total < width, "既定列幅の合計 {total}px >= {width}px");
+    }
+
+    /// 限定したままだと、読み込んだフォルダではなく、前の結果のフォルダを検索してしまう。
+    #[test]
+    fn apply_session_clears_the_drilldown_only_when_the_folder_changes() {
+        let mut state = AppState::default();
+        state.form.folder_path = r"C:\a".into();
+        state.searched_form.folder_path = r"C:\a".into();
+        state.drilldown_files = vec![PathBuf::from(r"C:\a\x.txt")];
+        let mut data = state.to_session();
+        data.search_pattern = "別の語".into();
+        state.apply_session(data.clone());
+        assert_eq!(state.drilldown_files.len(), 1);
+
+        data.folder_path = r"C:\b".into();
+        state.apply_session(data.clone());
+        assert!(state.drilldown_files.is_empty());
+
+        // 欄を書き換えて再検索した後は、欄が同じでも結果のフォルダと違う
+        state.drilldown_files = vec![PathBuf::from(r"C:\a\x.txt")];
+        state.apply_session(data);
+        assert!(state.drilldown_files.is_empty());
     }
 
     /// 条件を読み込むと、入力エラーの枠が解除される（D14）。
@@ -3460,6 +3767,26 @@ b: 0 件"
         assert!(msg.starts_with("保存完了 — 2件\n保存先: "), "{msg}");
         let json = std::fs::read_to_string(dir.path().join("x_条件.json")).unwrap();
         assert_ne!(json, "old");
+    }
+
+    /// リンクは、確認ダイアログを出す前に断る。
+    #[test]
+    fn save_refuses_a_linked_companion_file_before_asking() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        junction(&dir.path().join("x_条件.json"), &real);
+        let data = save_data_with_one_skip(dir.path());
+
+        let notice = data.save(&dir.path().join("x.csv"), |_| panic!("確認しない"));
+
+        let Some(CsvResult::CsvError(message)) = notice else {
+            panic!("{notice:?}");
+        };
+        assert!(message.starts_with("⚠ 保存エラー: "), "{message}");
+        assert!(message.contains("x_条件.json"), "{message}");
+        assert!(message.contains("リンク"), "{message}");
+        assert!(!dir.path().join("x.csv").exists());
     }
 
     #[test]

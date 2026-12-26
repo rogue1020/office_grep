@@ -1,8 +1,7 @@
 use rayon::prelude::*;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
-use walkdir::WalkDir;
 
 use crate::criteria::SearchCriteria;
 use crate::file_format::FileFormat;
@@ -49,7 +48,7 @@ impl From<String> for FileSearchError {
     }
 }
 
-/// 明らかなバイナリ形式: WalkDir段でスキップ（target_text=true でも対象外）
+/// 明らかなバイナリ形式: 走査の段でスキップ（target_text=true でも対象外）
 /// 載せる基準: `ARCHITECTURE.md` DP-PARSER-12
 static BINARY_EXTS: &[&str] = &[
     // 実行ファイル・ライブラリ
@@ -147,28 +146,173 @@ pub(crate) fn relative_display_path(path: &Path, root: &Path) -> String {
     path.trim_prefix(root).to_string_lossy().into_owned()
 }
 
-/// WalkDir の走査エラー（アクセス拒否・存在しないルート等）をスキップ通知に変換する。
+/// 走査エラー（アクセス拒否・存在しないルート等）をスキップ通知に変換する。
 ///
 /// パスは他の通知と同じく検索ルートからの相対表記。ルート自体のエラーは相対パスが
 /// 空になるため、絶対パスのまま表示する。
-fn walk_error_msg(err: &walkdir::Error, root: &Path) -> SearchMsg {
-    let path = err.path().unwrap_or(root);
+fn walk_error_msg(path: &Path, err: &std::io::Error, root: &Path) -> SearchMsg {
     let relative = relative_display_path(path, root);
     let shown = if relative.is_empty() {
         path.to_string_lossy().into_owned()
     } else {
         relative
     };
-    let detail = err
-        .io_error()
-        .map(|e| e.to_string())
-        .unwrap_or_else(|| err.to_string());
-    SearchMsg::Skipped(shown, format!("フォルダを読み取れません（{detail}）"))
+    SearchMsg::Skipped(shown, format!("フォルダを読み取れません（{err}）"))
+}
+
+/// 名前をそのまま扱えないファイル・フォルダの、対象外の理由。扱えるなら `None`。
+fn rejected_name_reason(name: &str) -> Option<&'static str> {
+    if crate::folder_check::ends_with_dot_or_space(name) {
+        return Some("末尾が「.」か空白の名前（Windows が別の名前として扱う）");
+    }
+    // 予約名は拡張子が付いてもデバイス名になりうるので、最初の `.` より前だけを比べる
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    RESERVED_DEVICE_NAMES
+        .iter()
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+        .then_some("Windows の予約名（デバイスとして扱われることがある）")
+}
+
+/// Windows がデバイス名として予約している名前。
+const RESERVED_DEVICE_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "COM¹", "COM²", "COM³", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8",
+    "LPT9", "LPT¹", "LPT²", "LPT³", "CONIN$", "CONOUT$",
+];
+
+/// リンクを対象外にするときの理由。
+const LINK_REASON: &str = "リンク（シンボリックリンク・ジャンクションは追跡しない）";
+
+/// `path` の要素のうち `root` より下のもの（`root` の下にないパスは、ドライブのルートより下の
+/// すべて）に、リンクがあるか。調べられない要素があれば `Err`。
+///
+/// `symlink_metadata` は途中のリンクをたどるので、上の要素から順に調べ、リンクで打ち切る。
+fn has_link_below(path: &Path, root: &Path) -> std::io::Result<bool> {
+    let skip = if path.starts_with(root) {
+        root.components().count()
+    } else {
+        0
+    };
+    let mut current = PathBuf::new();
+    for (index, component) in path.components().enumerate() {
+        current.push(component);
+        if index < skip || !matches!(component, Component::Normal(_)) {
+            continue;
+        }
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => return Ok(true),
+            Ok(_) => {}
+            // 存在しないときは、後の `is_file` に任せる
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(false)
+}
+
+/// `root` を走査して、ファイルを `on_file` に渡す。フォルダは `open` で開く。
+///
+/// フォルダを開くと、その名前を Windows が別の名前に読み替えた先（隣のリンクの行き先）まで
+/// 開くことがある。そのため、開くのはフォルダ除外・名前の検査・リンクの検査を通ったものだけにする。
+/// `root` 自身は名前を調べず、リンクでも開く。
+///
+/// 深い階層でスタックがあふれないように、再帰せず、これから開くフォルダを積んで回す。
+fn walk_folder<E>(
+    root: &Path,
+    include_subfolders: bool,
+    excluded: &[glob::Pattern],
+    sender: &mpsc::Sender<SearchMsg>,
+    mut open: impl FnMut(&Path) -> std::io::Result<E>,
+    mut on_file: impl FnMut(PathBuf),
+) where
+    E: Iterator<Item = std::io::Result<std::fs::DirEntry>>,
+{
+    let report = |path: &Path, err: &std::io::Error| {
+        let _ = sender.send(walk_error_msg(path, err, root));
+    };
+    let not_target = |path: &Path, reason: &str| {
+        let relative = relative_display_path(path, root);
+        let _ = sender.send(SearchMsg::NotTarget(relative, reason.to_string()));
+    };
+
+    let file_type = match std::fs::symlink_metadata(root) {
+        Ok(meta) => meta.file_type(),
+        Err(err) => return report(root, &err),
+    };
+    if file_type.is_symlink() {
+        // 行き先がフォルダなら開く。リンク自体も対象外として通知する（相対パスは空になる）
+        match std::fs::metadata(root) {
+            Err(err) => return report(root, &err),
+            Ok(meta) => {
+                not_target(root, LINK_REASON);
+                if !meta.is_dir() {
+                    return;
+                }
+            }
+        }
+    } else if !file_type.is_dir() {
+        return on_file(root.to_path_buf());
+    }
+
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let entries = match open(&dir) {
+            Ok(entries) => entries,
+            Err(err) => {
+                report(&dir, &err);
+                continue;
+            }
+        };
+        let found_from = pending.len();
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                // どの項目で失敗したかは分からないので、ルートのパスで通知する
+                Err(err) => {
+                    report(root, &err);
+                    continue;
+                }
+            };
+            let path = entry.path();
+            // リンクはたどらない（ジャンクションも `is_symlink` になる）
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(err) => {
+                    report(&path, &err);
+                    continue;
+                }
+            };
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            // 除外したリンクを「追跡しないリンク」の通知に流さないよう、リンクも名前で除外する
+            if (file_type.is_dir() || file_type.is_symlink()) && !excluded.is_empty() {
+                let lower = name.to_lowercase();
+                if excluded.iter().any(|p| p.matches(&lower)) {
+                    continue;
+                }
+            }
+            if let Some(reason) = rejected_name_reason(&name) {
+                not_target(&path, reason);
+            } else if file_type.is_symlink() {
+                // リンクは追跡しない（リンク先が UNC だと S-9 を迂回して SMB 認証が走る）。
+                // 黙って消えると中身を検索したように見えるため、対象外として通知する
+                not_target(&path, LINK_REASON);
+            } else if file_type.is_dir() {
+                if include_subfolders {
+                    pending.push(path);
+                }
+            } else if file_type.is_file() {
+                on_file(path);
+            }
+        }
+        // 積んだ順の逆から取り出すので、並びを返して一覧の順に開く（通知もその順になる）
+        pending[found_from..].reverse();
+    }
 }
 
 /// 検索対象のファイル一覧を作る。
 ///
-/// ドリルダウン指定があればそのリストを、なければ `WalkDir` でフォルダを走査する。
+/// ドリルダウン指定があればそのリストを、なければ [`walk_folder`] でフォルダを走査する。
 /// 続けてサイズ上限（S-6）・更新日時・ファイル名グロブでふるいにかける。
 /// 対象外・スキップは走査中に `NotTarget` / `Skipped` として通知する。
 ///
@@ -179,23 +323,32 @@ fn enumerate_target_files(
     sender: &mpsc::Sender<SearchMsg>,
 ) -> Option<Vec<PathBuf>> {
     let mut files: Vec<PathBuf> = if !criteria.restrict_to_files.is_empty() {
-        // ドリルダウン: WalkDir をスキップ → 「対象外」スキップ通知を発生させない
+        // ドリルダウン: 走査をせず → 「対象外」スキップ通知を発生させない
+        // ただし、前回の検索の後でリンクに差し替わったものは通知して読まない
         let mut f: Vec<PathBuf> = criteria
             .restrict_to_files
             .iter()
+            .filter(|f| {
+                let relative = || relative_display_path(f, &criteria.folder_path);
+                let msg = match has_link_below(f, &criteria.folder_path) {
+                    Ok(false) => return true,
+                    Ok(true) => SearchMsg::NotTarget(relative(), LINK_REASON.to_string()),
+                    Err(err) => SearchMsg::Skipped(
+                        relative(),
+                        format!("リンクかどうかを確認できません（{err}）"),
+                    ),
+                };
+                let _ = sender.send(msg);
+                false
+            })
+            // `is_file` はリンクをたどるので、上の判定より後に置く
             .filter(|f| f.is_file())
             .cloned()
             .collect();
         f.sort();
         f
     } else {
-        // 通常検索: WalkDir でフォルダを走査
-        let walker = if criteria.include_subfolders {
-            WalkDir::new(&criteria.folder_path)
-        } else {
-            WalkDir::new(&criteria.folder_path).max_depth(1)
-        };
-
+        // 通常検索: フォルダを走査
         // フォルダ除外パターンをビルド（exclude_filter と同じグロブ構文・大文字小文字同一視）
         // 無効なパターンは黙って捨てず通知し、有効なパターンで続ける（`exclude_filter` と同じ）
         let mut invalid_excl_folders: Vec<String> = Vec::new();
@@ -220,62 +373,32 @@ fn enumerate_target_files(
         }
 
         let mut found: Vec<PathBuf> = Vec::new();
-        for entry in walker
-            .into_iter()
-            .filter_entry(|e| {
-                // ルートフォルダ自体は除外しない。サブフォルダのみ名前チェック
-                // ジャンクションの file_type は dir ではなく symlink。除外したリンクを
-                // 下の「追跡しないリンク」通知に流さないよう、リンクも名前で除外する
-                let dir_like = e.file_type().is_dir() || e.file_type().is_symlink();
-                if !excl_folder_pats.is_empty() && dir_like && e.depth() > 0 {
-                    let name = e.file_name().to_string_lossy().to_lowercase();
-                    !excl_folder_pats.iter().any(|p| p.matches(&name))
-                } else {
-                    true
+        walk_folder(
+            &criteria.folder_path,
+            criteria.include_subfolders,
+            &excl_folder_pats,
+            sender,
+            |dir| std::fs::read_dir(dir),
+            |path| {
+                let name = path.file_name().unwrap_or(path.as_os_str());
+                if name.to_string_lossy().starts_with("~$") {
+                    return;
                 }
-            })
-            .filter_map(|e| match e {
-                Ok(entry) => Some(entry),
-                Err(err) => {
-                    // 黙って捨てると「該当なし」と区別できないため、スキップ一覧に載せる
-                    let _ = sender.send(walk_error_msg(&err, &criteria.folder_path));
-                    None
-                }
-            })
-            .filter(|e| {
-                // リンクは追跡しない（リンク先が UNC だと S-9 を迂回して SMB 認証が走る）。
-                // 黙って消えると中身を検索したように見えるため、対象外として通知する
-                if e.file_type().is_symlink() {
-                    let relative = relative_display_path(e.path(), &criteria.folder_path);
-                    let _ = sender.send(SearchMsg::NotTarget(
-                        relative,
-                        "リンク（シンボリックリンク・ジャンクションは追跡しない）".to_string(),
-                    ));
-                    return false;
-                }
-                true
-            })
-            .filter(|e| e.file_type().is_file())
-        {
-            let name = entry.file_name().to_string_lossy();
-            if name.starts_with("~$") {
-                continue;
-            }
-            let path = entry.path().to_path_buf();
-            let ext_lower = crate::parser_registry::ext_key(&path);
+                let ext_lower = crate::parser_registry::ext_key(&path);
 
-            if is_target_extension(&ext_lower, criteria) {
-                found.push(path);
-            } else {
-                let relative = relative_display_path(&path, &criteria.folder_path);
-                let reason = if BINARY_EXTS.contains(&ext_lower.as_str()) {
-                    "バイナリ形式（拡張子）"
+                if is_target_extension(&ext_lower, criteria) {
+                    found.push(path);
                 } else {
-                    "検索対象外の拡張子"
-                };
-                let _ = sender.send(SearchMsg::NotTarget(relative, reason.to_string()));
-            }
-        }
+                    let relative = relative_display_path(&path, &criteria.folder_path);
+                    let reason = if BINARY_EXTS.contains(&ext_lower.as_str()) {
+                        "バイナリ形式（拡張子）"
+                    } else {
+                        "検索対象外の拡張子"
+                    };
+                    let _ = sender.send(SearchMsg::NotTarget(relative, reason.to_string()));
+                }
+            },
+        );
         found.sort();
         found
     };
@@ -1665,6 +1788,10 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let files = enumerate_target_files(criteria, &tx);
         drop(tx);
+        (files, collect_msgs(rx))
+    }
+
+    fn collect_msgs(rx: mpsc::Receiver<SearchMsg>) -> EnumMsgs {
         let mut msgs = EnumMsgs::default();
         for m in rx.iter() {
             match m {
@@ -1674,7 +1801,7 @@ mod tests {
                 _ => {}
             }
         }
-        (files, msgs)
+        msgs
     }
 
     /// パスの末尾のファイル名だけを（列挙順のまま）取り出す。
@@ -1693,6 +1820,613 @@ mod tests {
             include_subfolders: true,
             ..Default::default()
         }
+    }
+
+    const TRAILING: &str = "末尾が「.」か空白の名前（Windows が別の名前として扱う）";
+    const RESERVED: &str = "Windows の予約名（デバイスとして扱われることがある）";
+
+    #[test]
+    fn rejected_name_reason_covers_trailing_dot_space_and_reserved_names() {
+        for name in ["a.", "a.txt.", "a ", "a.txt ", "...", "nul."] {
+            assert_eq!(rejected_name_reason(name), Some(TRAILING), "{name:?}");
+        }
+        for name in [
+            "CON",
+            "con",
+            "PRN",
+            "Aux",
+            "NUL",
+            "nul.txt",
+            "NUL .txt",
+            "nul.tar.gz",
+            "COM1",
+            "com9",
+            "LPT1",
+            "lpt9.log",
+            "COM¹",
+            "COM²",
+            "COM³",
+            "LPT¹",
+            "LPT²",
+            "LPT³",
+            "CONIN$",
+            "conout$.txt",
+        ] {
+            assert_eq!(rejected_name_reason(name), Some(RESERVED), "{name:?}");
+        }
+        for name in [
+            "console.txt",
+            "COM10.txt",
+            "auxiliary",
+            "COM0",
+            "LPT0",
+            "COM",
+            "nu",
+            "a.nul",
+            " nul",
+            "CONIN",
+            ".nul",
+        ] {
+            assert_eq!(rejected_name_reason(name), None, "{name:?}");
+        }
+    }
+
+    /// 通知をパスの順に並べる。
+    #[cfg(windows)]
+    fn sorted(mut v: Vec<(String, String)>) -> Vec<(String, String)> {
+        v.sort();
+        v
+    }
+
+    #[cfg(windows)]
+    fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
+        v.iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect()
+    }
+
+    /// Win32 は末尾の `.` を無視するので、`link.` に入ると隣の `link` の行き先が列挙される。
+    #[cfg(windows)]
+    #[test]
+    fn enumerate_does_not_reach_a_sibling_link_through_a_trailing_dot_folder() {
+        use crate::test_links::{VerbatimTempDir, junction, verbatim};
+        let root = VerbatimTempDir::new();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("inner.txt"), "x").unwrap();
+        junction(&root.path().join("link"), outside.path());
+        std::fs::create_dir(verbatim(&root.path().join("link."))).unwrap();
+
+        let (files, msgs) = run_enumerate(&text_criteria(root.path()));
+
+        assert_eq!(files.unwrap(), Vec::<PathBuf>::new());
+        assert_eq!(
+            sorted(msgs.not_target),
+            pairs(&[
+                (
+                    "link",
+                    "リンク（シンボリックリンク・ジャンクションは追跡しない）"
+                ),
+                ("link.", TRAILING),
+            ])
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn enumerate_reports_files_ending_with_dot_or_space() {
+        use crate::test_links::{VerbatimTempDir, verbatim};
+        let root = VerbatimTempDir::new();
+        for name in ["ok.txt", "dot.txt.", "space.txt "] {
+            std::fs::write(verbatim(&root.path().join(name)), "x").unwrap();
+        }
+
+        let (files, msgs) = run_enumerate(&text_criteria(root.path()));
+
+        assert_eq!(file_names(&files.unwrap()), ["ok.txt"]);
+        assert_eq!(
+            sorted(msgs.not_target),
+            pairs(&[("dot.txt.", TRAILING), ("space.txt ", TRAILING)])
+        );
+    }
+
+    /// `x` と `x.` を重ねても、`x.` から `x` をたどり直さない（各ファイルは 1 回）。
+    #[cfg(windows)]
+    #[test]
+    fn enumerate_lists_each_file_once_under_stacked_trailing_dot_folders() {
+        use crate::test_links::{VerbatimTempDir, verbatim};
+        fn fill(dir: &Path, depth: usize) {
+            std::fs::write(verbatim(&dir.join("f.txt")), "x").unwrap();
+            if depth == 0 {
+                return;
+            }
+            for name in ["x", "x."] {
+                // `dir` が `x.` の下でも読み替えられないよう、`\\?\` 付きのまま重ねる
+                let child = dir.join(name);
+                std::fs::create_dir(verbatim(&child)).unwrap();
+                fill(&child, depth - 1);
+            }
+        }
+        let root = VerbatimTempDir::new();
+        fill(root.path(), 3);
+
+        let (files, msgs) = run_enumerate(&text_criteria(root.path()));
+
+        let files: Vec<String> = files
+            .unwrap()
+            .iter()
+            .map(|p| relative_display_path(p, root.path()))
+            .collect();
+        assert_eq!(files, ["f.txt", r"x\f.txt", r"x\x\f.txt", r"x\x\x\f.txt"]);
+        assert_eq!(
+            sorted(msgs.not_target),
+            pairs(&[("x.", TRAILING), (r"x\x.", TRAILING), (r"x\x\x.", TRAILING)])
+        );
+        assert!(msgs.skipped.is_empty(), "{:?}", msgs.skipped);
+    }
+
+    /// `NUL` は 0 バイトとして読めてしまうので、黙って漏らさず対象外にする。
+    #[cfg(windows)]
+    #[test]
+    fn enumerate_reports_reserved_names_and_does_not_enter_reserved_folders() {
+        use crate::test_links::{VerbatimTempDir, verbatim};
+        let root = VerbatimTempDir::new();
+        for name in ["NUL", "COM10.txt"] {
+            std::fs::write(verbatim(&root.path().join(name)), "x").unwrap();
+        }
+        let aux = root.path().join("aux");
+        std::fs::create_dir(verbatim(&aux)).unwrap();
+        std::fs::write(verbatim(&aux.join("in.txt")), "x").unwrap();
+
+        let (files, msgs) = run_enumerate(&text_criteria(root.path()));
+
+        assert_eq!(file_names(&files.unwrap()), ["COM10.txt"]);
+        assert_eq!(
+            sorted(msgs.not_target),
+            pairs(&[("NUL", RESERVED), ("aux", RESERVED)])
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn enumerate_keeps_folder_exclusion_silent_for_trailing_dot_folders() {
+        use crate::test_links::{VerbatimTempDir, verbatim};
+        let root = VerbatimTempDir::new();
+        std::fs::create_dir(verbatim(&root.path().join("x."))).unwrap();
+        let criteria = SearchCriteria {
+            exclude_folder_pattern: "x.".to_string(),
+            ..text_criteria(root.path())
+        };
+
+        let (_, msgs) = run_enumerate(&criteria);
+
+        assert!(msgs.not_target.is_empty(), "{:?}", msgs.not_target);
+    }
+
+    /// 検索フォルダ自身の名前は調べない（`\\?\` 付きで渡せば読み替えは起きない）。
+    #[cfg(windows)]
+    #[test]
+    fn enumerate_does_not_reject_the_search_folder_by_name() {
+        use crate::test_links::{VerbatimTempDir, verbatim};
+        let root = VerbatimTempDir::new();
+        let folder = verbatim(&root.path().join("d."));
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("ok.txt"), "x").unwrap();
+
+        let (files, msgs) = run_enumerate(&text_criteria(&folder));
+
+        assert_eq!(file_names(&files.unwrap()), ["ok.txt"]);
+        assert!(msgs.not_target.is_empty(), "{:?}", msgs.not_target);
+    }
+
+    const LINK: &str = "リンク（シンボリックリンク・ジャンクションは追跡しない）";
+
+    fn drilldown_criteria(dir: &Path, files: &[PathBuf]) -> SearchCriteria {
+        SearchCriteria {
+            restrict_to_files: files.to_vec(),
+            ..text_criteria(dir)
+        }
+    }
+
+    /// 前回の結果のファイルがリンクに差し替わっていたら、行き先を読まない。
+    #[cfg(windows)]
+    #[test]
+    fn drilldown_does_not_read_a_file_replaced_by_a_link() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, "x").unwrap();
+        let kept = root.path().join("kept.txt");
+        std::fs::write(&kept, "x").unwrap();
+        let replaced = root.path().join("replaced.txt");
+        if !crate::test_links::symlink_file(&replaced, &secret) {
+            return;
+        }
+
+        let (files, msgs) =
+            run_enumerate(&drilldown_criteria(root.path(), &[kept.clone(), replaced]));
+
+        assert_eq!(files.unwrap(), [kept]);
+        assert_eq!(msgs.not_target, pairs(&[("replaced.txt", LINK)]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drilldown_does_not_read_through_a_folder_replaced_by_a_junction() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(outside.path().join("deep")).unwrap();
+        std::fs::write(outside.path().join("deep").join("a.txt"), "x").unwrap();
+        crate::test_links::junction(&root.path().join("sub"), outside.path());
+        let target = root.path().join("sub").join("deep").join("a.txt");
+
+        let (files, msgs) = run_enumerate(&drilldown_criteria(root.path(), &[target]));
+
+        assert_eq!(files.unwrap(), Vec::<PathBuf>::new());
+        assert_eq!(msgs.not_target, pairs(&[(r"sub\deep\a.txt", LINK)]));
+    }
+
+    /// 検索フォルダ自身（とその上）のリンクは許す。
+    #[cfg(windows)]
+    #[test]
+    fn drilldown_allows_the_search_folder_itself_to_be_a_link() {
+        let real = tempfile::tempdir().unwrap();
+        std::fs::write(real.path().join("a.txt"), "x").unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("root");
+        crate::test_links::junction(&root, real.path());
+
+        let (files, msgs) = run_enumerate(&drilldown_criteria(&root, &[root.join("a.txt")]));
+
+        assert_eq!(files.unwrap(), [root.join("a.txt")]);
+        assert!(msgs.not_target.is_empty(), "{:?}", msgs.not_target);
+    }
+
+    /// 検索フォルダの下にないパスは、ドライブのルートより下をすべて調べる。
+    #[cfg(windows)]
+    #[test]
+    fn drilldown_checks_every_component_of_a_path_outside_the_search_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let real = tempfile::tempdir().unwrap();
+        std::fs::write(real.path().join("a.txt"), "x").unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let link = other.path().join("link");
+        crate::test_links::junction(&link, real.path());
+
+        let (files, msgs) = run_enumerate(&drilldown_criteria(root.path(), &[link.join("a.txt")]));
+
+        assert_eq!(files.unwrap(), Vec::<PathBuf>::new());
+        assert_eq!(msgs.not_target.len(), 1, "{:?}", msgs.not_target);
+        assert_eq!(msgs.not_target[0].1, LINK);
+    }
+
+    // ─── 走査の起点と深さ ───
+
+    #[test]
+    fn enumerate_a_file_given_as_the_search_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a.txt", "a.exe", "~$a.txt"] {
+            std::fs::write(dir.path().join(name), "x").unwrap();
+        }
+
+        let (files, msgs) = run_enumerate(&text_criteria(&dir.path().join("a.txt")));
+        assert_eq!(files.unwrap(), [dir.path().join("a.txt")]);
+        assert!(msgs.not_target.is_empty() && msgs.skipped.is_empty());
+
+        let (files, msgs) = run_enumerate(&text_criteria(&dir.path().join("a.exe")));
+        assert!(files.unwrap().is_empty());
+        assert_eq!(msgs.not_target, pairs(&[("", "バイナリ形式（拡張子）")]));
+
+        let (files, msgs) = run_enumerate(&text_criteria(&dir.path().join("~$a.txt")));
+        assert!(files.unwrap().is_empty());
+        assert!(msgs.not_target.is_empty() && msgs.skipped.is_empty());
+    }
+
+    /// 起点を調べられないときは、絶対パスのままスキップに載せる。
+    fn assert_root_is_skipped(root: &Path) {
+        let (files, msgs) = run_enumerate(&text_criteria(root));
+        assert!(files.unwrap().is_empty());
+        assert!(msgs.not_target.is_empty(), "{:?}", msgs.not_target);
+        assert_eq!(msgs.skipped.len(), 1, "{:?}", msgs.skipped);
+        assert_eq!(msgs.skipped[0].0, root.to_string_lossy());
+        let reason = &msgs.skipped[0].1;
+        assert!(reason.starts_with("フォルダを読み取れません（"), "{reason}");
+        assert!(reason.contains("os error "), "{reason}");
+    }
+
+    #[test]
+    fn enumerate_a_missing_search_folder_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_root_is_skipped(&dir.path().join("missing"));
+        assert_root_is_skipped(Path::new(""));
+    }
+
+    /// 検索フォルダがリンクなら行き先を開く。リンク自体も、相対パスが空の対象外として通知される。
+    #[cfg(windows)]
+    #[test]
+    fn enumerate_a_junction_given_as_the_search_folder() {
+        let real = tempfile::tempdir().unwrap();
+        std::fs::write(real.path().join("a.txt"), "x").unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("root");
+        crate::test_links::junction(&root, real.path());
+
+        let (files, msgs) = run_enumerate(&text_criteria(&root));
+        assert_eq!(files.unwrap(), [root.join("a.txt")]);
+        assert_eq!(msgs.not_target, pairs(&[("", LINK)]));
+        assert!(msgs.skipped.is_empty(), "{:?}", msgs.skipped);
+
+        let dangling = parent.path().join("dangling");
+        crate::test_links::junction(&dangling, &parent.path().join("missing"));
+        assert_root_is_skipped(&dangling);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn enumerate_a_file_link_given_as_the_search_folder_reads_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+        let link = dir.path().join("link.txt");
+        if !crate::test_links::symlink_file(&link, &dir.path().join("a.txt")) {
+            return;
+        }
+
+        let (files, msgs) = run_enumerate(&text_criteria(&link));
+
+        assert!(files.unwrap().is_empty());
+        assert_eq!(msgs.not_target, pairs(&[("", LINK)]));
+    }
+
+    /// サブフォルダを含めないときも、直下の名前とリンクは通知する。
+    #[cfg(windows)]
+    #[test]
+    fn enumerate_without_subfolders_still_reports_direct_entries() {
+        use crate::test_links::{VerbatimTempDir, junction, verbatim};
+        let root = VerbatimTempDir::new();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.txt"), "x").unwrap();
+        for name in ["sub", "d.", "aux", "skip"] {
+            let dir = root.path().join(name);
+            std::fs::create_dir(verbatim(&dir)).unwrap();
+            std::fs::write(verbatim(&dir).join("in.txt"), "x").unwrap();
+        }
+        junction(&root.path().join("link"), outside.path());
+        let criteria = SearchCriteria {
+            include_subfolders: false,
+            exclude_folder_pattern: "skip".to_string(),
+            ..text_criteria(root.path())
+        };
+
+        let (files, msgs) = run_enumerate(&criteria);
+
+        assert_eq!(files.unwrap(), [root.path().join("a.txt")]);
+        assert_eq!(
+            sorted(msgs.not_target),
+            pairs(&[("aux", RESERVED), ("d.", TRAILING), ("link", LINK)])
+        );
+        assert!(msgs.skipped.is_empty(), "{:?}", msgs.skipped);
+    }
+
+    /// 深い階層（パスは 260 文字を超える）でも最後まで列挙し、パスには `\\?\` を付けない。
+    #[cfg(windows)]
+    #[test]
+    fn enumerate_reaches_the_bottom_of_a_deep_tree() {
+        use crate::test_links::{VerbatimTempDir, verbatim};
+        let root = VerbatimTempDir::new();
+        let mut deep = root.path().to_path_buf();
+        for _ in 0..200 {
+            deep.push("d");
+        }
+        std::fs::create_dir_all(verbatim(&deep)).unwrap();
+        std::fs::write(verbatim(&deep.join("bottom.txt")), "x").unwrap();
+        assert!(deep.as_os_str().len() > 260);
+
+        let (files, msgs) = run_enumerate(&text_criteria(root.path()));
+
+        assert_eq!(files.unwrap(), [deep.join("bottom.txt")]);
+        assert!(msgs.skipped.is_empty(), "{:?}", msgs.skipped);
+        assert!(msgs.not_target.is_empty(), "{:?}", msgs.not_target);
+    }
+
+    // ─── walk_folder が開くフォルダ ───
+
+    /// `walk_folder` を実行して、開いたパス（順不同）と、渡されたファイルと通知を返す。
+    fn run_walk(
+        root: &Path,
+        include_subfolders: bool,
+        excluded: &[&str],
+    ) -> (Vec<PathBuf>, Vec<PathBuf>, EnumMsgs) {
+        let (tx, rx) = mpsc::channel();
+        let excluded: Vec<glob::Pattern> = excluded
+            .iter()
+            .map(|p| glob::Pattern::new(p).unwrap())
+            .collect();
+        let mut opened = Vec::new();
+        let mut files = Vec::new();
+        walk_folder(
+            root,
+            include_subfolders,
+            &excluded,
+            &tx,
+            |dir| {
+                opened.push(dir.to_path_buf());
+                std::fs::read_dir(dir)
+            },
+            |file| files.push(file),
+        );
+        drop(tx);
+        opened.sort();
+        files.sort();
+        (opened, files, collect_msgs(rx))
+    }
+
+    /// `ok` と、外すはずの `rejected` を作り、開いたのが起点と `ok` だけであることを確かめる。
+    #[cfg(windows)]
+    fn assert_never_opened(rejected: &str, excluded: &[&str]) {
+        use crate::test_links::{VerbatimTempDir, verbatim};
+        let root = VerbatimTempDir::new();
+        for name in ["ok", rejected] {
+            let dir = root.path().join(name);
+            std::fs::create_dir(verbatim(&dir)).unwrap();
+            std::fs::create_dir(verbatim(&dir).join("inner")).unwrap();
+        }
+
+        let (opened, _, _) = run_walk(root.path(), true, excluded);
+
+        let ok = root.path().join("ok");
+        assert_eq!(
+            opened,
+            [root.path().to_path_buf(), ok.clone(), ok.join("inner")],
+            "{rejected}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn walk_never_opens_a_trailing_dot_folder() {
+        assert_never_opened("d.", &[]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn walk_never_opens_a_reserved_name_folder() {
+        assert_never_opened("aux", &[]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn walk_never_opens_an_excluded_folder() {
+        assert_never_opened("skip", &["skip"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn walk_never_opens_a_junction() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(outside.path().join("inner")).unwrap();
+        std::fs::create_dir(root.path().join("ok")).unwrap();
+        crate::test_links::junction(&root.path().join("link"), outside.path());
+
+        let (opened, _, msgs) = run_walk(root.path(), true, &[]);
+
+        assert_eq!(opened, [root.path().to_path_buf(), root.path().join("ok")]);
+        assert_eq!(msgs.not_target, pairs(&[("link", LINK)]));
+    }
+
+    #[test]
+    fn walk_opens_only_the_root_without_subfolders() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("sub")).unwrap();
+        std::fs::write(root.path().join("a.txt"), "x").unwrap();
+
+        let (opened, files, _) = run_walk(root.path(), false, &[]);
+
+        assert_eq!(opened, [root.path().to_path_buf()]);
+        assert_eq!(files, [root.path().join("a.txt")]);
+    }
+
+    /// `link.` を開くと、隣の `link` の行き先（UNC）に接続する。
+    /// 検査が壊れても外に出ないよう、行き先はループバックにする。
+    #[cfg(windows)]
+    #[test]
+    fn walk_does_not_connect_through_a_trailing_dot_folder_beside_a_unc_link() {
+        use crate::test_links::{VerbatimTempDir, symlink_dir, verbatim};
+        let root = VerbatimTempDir::new();
+        let link = root.path().join("link");
+        if !symlink_dir(&link, Path::new(r"\\127.0.0.1\og-no-such-share")) {
+            return;
+        }
+        std::fs::create_dir(verbatim(&root.path().join("link."))).unwrap();
+
+        for include_subfolders in [true, false] {
+            let (opened, _, msgs) = run_walk(root.path(), include_subfolders, &[]);
+
+            assert_eq!(opened, [root.path().to_path_buf()], "{include_subfolders}");
+            // 検索の列挙でも、接続の失敗（スキップ）は出ない
+            let criteria = SearchCriteria {
+                include_subfolders,
+                ..text_criteria(root.path())
+            };
+            let (_, searched) = run_enumerate(&criteria);
+            assert!(searched.skipped.is_empty(), "{:?}", searched.skipped);
+            assert!(msgs.skipped.is_empty(), "{:?}", msgs.skipped);
+            assert_eq!(
+                sorted(msgs.not_target),
+                pairs(&[("link", LINK), ("link.", TRAILING)]),
+                "{include_subfolders}"
+            );
+        }
+    }
+
+    /// 開けないフォルダと、途中で読めなくなった項目はスキップに載せて、ほかの走査を続ける。
+    #[test]
+    fn walk_reports_unreadable_folders_and_entries_and_continues() {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["locked", "ok"] {
+            std::fs::create_dir(root.path().join(name)).unwrap();
+            std::fs::write(root.path().join(name).join("a.txt"), "x").unwrap();
+        }
+        let denied = || std::io::Error::from_raw_os_error(5);
+        let (tx, rx) = mpsc::channel();
+        let mut files = Vec::new();
+
+        walk_folder(
+            root.path(),
+            true,
+            &[],
+            &tx,
+            |dir| {
+                if dir.ends_with("locked") {
+                    return Err(denied());
+                }
+                // 起点の列挙は、途中で 1 回失敗してから項目を返す
+                let failure = (dir == root.path()).then(|| Err(denied()));
+                Ok(failure.into_iter().chain(std::fs::read_dir(dir)?))
+            },
+            |file| files.push(file),
+        );
+        drop(tx);
+
+        let msgs = collect_msgs(rx);
+        let reason = format!("フォルダを読み取れません（{}）", denied());
+        assert_eq!(
+            sorted(msgs.skipped),
+            sorted(vec![
+                (root.path().to_string_lossy().into_owned(), reason.clone()),
+                ("locked".to_string(), reason),
+            ])
+        );
+        assert_eq!(files, [root.path().join("ok").join("a.txt")]);
+    }
+
+    #[test]
+    fn a_missing_file_is_not_a_link() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("sub").join("a.txt");
+        assert!(!has_link_below(&missing, root.path()).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drilldown_does_not_read_a_file_whose_links_cannot_be_checked() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("a.txt"), "x").unwrap();
+        let link = root.path().join("sub");
+        crate::test_links::junction(&link, outside.path());
+        let mut denied = crate::test_links::Denied::default();
+        denied.hide_attributes(&link);
+
+        let (files, msgs) = run_enumerate(&drilldown_criteria(root.path(), &[link.join("a.txt")]));
+
+        assert_eq!(files.unwrap(), Vec::<PathBuf>::new());
+        assert_eq!(msgs.skipped.len(), 1, "{:?}", msgs.skipped);
+        assert_eq!(msgs.skipped[0].0, r"sub\a.txt");
+        let reason = &msgs.skipped[0].1;
+        assert!(
+            reason.starts_with("リンクかどうかを確認できません（"),
+            "{reason}"
+        );
     }
 
     /// S-6: 上限ちょうどのファイルは通し、1 バイト超えたものだけを「サイズ超過」にする。

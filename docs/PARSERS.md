@@ -27,7 +27,6 @@
 | `encoding_rs` | Apache-2.0 OR MIT AND BSD-3-Clause | 判定されたエンコーディングでのデコード |
 | `regex` | Apache-2.0 OR MIT | 検索パターンのコンパイルと照合。`matcher.rs` でラップ |
 | `rayon` | Apache-2.0 OR MIT | ファイル単位の並列検索処理（スレッドプール管理） |
-| `walkdir` | MIT OR Unlicense | 再帰的ディレクトリ探索 |
 
 ## 制限事項
 

@@ -238,6 +238,34 @@ pub fn existing_conflicts(selected: &Path, targets: &SaveTargets) -> Vec<PathBuf
         .collect()
 }
 
+/// 利用者が選んでいない書き出し先が、リンクか、リンクかどうかを確認できないなら失敗にする（確認ダイアログより前に呼ぶ）。
+pub fn reject_link_targets(selected: &Path, targets: &SaveTargets) -> std::io::Result<()> {
+    let appended_csv = (targets.results_csv != selected).then_some(&targets.results_csv);
+    reject_links(
+        appended_csv
+            .into_iter()
+            .chain([&targets.skipped_csv, &targets.criteria_json]),
+    )
+}
+
+/// `paths` のどれかがリンクか、調べられなければ失敗にする。行き先がないリンクは `try_exists` が `false` になり、
+/// 確認なしでリンク先に書いてしまうので、リンクそのものを調べる。
+fn reject_links<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> std::io::Result<()> {
+    for path in paths {
+        let problem = match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                "がリンク（シンボリックリンク・ジャンクション）のため、保存できません".to_string()
+            }
+            Ok(_) => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => format!("がリンクかどうかを確認できないため、保存できません（{err}）"),
+        };
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        return Err(std::io::Error::other(format!("{name} {problem}")));
+    }
+    Ok(())
+}
+
 /// [`existing_conflicts`] の確認ダイアログの文面。
 pub fn overwrite_message(
     conflicts: &[PathBuf],
@@ -264,6 +292,7 @@ pub fn overwrite_message(
 /// - 条件 JSON: 常に書く
 ///
 /// 上書き・削除の確認は呼び出し側が [`existing_conflicts`] を使って済ませておく。
+/// スキップ一覧か条件 JSON が、リンクかリンクかどうかを確認できないなら、何も書かずに失敗にする。
 /// `search_folder` は結果を出した検索のフォルダ。
 pub fn save_results(
     targets: &SaveTargets,
@@ -272,6 +301,8 @@ pub fn save_results(
     search_folder: &Path,
     criteria: &FormState,
 ) -> std::io::Result<()> {
+    // 確認の後にリンクが置かれた場合に備え、何かを書く前にもう一度調べる
+    reject_links([&targets.skipped_csv, &targets.criteria_json])?;
     write_results_csv(&targets.results_csv, results)?;
     if !skipped.is_empty() {
         write_skipped_csv(&targets.skipped_csv, skipped, search_folder)?;
@@ -566,6 +597,92 @@ mod tests {
         assert!(dir.path().join("other_スキップ.csv").exists());
         assert!(dir.path().join("skipped.csv").exists());
         Ok(())
+    }
+
+    /// 付随ファイルが行き先のないリンクなら、リンク先を作らず、結果 CSV も書かない。
+    #[cfg(windows)]
+    #[test]
+    fn save_writes_nothing_when_a_companion_file_is_a_dangling_link() {
+        for companion in ["x_条件.json", "x_スキップ.csv"] {
+            let dir = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let victim = outside.path().join("victim");
+            if !crate::test_links::symlink_file(&dir.path().join(companion), &victim) {
+                return;
+            }
+
+            let skipped = one_skip("a.docx");
+            let error = save(dir.path(), "x.csv", &[], &skipped, dir.path())
+                .err()
+                .expect("失敗するはず");
+
+            assert!(error.to_string().contains(companion), "{error}");
+            assert!(error.to_string().contains("リンク"), "{error}");
+            assert!(!victim.exists(), "{companion}: リンク先ができた");
+            assert!(!dir.path().join("x.csv").exists(), "{companion}");
+        }
+    }
+
+    /// ジャンクションもリンクとして断る。スキップが 0 件でも、リンクは消さない。
+    #[cfg(windows)]
+    #[test]
+    fn save_keeps_a_junction_in_place_of_a_companion_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("x_スキップ.csv");
+        crate::test_links::junction(&link, &dir.path().join("missing"));
+
+        assert!(save(dir.path(), "x.csv", &[], &[], dir.path()).is_err());
+
+        assert!(std::fs::symlink_metadata(&link).is_ok(), "リンクを消した");
+        assert!(!dir.path().join("x.csv").exists());
+    }
+
+    /// 保存の前の検査は、`.csv` を足して作った結果 CSV も対象にする。選んだパスは対象にしない。
+    #[cfg(windows)]
+    #[test]
+    fn link_check_covers_the_files_the_user_did_not_select() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let check = |name: &str| {
+            let selected = dir.path().join(name);
+            reject_link_targets(&selected, &save_targets(&selected))
+        };
+        assert!(check("x").is_ok());
+
+        crate::test_links::junction(&dir.path().join("x.csv"), &missing);
+        let error = check("x").expect_err("足した .csv がリンク");
+        assert!(error.to_string().contains("x.csv"), "{error}");
+        assert!(check("x.csv").is_ok(), "選んだパスそのもの");
+
+        for name in ["y_条件.json", "z_スキップ.csv"] {
+            crate::test_links::junction(&dir.path().join(name), &missing);
+        }
+        assert!(check("y.csv").is_err());
+        assert!(check("z.csv").is_err());
+    }
+
+    /// 属性を読めないリンクは `try_exists` が `false` になるので、確かめられなければ書かない。
+    #[cfg(windows)]
+    #[test]
+    fn save_writes_nothing_when_a_companion_file_cannot_be_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("victim");
+        let link = dir.path().join("x_条件.json");
+        if !crate::test_links::symlink_file(&link, &victim) {
+            return;
+        }
+        let mut denied = crate::test_links::Denied::default();
+        denied.hide_attributes(&link);
+
+        let error = save(dir.path(), "x.csv", &[], &[], dir.path())
+            .err()
+            .expect("失敗するはず");
+
+        assert!(error.to_string().contains("x_条件.json"), "{error}");
+        assert!(error.to_string().contains("確認できない"), "{error}");
+        assert!(!victim.exists(), "リンク先ができた");
+        assert!(!dir.path().join("x.csv").exists());
     }
 
     /// 古いスキップ一覧が消せないときは、保存エラーにする。
