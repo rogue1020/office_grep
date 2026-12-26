@@ -88,6 +88,7 @@ mod extraction_coverage;
 mod file_not_contains;
 mod gif_realworld;
 mod matched_terms;
+mod nesting_and_empty_elements;
 mod odf_integration;
 mod office_integration;
 mod pdf_memory;

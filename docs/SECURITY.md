@@ -21,5 +21,6 @@
 | S-15 | `results_view.rs: open_file()` / `app_logic.rs: is_executable_file()` / `shell_open.rs: open_path()` | 実行系ファイル（`.bat` `.cmd` `.ps1` `.vbs` `.js` `.exe` `.lnk` など）は、結果のダブルクリック・Enter・詳細ペインの「ファイルを開く」で OS の関連付けに渡さず、親フォルダを開く（他人から受け取ったフォルダの検索結果から意図せず実行される事故の防止）。末尾の `.` と空白は Windows が無視するため取り除いて判定する。実行系の拡張子の一覧は `app_logic.rs` の `EXECUTABLE_EXTENSIONS`（網羅的ではない。関連付け次第で実行されうる種類が増えたら追記する）。`README` やフォルダ `docs` を開くときに、隣の `README.bat` / `docs.bat` が代わりに起動しないよう、パスの文字列ではなく PIDL を渡して開く（`shell_open.rs`。`ARCHITECTURE.md` DP-UI-14） |
 | S-16 | `odf/mod.rs: push_spaces()` | ODF の空白要素 `<text:s text:c="N"/>` から展開する空白は、1 要素あたり 100 個まで（数十バイトの要素に巨大な個数を指定してメモリを使い切る攻撃への対策。`ARCHITECTURE.md` DP-XML-12） |
 | S-17 | `xlsx.rs: MAX_SHARED_HIT_BYTES` | xlsx の共有文字列を参照するセルのヒットは、文字列の合計が 1 ファイル 256MB まで。超えた分は結果から省き、スキップ一覧に理由を載せる（長い共有文字列 1 つを多数のセルから参照してメモリを使い切る攻撃への対策。`ARCHITECTURE.md` DP-XLSX-8） |
+| S-18 | `xml_util.rs: MAX_XML_DEPTH` | OOXML・ODF の XML の要素の入れ子は 10,000 段まで。超えたら読むのをやめ、スキップ一覧に理由を載せる（パーサーは入れ子ごとに状態を退避するので、深い入れ子でメモリを使い切る攻撃への対策。`ARCHITECTURE.md` DP-XML-13） |
 
 **注:** S-4/S-9/S-11/S-12 は検索実行時に `SearchCriteria` を構築する経路（`build_criteria()` / `start_search()`）で適用され、値の入力元（フォーム直接入力かセッション JSON 読み込みか）を区別しない。S-10（`max_search_threads` のクランプ）はこれらと異なり `apply_session()`（セッション JSON 読み込み時点）でのみ適用される。詳細: `docs/KNOWN_LIMITATIONS.md`「セッション JSON 読み込み時の値は検索実行時のガード・読み込み時点のクランプに依存する」。

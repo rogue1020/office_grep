@@ -450,9 +450,6 @@ impl XmlParseHandler for RelsHandler {
     fn on_start(&mut self, e: &BytesStart<'_>) {
         self.collect(e);
     }
-    fn on_empty(&mut self, e: &BytesStart<'_>) {
-        self.collect(e);
-    }
     fn on_text(&mut self, _text: &str) {}
     fn on_end(&mut self, _e: &BytesEnd<'_>) {}
 }

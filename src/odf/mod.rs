@@ -125,6 +125,18 @@ pub(super) fn push_if_match(
     }
 }
 
+/// ODF の本文ハンドラーが、開始 + 終了として扱わずに無視する空要素。
+///
+/// - 自己閉じの段落 `<text:p/>` `<text:h/>`: 数えると「段落 N」「行 N」「コメントの段落 N」の
+///   番号が変わる
+/// - `<text:span/>`: 中身が無いので無視しても結果は変わらない。`</text:span>` は
+///   どのスパンの終了かを見ずに取り消し線の深さを減らすので、終了として扱うと、
+///   取り消し線のスパンの中の空のスパンでそこから後ろの除外が解けてしまう
+/// - `<text:hidden-text/>`: `span` と同じ理由（隠しテキストの除外が途中で解ける）
+pub(super) fn ignores_empty_element(e: &BytesStart) -> bool {
+    matches!(e.local_name().as_ref(), "p" | "h" | "span" | "hidden-text")
+}
+
 /// `<text:s>` 1 要素から展開する空白の上限。
 ///
 /// `text:c` は任意の大きさを指定できるので、上限がないと数十バイトの要素で
@@ -186,7 +198,7 @@ pub(super) fn collect_strike_styles(
     finish(cause.map_or(Ok(()), Err), set)
 }
 
-/// `collect_strike_styles` 用ハンドラー。開始タグと空要素は同じ処理にする。
+/// `collect_strike_styles` 用ハンドラー。
 struct StrikeStylesHandler<'a> {
     cur_name: Option<String>,
     set: &'a mut HashSet<String>,
@@ -224,9 +236,6 @@ impl StrikeStylesHandler<'_> {
 
 impl XmlParseHandler for StrikeStylesHandler<'_> {
     fn on_start(&mut self, e: &BytesStart<'_>) {
-        self.visit(e);
-    }
-    fn on_empty(&mut self, e: &BytesStart<'_>) {
         self.visit(e);
     }
     fn on_text(&mut self, _text: &str) {}
@@ -348,14 +357,14 @@ mod xml_loop_migration_characterization {
     }
 
     #[test]
-    fn strike_styles_quirks_empty_style_leaks_name_but_not_across_documents() {
-        // 現状の固定: 空要素 `<style/>` は終了タグが来ないので cur_name が残り、
-        // 後続の style 外の text-properties がその名前に帰属する。
-        let leaky = "<r xmlns:style=\"s\" xmlns:text=\"t\">\
+    fn strike_styles_ignores_text_properties_after_empty_style() {
+        // 空要素 `<style/>` の名前が残ると、後ろの style 外の取り消し線がその名前のものになり、
+        // 「取り消し線を除く」で通常の文字が検索から漏れる
+        let after_empty = "<r xmlns:style=\"s\" xmlns:text=\"t\">\
               <style:style style:name=\"Lone\"/>\
               <style:text-properties text:strike-through-style=\"solid\"/>\
             </r>";
-        assert_eq!(collect_strike_styles(leaky, "").unwrap(), set(&["Lone"]));
+        assert_eq!(collect_strike_styles(after_empty, "").unwrap(), set(&[]));
 
         // cur_name は文書をまたいで持ち越さない（content.xml の末尾の `Lone` が
         // styles.xml の style 外の text-properties に帰属しない）

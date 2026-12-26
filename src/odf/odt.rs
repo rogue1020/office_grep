@@ -33,22 +33,32 @@ pub fn search_odt_file_with_warnings(
     )
 }
 
+/// `<text:note-body>` の開始で退避する外側の状態
+struct NoteFrame {
+    outer: ParagraphState,
+    hidden_para_suppressed: bool,
+    note_is_footnote: bool,
+    note_number: usize,
+}
+
 // 状態遷移:
 // <table>         → table_depth++, 最外のとき table_count++, table_name/table_row をリセット
 //   <table-row>   → table_row++, table_col=0
 //   <table-cell>  → table_col++, cell_depth++
+//   （セルの中の表の行とセルは数えない。中の文字は外側のセルのものとする）
+//   （<section> <table> は、開始も終了も脚注とコメントの外でだけ数える）
 // <text-box>      → textbox_depth++
 // <annotation>    → annotation_depth++（コメント本文の段落を inner で処理）
-// <note>          → note_is_footnote を note-class 属性で決定
+// <note>          → next_note_is_footnote を note-class 属性で決定
 // <note-body>     → footnote_num or endnote_num++, note_body_depth++
-//                   outer が段落処理中なら saved_outer に退避（脚注インライン対応）
+//                   外側の段落と脚注の状態を note_frames に退避（脚注の中の脚注にも対応）
 // <p>/<h>         →
 //   annotation_depth > 0 : inner で段落収集（コメント）
 //   outer.depth == 0     : 最外段落の開始（本文/セル/テキストボックス/脚注/文末脚注を判定）
 //   それ以外               : outer.push_depth()（ネスト段落）
 // <span>          → strike_styles に一致したとき strike_depth++
 // </p>/</h>       → inner.end() または outer.end() で push_if_match
-// </note-body>    → note_body_depth--, saved_outer を復元
+// </note-body>    → note_body_depth--, note_frames から復元
 // </table>        → table_depth--, 0 になったら table_name.clear()
 struct OdtXmlHandler<'a> {
     criteria: &'a SearchCriteria,
@@ -58,7 +68,11 @@ struct OdtXmlHandler<'a> {
     // コンテキスト depth カウンター
     annotation_depth: u32,
     note_body_depth: u32,
+    /// 直前の `<text:note>` の種別。`<text:note-body>` で `note_is_footnote` に移す
+    next_note_is_footnote: bool,
+    /// いま読んでいる脚注の種別と番号
     note_is_footnote: bool,
+    note_number: usize,
     textbox_depth: u32,
     cell_depth: u32,
     table_depth: u32,
@@ -69,7 +83,7 @@ struct OdtXmlHandler<'a> {
 
     // 段落状態: outer（通常）/ inner（annotation 内）
     outer: ParagraphState,
-    saved_outer: Option<ParagraphState>,
+    note_frames: Vec<NoteFrame>,
     inner: ParagraphState,
 
     // カウンター
@@ -101,7 +115,9 @@ impl<'a> OdtXmlHandler<'a> {
             strike_styles,
             annotation_depth: 0,
             note_body_depth: 0,
+            next_note_is_footnote: true,
             note_is_footnote: true,
+            note_number: 0,
             textbox_depth: 0,
             cell_depth: 0,
             table_depth: 0,
@@ -110,7 +126,7 @@ impl<'a> OdtXmlHandler<'a> {
             table_row: 0,
             table_col: 0,
             outer: ParagraphState::default(),
-            saved_outer: None,
+            note_frames: Vec::new(),
             inner: ParagraphState::default(),
             body_para: 0,
             textbox_line: 0,
@@ -186,12 +202,14 @@ impl XmlParseHandler for OdtXmlHandler<'_> {
                 }
                 self.table_depth += 1;
             }
-            "table-row" if self.table_depth > 0 => {
+            "table-row" if self.table_depth > 0 && self.cell_depth == 0 => {
                 self.table_row += 1;
                 self.table_col = 0;
             }
             "table-cell" if self.table_depth > 0 => {
-                self.table_col += 1;
+                if self.cell_depth == 0 {
+                    self.table_col += 1;
+                }
                 self.cell_depth += 1;
             }
             // --- テキストボックス境界 ---
@@ -201,30 +219,32 @@ impl XmlParseHandler for OdtXmlHandler<'_> {
             // --- 脚注/文末脚注の種別判定 ---
             "note" => {
                 // text:note-class="footnote"|"endnote" で種別を先読みして記憶
-                self.note_is_footnote = e
+                self.next_note_is_footnote = e
                     .attributes()
                     .flatten()
                     .find(|a| a.key.local_name().as_ref() == "note-class")
                     .map(|a| attr_str(&a.value) != "endnote")
                     .unwrap_or(true);
             }
-            // --- 脚注/文末脚注の本文開始: outer を退避してネスト処理 ---
+            // --- 脚注/文末脚注の本文開始: 外側の状態を退避してネスト処理 ---
             "note-body" => {
-                if self.note_is_footnote {
-                    self.footnote_num += 1;
+                // 段落内インライン脚注: 外側段落コンテキストと、脚注の中の脚注に備えて
+                // 外側の脚注の種別・番号も退避する
+                self.note_frames.push(NoteFrame {
+                    outer: std::mem::take(&mut self.outer),
+                    hidden_para_suppressed: std::mem::take(&mut self.hidden_para_suppressed),
+                    note_is_footnote: self.note_is_footnote,
+                    note_number: self.note_number,
+                });
+                self.note_is_footnote = self.next_note_is_footnote;
+                let counter = if self.note_is_footnote {
+                    &mut self.footnote_num
                 } else {
-                    self.endnote_num += 1;
-                }
+                    &mut self.endnote_num
+                };
+                *counter += 1;
+                self.note_number = *counter;
                 self.note_body_depth += 1;
-                // 段落内インライン脚注: 外側段落コンテキストを退避
-                // ODF仕様上、脚注内に脚注はネストしない（単一スロット退避で十分）
-                debug_assert!(
-                    self.saved_outer.is_none(),
-                    "saved_outer の二重退避: 仕様逸脱XML"
-                );
-                if self.outer.depth > 0 {
-                    self.saved_outer = Some(std::mem::take(&mut self.outer));
-                }
             }
             // --- 隠し段落フィールド: text:p に埋め込まれるインラインフィールド。
             //     is-hidden="true" のとき、それを含む外側段落全体を隠す対象とする
@@ -261,13 +281,13 @@ impl XmlParseHandler for OdtXmlHandler<'_> {
                         (
                             "脚注".to_string(),
                             ItemType::Paragraph,
-                            format!("脚注 {}", self.footnote_num),
+                            format!("脚注 {}", self.note_number),
                         )
                     } else if self.note_body_depth > 0 {
                         (
                             "文末脚注".to_string(),
                             ItemType::Paragraph,
-                            format!("文末脚注 {}", self.endnote_num),
+                            format!("文末脚注 {}", self.note_number),
                         )
                     } else if self.textbox_depth > 0 {
                         self.textbox_line += 1;
@@ -302,39 +322,48 @@ impl XmlParseHandler for OdtXmlHandler<'_> {
             {
                 self.strike_depth += 1;
             }
+            // --- 空白とタブ ---
+            "s" | "tab" => {
+                if self.strike_depth > 0
+                    || self.in_hidden_section()
+                    || self.hidden_text_skip_depth > 0
+                {
+                    return;
+                }
+                let buf = if self.annotation_depth > 0 {
+                    // 段落の外なら、次の段落の開始で消える
+                    &mut self.inner.buf
+                } else if self.outer.depth > 0 {
+                    &mut self.outer.buf
+                } else {
+                    return;
+                };
+                if e.local_name().as_ref() == "s" {
+                    super::push_spaces(buf, e);
+                } else {
+                    buf.push('\t');
+                }
+            }
             _ => {}
         }
     }
 
     fn on_empty(&mut self, e: &BytesStart<'_>) {
-        if e.local_name().as_ref() == "hidden-paragraph" {
-            self.handle_hidden_paragraph_field(e);
+        if super::ignores_empty_element(e) {
             return;
         }
-        if self.strike_depth > 0 || self.in_hidden_section() || self.hidden_text_skip_depth > 0 {
-            return;
-        }
-        let buf = if self.annotation_depth > 0 && self.inner.depth > 0 {
-            &mut self.inner.buf
-        } else if self.outer.depth > 0 {
-            &mut self.outer.buf
-        } else {
-            return;
-        };
-        match e.local_name().as_ref() {
-            "s" => {
-                super::push_spaces(buf, e);
-            }
-            "tab" => buf.push('\t'),
-            _ => {}
-        }
+        self.on_start(e);
+        self.on_end(&e.to_end());
     }
 
     fn on_text(&mut self, text: &str) {
         if self.strike_depth > 0 || self.in_hidden_section() || self.hidden_text_skip_depth > 0 {
             // 取り消し線中／非表示セクション中／隠しテキストフィールド中はスキップ
-        } else if self.annotation_depth > 0 && self.inner.depth > 0 {
-            self.inner.buf.push_str(text);
+        } else if self.annotation_depth > 0 {
+            // コメントの中の段落の外（作成者・日付）は、外側の段落に混ぜない
+            if self.inner.depth > 0 {
+                self.inner.buf.push_str(text);
+            }
         } else if self.outer.depth > 0 {
             self.outer.buf.push_str(text);
         }
@@ -342,10 +371,14 @@ impl XmlParseHandler for OdtXmlHandler<'_> {
 
     fn on_end(&mut self, e: &BytesEnd<'_>) {
         match e.local_name().as_ref() {
-            "section" if !self.hidden_section_stack.is_empty() => {
+            "section" if self.annotation_depth == 0 && self.note_body_depth == 0 => {
                 self.hidden_section_stack.pop();
             }
-            "table" if self.table_depth > 0 => {
+            "table"
+                if self.table_depth > 0
+                    && self.annotation_depth == 0
+                    && self.note_body_depth == 0 =>
+            {
                 self.table_depth -= 1;
                 if self.table_depth == 0 {
                     self.table_name.clear();
@@ -356,8 +389,11 @@ impl XmlParseHandler for OdtXmlHandler<'_> {
             "annotation" if self.annotation_depth > 0 => self.annotation_depth -= 1,
             "note-body" if self.note_body_depth > 0 => {
                 self.note_body_depth -= 1;
-                if let Some(saved) = self.saved_outer.take() {
-                    self.outer = saved;
+                if let Some(frame) = self.note_frames.pop() {
+                    self.outer = frame.outer;
+                    self.hidden_para_suppressed = frame.hidden_para_suppressed;
+                    self.note_is_footnote = frame.note_is_footnote;
+                    self.note_number = frame.note_number;
                 }
             }
             "p" | "h" => {
@@ -856,6 +892,70 @@ mod tests {
             results.iter().any(|r| r.full_value.contains("R&D")),
             "実体参照 &amp; が復元され R&D がヒットするはず: {:?}",
             results
+        );
+    }
+
+    /// ヒットを (セクション名, 場所, 本文) で返す
+    fn hits(body: &str, criteria: &SearchCriteria) -> Vec<(String, String, String)> {
+        let xml = format!(
+            r#"<office:document-content xmlns:office="o" xmlns:table="tb" xmlns:text="t"><office:body><office:text>{body}</office:text></office:body></office:document-content>"#
+        );
+        let pattern = build_pattern("KEY", false, false, false).unwrap();
+        let strike = HashSet::from(["Del".to_string()]);
+        parse_odt_xml(&xml, criteria, &pattern, &strike)
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.sheet_or_section, r.location, r.full_value))
+            .collect()
+    }
+
+    fn found(list: &[(&str, &str, &str)]) -> Vec<(String, String, String)> {
+        list.iter()
+            .map(|&(s, l, v)| (s.to_string(), l.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn odt_spaces_and_tabs_follow_the_text_around_them() {
+        let skip = SearchCriteria {
+            skip_strikethrough: true,
+            exclude_hidden: true,
+            ..make_criteria()
+        };
+        // 取り消し線・隠しテキストの中の空白とタブは出さない。
+        // hidden-text は本来文字だけを持つが、子要素があっても漏らさない
+        for body in [
+            r#"<text:p>KEY<text:span text:style-name="Del">x<text:s/><text:tab/></text:span>z</text:p>"#,
+            r#"<text:p>KEY<text:hidden-text text:is-hidden="true">x<text:s/><text:tab/></text:hidden-text>z</text:p>"#,
+        ] {
+            assert_eq!(
+                hits(body, &skip),
+                found(&[("本文", "段落 1", "KEYz")]),
+                "{body}"
+            );
+        }
+
+        // コメントの中の空白とタブはコメントに入り、本文には入らない
+        let comment = r#"<text:p>KEY本<office:annotation><text:p>KEY注<text:s text:c="2"/><text:tab/>c</text:p></office:annotation>文</text:p>"#;
+        assert_eq!(
+            hits(comment, &make_criteria()),
+            found(&[
+                ("コメント", "段落 1", "KEY注  \tc"),
+                ("本文", "段落 1", "KEY本文"),
+            ])
+        );
+    }
+
+    #[test]
+    fn odt_each_table_is_reported_under_its_own_name() {
+        let table = |name: &str| {
+            format!(
+                r#"<table:table table:name="{name}"><table:table-row><table:table-cell><text:p>KEY{name}</text:p></table:table-cell></table:table-row></table:table>"#
+            )
+        };
+        assert_eq!(
+            hits(&format!("{}{}", table("T1"), table("T2")), &make_criteria()),
+            found(&[("T1", "行1列1", "KEYT1"), ("T2", "行1列1", "KEYT2")])
         );
     }
 }

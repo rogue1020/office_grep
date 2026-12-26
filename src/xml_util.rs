@@ -98,6 +98,17 @@ pub(crate) struct WmlRunState {
     run_vanish: bool,
     pub in_t: bool,
     t_buf: String,
+    /// `<w:r>` `<w:txbxContent>` `<w:rPrChange>` ごとに退避した外側の状態。run の中の
+    /// テキストボックスなどで入れ子になるため、終了で戻す
+    outer: Vec<SavedRun>,
+}
+
+/// `WmlRunState` が `<w:r>` などの開始で退避する状態
+struct SavedRun {
+    in_r: bool,
+    in_rpr: bool,
+    run_strike: bool,
+    run_vanish: bool,
 }
 
 impl WmlRunState {
@@ -109,13 +120,34 @@ impl WmlRunState {
         }
     }
 
+    fn save_run(&mut self) {
+        self.outer.push(SavedRun {
+            in_r: self.in_r,
+            in_rpr: self.in_rpr,
+            run_strike: self.run_strike,
+            run_vanish: self.run_vanish,
+        });
+    }
+
     /// Start/Empty イベントを処理する。`in_container` は呼び出し元コンテナの有効フラグ。
     pub fn on_start(&mut self, e: &BytesStart, in_container: bool) {
         match e.local_name().as_ref() {
-            "r" if in_container => {
-                self.in_r = true;
-                self.run_strike = false;
-                self.run_vanish = false;
+            // 受け付けない run も退避する。中の `<w:rPr>` が外側の書式を書き換えないように
+            "r" => {
+                self.save_run();
+                if in_container {
+                    self.in_r = true;
+                    self.in_rpr = false;
+                    self.run_strike = false;
+                    self.run_vanish = false;
+                }
+            }
+            // テキストボックスの中の `<w:rPr>` は、段落記号・コンテンツコントロール・数式なども
+            // 持つ。`<w:rPrChange>` の中のものは変更前の書式。どちらも外側の run の書式ではない
+            "txbxContent" | "rPrChange" => {
+                self.save_run();
+                self.in_r = false;
+                self.in_rpr = false;
             }
             "rPr" if self.in_r => {
                 self.in_rpr = true;
@@ -157,8 +189,13 @@ impl WmlRunState {
                     || (self.filter.exclude_hidden && self.run_vanish);
                 (!excluded).then_some(text)
             }
-            "r" if self.in_r => {
-                self.in_r = false;
+            "r" | "txbxContent" | "rPrChange" => {
+                if let Some(saved) = self.outer.pop() {
+                    self.in_r = saved.in_r;
+                    self.in_rpr = saved.in_rpr;
+                    self.run_strike = saved.run_strike;
+                    self.run_vanish = saved.run_vanish;
+                }
                 None
             }
             _ => None,
@@ -268,6 +305,37 @@ mod tests {
         run.on_text("X");
         assert_eq!(run.on_end(&BytesEnd::new("t")), None);
         assert!(run.t_buf.is_empty());
+    }
+
+    /// 入れ子の run の書式は外側に影響せず、受け付けていない `</r>` は何も変えない
+    #[test]
+    fn wml_run_state_restores_outer_run_after_nested_run() {
+        let filter = RunFilter {
+            skip_strikethrough: true,
+            exclude_hidden: false,
+        };
+        let text_of = |run: &mut WmlRunState| {
+            run.on_start(&first_elem("<t/>"), true);
+            run.on_text("X");
+            run.on_end(&BytesEnd::new("t"))
+        };
+        for accepted in [true, false] {
+            let mut run = WmlRunState::new(filter);
+            run.on_start(&first_elem("<r/>"), true);
+            run.on_start(&first_elem("<r/>"), accepted);
+            run.on_start(&first_elem("<rPr/>"), true);
+            run.on_start(&first_elem("<strike/>"), true);
+            run.on_end(&BytesEnd::new("rPr"));
+            run.on_end(&BytesEnd::new("r"));
+            assert_eq!(text_of(&mut run).as_deref(), Some("X"), "{accepted}");
+        }
+
+        let mut run = WmlRunState::new(filter);
+        run.on_end(&BytesEnd::new("r"));
+        run.on_start(&first_elem("<r/>"), true);
+        run.on_start(&first_elem("<rPr/>"), true);
+        run.on_start(&first_elem("<strike/>"), true);
+        assert_eq!(text_of(&mut run), None);
     }
 
     #[test]
@@ -669,7 +737,17 @@ impl TextBuffer {
 /// これらのヘルパーを `on_start` 内で直接呼び出せる。
 pub(crate) trait XmlParseHandler {
     fn on_start(&mut self, e: &BytesStart<'_>);
-    fn on_empty(&mut self, e: &BytesStart<'_>);
+    /// 空要素（`<x/>`）を受け取る。
+    ///
+    /// デフォルトは開始と終了を続けて呼ぶ。`<x/>` と `<x></x>` は XML として同じなので、
+    /// 結果を一致させる。終了が来ない扱いにすると、開始で立てた状態が戻らず、
+    /// 後続の本文が検索から漏れる。
+    ///
+    /// 結果を変える必要があるハンドラだけがオーバーライドする。
+    fn on_empty(&mut self, e: &BytesStart<'_>) {
+        self.on_start(e);
+        self.on_end(&e.to_end());
+    }
     /// テキストノードを受け取る。CDATA セクションの中身もここへ来る。
     fn on_text(&mut self, text: &str);
     fn on_end(&mut self, e: &BytesEnd<'_>);
@@ -711,9 +789,6 @@ impl CollectAttrValuesHandler<'_> {
 
 impl XmlParseHandler for CollectAttrValuesHandler<'_> {
     fn on_start(&mut self, e: &BytesStart<'_>) {
-        self.maybe_collect(e);
-    }
-    fn on_empty(&mut self, e: &BytesStart<'_>) {
         self.maybe_collect(e);
     }
     fn on_text(&mut self, _text: &str) {}
@@ -799,9 +874,6 @@ impl XmlParseHandler for CollectShapeAttrValuesHandler<'_> {
         }
         self.maybe_collect(e);
     }
-    fn on_empty(&mut self, e: &BytesStart<'_>) {
-        self.maybe_collect(e);
-    }
     fn on_text(&mut self, _text: &str) {}
     fn on_end(&mut self, e: &BytesEnd<'_>) {
         if e.local_name().as_ref() == "Fallback" {
@@ -824,7 +896,6 @@ impl XmlParseHandler for CollectTagTextsHandler<'_> {
             self.buf.clear();
         }
     }
-    fn on_empty(&mut self, _e: &BytesStart<'_>) {}
     fn on_text(&mut self, text: &str) {
         if self.inside {
             self.buf.push(text);
@@ -886,6 +957,10 @@ pub(crate) fn extract_diagram_texts(xml: &str) -> Result<Vec<String>, Truncated<
     })
 }
 
+/// 要素の入れ子の上限。ハンドラーは入れ子ごとに状態を退避するので、上限がないと
+/// `<p><p><p>…` のような細工で入力の何十倍ものメモリを使う。
+const MAX_XML_DEPTH: usize = 10_000;
+
 /// XML が最後まで正しく読めなかった原因（打ち切りの検知）。
 ///
 /// quick-xml は、要素の途中で切れた入力や閉じタグの欠落を `Err` にせず `Eof` で返す。
@@ -897,6 +972,8 @@ pub enum XmlTruncated {
     Malformed { pos: u64, message: String },
     /// `Eof` の時点で要素が閉じていない。`open` は未閉の深さ
     UnexpectedEof { open: usize },
+    /// 要素の入れ子が `limit` 段を超えたので、そこで読むのをやめた
+    TooDeep { limit: usize },
 }
 
 impl std::fmt::Display for XmlTruncated {
@@ -907,6 +984,9 @@ impl std::fmt::Display for XmlTruncated {
             }
             XmlTruncated::UnexpectedEof { open } => {
                 write!(f, "{open} 個の要素が閉じられないまま終わっています")
+            }
+            XmlTruncated::TooDeep { limit } => {
+                write!(f, "要素の入れ子が上限（{limit} 段）を超えています")
             }
         }
     }
@@ -1006,6 +1086,11 @@ pub(crate) fn run_xml_loop_with(
         match reader.read_event() {
             Ok(Event::Start(e)) => {
                 depth += 1;
+                if depth > MAX_XML_DEPTH {
+                    return Err(XmlTruncated::TooDeep {
+                        limit: MAX_XML_DEPTH,
+                    });
+                }
                 handler.on_start(&e);
             }
             Ok(Event::Empty(e)) => handler.on_empty(&e),
@@ -1137,9 +1222,8 @@ mod text_buffer_tests {
     /// 空要素は `on_empty` だけを発火し、`on_end` は発火しない。
     ///
     /// `contains` ではなく完全一致で固定するのは、`end:br` が**来ないこと**まで
-    /// 主張するため。ハンドラー側で「空要素では End が来ない前提」の状態管理
-    /// （`ParseSheetCellsHandler` の `in_v` / `in_t`、`ParseCellFormulasHandler` の
-    /// `in_f`）を組んでいるので、この前提はテストで固定しておく必要がある。
+    /// 主張するため。終了を呼ぶかどうかはハンドラーの `on_empty`（既定実装は開始と終了を
+    /// 呼ぶ）が決めるので、ループ側が `on_end` を呼ぶと終了が二重になる。
     /// `make_xml_reader` が `expand_empty_elements` を有効にすると RED になる。
     #[test]
     fn run_xml_loop_fires_empty_element_without_end() {
@@ -1548,6 +1632,41 @@ mod truncation_tests {
             }
             (_, got) => panic!("{name} (trim={trim}): 想定外の結果 {got:?}"),
         }
+    }
+
+    #[test]
+    fn run_xml_loop_stops_beyond_max_depth() {
+        let nested =
+            |n: usize, inner: &str| format!("{}{inner}{}", "<a>".repeat(n), "</a>".repeat(n));
+        for (name, xml, expected, starts) in [
+            (
+                "上限ちょうど",
+                nested(MAX_XML_DEPTH, ""),
+                Ok(()),
+                MAX_XML_DEPTH,
+            ),
+            (
+                "上限の深さの空要素は深さを増やさない",
+                nested(MAX_XML_DEPTH, "<b/>"),
+                Ok(()),
+                MAX_XML_DEPTH,
+            ),
+            (
+                "上限超え",
+                nested(MAX_XML_DEPTH + 1, ""),
+                Err(XmlTruncated::TooDeep { limit: 10_000 }),
+                MAX_XML_DEPTH,
+            ),
+        ] {
+            let mut h = Recorder::default();
+            assert_eq!(run_xml_loop(&xml, &mut h), expected, "{name}");
+            let got = h.events.iter().filter(|e| e.starts_with("start:")).count();
+            assert_eq!(got, starts, "{name}: 上限を超えた要素は渡さない");
+        }
+        assert_eq!(
+            XmlTruncated::TooDeep { limit: 10_000 }.to_string(),
+            "要素の入れ子が上限（10000 段）を超えています"
+        );
     }
 
     #[test]

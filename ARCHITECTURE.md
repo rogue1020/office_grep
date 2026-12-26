@@ -438,6 +438,8 @@ search_docx(path)
     スタック）で追跡し、ネスト表に入る前の外側セルの状態（in_row/row_idx/col_idx/in_cell/cell_buf）
     を退避・復元する。これによりネストしたテーブルを含むセルでも、ネスト前後の外側テキストが
     失われない（frames がない場合、ネスト表の開始/終了で外側セルの蓄積が破棄・未 push になる）。
+  ※ テキストボックスは段落の中に段落が入れ子になる。extract_paragraphs() は外側の段落の状態を退避し、
+    前後の文字をつないだ 1 段落として、中の段落より後に返す（DP-XML-13）。
   ※ w:moveFrom/w:moveTo（変更履歴の移動）は通常の <w:t>（<w:delText> ではない）を使うため、
     特別扱いなしに extract_paragraphs() で拾われる。移動元・移動先の両方に同じテキストが
     出現するため、検索結果には同じ移動文が2箇所（移動元段落・移動先段落）でヒットする
@@ -522,7 +524,7 @@ search_odt_file(path)        search_ods_file(path)         search_odp_file(path)
     （"has character data content"。text:string-value 属性は条件が偽のときの表示テキストを
     任意に上書きするだけで、主な格納場所ではない。ODF 1.2/1.3 仕様書で直接確認済み）。
     hidden_text_skip_depth（u32）で Start/End を対称にカウントし、exclude_hidden=true かつ
-    text:is-hidden="true" の間だけ on_text/on_empty での取り込みを止める。hidden-paragraph と
+    text:is-hidden="true" の間だけ文字・空白・タブの取り込みを止める。hidden-paragraph と
     異なり段落全体ではなくインラインの一部だけを隠す。属性が無ければ非表示と判断しない点、
     text:condition を評価しない点は hidden-paragraph と同じ。text:string-value は未使用
     （インデックス対象は要素の文字データ内容のみ）
@@ -1289,7 +1291,7 @@ ODF 3パーサー共通の「trim → `highlight_match` → `results.push`」ヘ
 
 #### DP-XML-4: **ODF インライン脚注の退避/復元**
 
-`<text:note>` は `<text:p>` 内インライン要素のため、`odt.rs` のパーサーは `<text:note-body>` 開始時に `ParagraphState`（`odf/context.rs`）で外側段落コンテキストを退避し、終了後に復元する。脚注/文末注の区別は `<text:note text:note-class="footnote"|"endnote">` 属性で判定。`ParagraphState.itype` は `ItemType` 型。
+`<text:note>` は `<text:p>` 内インライン要素のため、`odt.rs` のパーサーは `<text:note-body>` 開始時に、外側の段落（`odf/context.rs` の `ParagraphState`）と脚注の種別・番号、隠し段落の印を `note_frames` に積み、終了時に戻す。仕様では脚注の中に脚注は来ないが、来ても外側の段落を失わないようにスタックにしている（DP-XML-13）。脚注/文末注の区別は `<text:note text:note-class="footnote"|"endnote">` 属性で判定。`ParagraphState.itype` は `ItemType` 型。
 
 #### DP-XML-5: **`ph_type_of` ヘルパー** (`src/powerpoint/pptx.rs`)
 
@@ -1315,7 +1317,7 @@ ODF 3パーサー共通の「trim → `highlight_match` → `results.push`」ヘ
 
 #### DP-XML-9: **XML の打ち切りは `Result<T, Truncated<T>>` で運び、パートの重要度で `absorb` と `require` を使い分ける**
 
-**結論**: `run_xml_loop()` / `run_xml_loop_with()` は `Result<(), XmlTruncated>` を返す。打ち切りは、quick-xml が `Err` を返した（`Malformed`）か、`Eof` の時点で要素の深さが 0 でない（`UnexpectedEof`）こと。深さは `Start` で +1、`End` で −1、`Empty` は変えない。パース関数は `Result<T, Truncated<T>>` を返し、`Err` は打ち切りまでに読めた分（`partial`）と原因を運ぶ。受ける側は 2 つ。`PartFailures::absorb(part, r)` は部分結果を返し、理由を警告に記録する（DP-PARSER-16 の経路）。`require(part, r)` はファイル全体を `Err` にする。`require` を使うのは DP-PARSER-16「例外」と同じ重要パートで、xlsx の `sharedStrings.xml`・`styles.xml`・`workbook.xml`・`workbook.xml.rels`、ODF の `content.xml`、`skip_strikethrough` のときの `styles.xml`。docx・pptx の全パート、xlsx のシート・コメント・グラフなど、docProps、ODP のマスターは `absorb` で、部分結果の検索を続ける。
+**結論**: `run_xml_loop()` / `run_xml_loop_with()` は `Result<(), XmlTruncated>` を返す。打ち切りは、quick-xml が `Err` を返した（`Malformed`）か、`Eof` の時点で要素の深さが 0 でない（`UnexpectedEof`）か、要素の深さが `MAX_XML_DEPTH` を超えた（`TooDeep`。DP-XML-13）こと。深さは `Start` で +1、`End` で −1、`Empty` は変えない。パース関数は `Result<T, Truncated<T>>` を返し、`Err` は打ち切りまでに読めた分（`partial`）と原因を運ぶ。受ける側は 2 つ。`PartFailures::absorb(part, r)` は部分結果を返し、理由を警告に記録する（DP-PARSER-16 の経路）。`require(part, r)` はファイル全体を `Err` にする。`require` を使うのは DP-PARSER-16「例外」と同じ重要パートで、xlsx の `sharedStrings.xml`・`styles.xml`・`workbook.xml`・`workbook.xml.rels`、ODF の `content.xml`、`skip_strikethrough` のときの `styles.xml`。docx・pptx の全パート、xlsx のシート・コメント・グラフなど、docProps、ODP のマスターは `absorb` で、部分結果の検索を続ける。
 **壊れ方**: 以前は `Eof | Err(_) => break` で打ち切りを黙って捨て、前半だけが「成功」として返った（ヒット 0 件・スキップ 0 件に見える）。quick-xml は、要素の途中で切れた入力や閉じタグの欠落を `Err` にせず `Eof` で返す（0.42.0 を実測）ので、`Err` だけを見ても検知できない。
 **トレードオフ**: 整形式かどうかを確かめる別のパースは足さず、既存のループの深さカウンタだけで検知する。整形式の入力では、処理時間が増えるのはカウンタの加減算だけ。代わりに、検知できるのは構文として壊れたものに限る。
 **書き方の規則**: `?` で途中で返すと、後ろの子の部分結果が通知なしで捨てられる。複数の子を呼ぶ補助関数は、`concat_partial` で全部を最後まで実行して合成し、最初の原因を返す。この `Result` を `unwrap_or_default()`・`.ok()`・`let _ =` で捨てない。型の別名（`Parsed<T>` など）にはしない: cargo-mutants は戻り値が `Result` と書かれていないと「本体を `Ok(...)` に差し替える」変異を作れず、別名にした版では 516 件中 454 件が判定不能になった。clippy の `type_complexity` は、該当する署名ごとに理由つきの `#[allow]` で受けている。`run_xml_loop()` に渡すのは完全なパートで、断片を渡すと深さ ≠ 0 で終わって誤判定する（本番の呼び出し 30 か所に断片が無いことは、2026-12-07 に `rg` で確認した）。
@@ -1344,6 +1346,14 @@ ODF 3パーサー共通の「trim → `highlight_match` → `results.push`」ヘ
 **トレードオフ**: ODF で 100 個を超える空白を 1 要素で表している箇所は、100 個として照合・表示する。上限を 100 個にしたのは、要素は接頭辞を省いても（`<s c="100"/>`）12 バイト要り、`content.xml` の上限 50MB いっぱいに並べても展開後が約 440MB に収まるため（計算値）。
 **回帰テスト**: `xml_util.rs` の `*_run_state_ignores_end_tag_without_accepted_start`、`docx.rs`・`pptx.rs`・`xlsx_xml.rs` の `stray_*`・`nested_*`、`odf/` の `push_spaces_follows_text_c_up_to_limit`・`*_text_s_count_is_capped*`。
 
+#### DP-XML-13: **空要素は「開始 + 終了」として扱い、入れ子では外側の状態を退避する**（`xml_util.rs::XmlParseHandler::on_empty`・`MAX_XML_DEPTH`）
+
+**結論**: (1) `on_empty` の既定実装は `on_start` と `on_end` を続けて呼び、`<x/>` と `<x></x>` の結果を一致させる。上書きは、結果を変える理由があるハンドラーだけがする。(2) 段落・run・スライド・脚注のように入れ子になりうる要素は、開始で外側の状態をスタックに積み、終了で戻す（`docx.rs::ParagraphHandler`、`WmlRunState`、`odp.rs::PageState`、`odt.rs::NoteFrame`）。`WmlRunState` は `<w:txbxContent>` と `<w:rPrChange>` でも退避し、テキストボックスの中の書式（段落記号・コンテンツコントロール・数式など、run 以外が持つものを含む）と変更前の書式を、外側の run の書式として読まない。ods・odt のセルの中の表は退避せず、行とセルを数えないで、文字を外側のセルのものとする。(3) 要素の深さが `MAX_XML_DEPTH`（10,000 段）を超えたら `XmlTruncated::TooDeep` で打ち切る。
+**壊れ方**: (1) 以前は `on_empty` から開始の処理だけに転送していたので、空要素で立てた状態が戻らず、後ろの内容が通知なしに検索から漏れた（`<v/>` の後のインライン文字列、`<w:tbl/>` の後の本文）。`<si/>`・`<font/>` は番号に数えられず、共有文字列と取り消し線の判定が 1 つずれた。(2) 以前は中の段落が外側の段落の状態を上書きし、docx でテキストボックスを含む段落の本文が丸ごと漏れた。(3) スタックの深さに上限がないと、`<p><p><p>…` のような細工で入力の何十倍ものメモリを使う。
+**上書きしているもの**: `docx.rs::TrackedDeletionHandler` は空要素を無視する（段落記号の削除を表す `<w:del/>` が削除範囲の中にあると、範囲がそこで終わるため）。ODF の本文ハンドラーは `<text:p/>`・`<text:h/>`・`<text:span/>`・`<text:hidden-text/>` を無視する（`odf/mod.rs::ignores_empty_element`。前の 2 つは「段落 N」の番号を変えないため。後の 2 つは終了がどの要素のものかを見ないので、取り消し線や隠しテキストの除外が途中で解けるため）。docProps の 2 ハンドラーは DP-XML-8。
+**残る限界**: (1) docx の段落はテキストボックスの段落を先に数えるので、テキストボックスを含む段落の番号は、中の段落より後になる。(2) 要素はローカル名だけで見分けるので、別の名前空間にある同名の要素（`<w:tc>` の中の `<x:tc/>` など）が中にあると、外側の要素が閉じたとみなし、後ろの内容が通知なしに漏れる。空要素を開始 + 終了にしたので、`<x:tc></x:tc>` と同じ動作になった。スキーマに沿ったファイルでは起きない。(3) ODF の取り消し線のスパンの中に通常のスパンがあると、内側の終了で除外が解ける。
+**回帰テスト**: `tests/integration/nesting_and_empty_elements.rs`、`xml_util.rs` の `run_xml_loop_stops_beyond_max_depth`・`wml_run_state_restores_outer_run_after_nested_run`。
+
 ### Excel 固有
 
 #### DP-XLSX-1: **`CellContext`（excel/xlsx_xml.rs）はセル単位のスキップ判定を集約する構造体**
@@ -1352,13 +1362,9 @@ ODF 3パーサー共通の「trim → `highlight_match` → `results.push`」ヘ
 
 `parse_sheet_cells_with_dates`（セル値）と `parse_cell_formulas`（数式）は収集する中身が違うだけで、「どのセルを飛ばすか」の判断材料（非表示行/列・取り消し線スタイル）は同一。`<col>` / `<row>` / `<c>` の解釈と `should_skip_cell()` をここに集約する。`handle_start()` が `bool` を返すのは、**共通部分を処理したかどうかを呼び出し側に伝えるため**で、`<c>` のときだけ各ハンドラーが自分の収集バッファ（`value_buf` / `formula_buf`）をリセットする。
 
-#### DP-XLSX-2: **`on_empty` は共有しない（意図的な非対称）**
+#### DP-XLSX-2: **`on_empty` を共有しない規則は廃止した**（欠番ではなく廃止の記録。ID は再利用しない）
 
-**結論**: `on_empty` は共有しない（意図的な非対称）。ただし**対象要素のリストを `on_empty` 側に持たせない** — 要素集合は `CellContext::handle_start` の1箇所にしか置かない。
-**壊れ方**: `<f t="shared" si="N"/>` で `in_f=true` を立てると後続テキストが数式バッファに漏れる。また `<v>` Start の**無条件クリアを条件付きにすると即座に漏洩する**。この種の不整合はコンパイラが検知しないため設計で防ぐ。
-**回帰テスト**: `parse_cell_formulas_shared_formula_ref_does_not_leak_value` / `empty_v_element_does_not_leak_following_formula_text`
-
-`ParseSheetCellsHandler` は全要素を `on_start` に流すが、`ParseCellFormulasHandler` は構造要素だけを処理する。`<f t="shared" si="N"/>`（共有数式参照）は空要素でテキストを持たないため、`in_f=true` を立てると後続テキストが数式バッファに漏れるという回帰があり、そのガードを保つ必要がある。ただし**対象要素のリストを `on_empty` 側に持たせない**: `ParseCellFormulasHandler::handle_structural()` が `handle_start()` の戻り値で判定し、`on_start` / `on_empty` の両方がこれを経由する。要素集合が `CellContext::handle_start` の1箇所にしか無いので、`CellContext` に要素を追加したとき `on_empty` にだけ届かないという取りこぼしが構造上起きない（この種の不整合はコンパイラが検知しないため、設計で防ぐ）。回帰テスト: `parse_cell_formulas_shared_formula_ref_does_not_leak_value`。一方 `ParseSheetCellsHandler` 側は `<v/>` で `in_v` が残るが実害はない: push は `</v>` でしか起きず、整形式 XML ではその直前に必ず来る `<v>` Start が `value_buf` を無条件クリアするため。**この無条件クリアを条件付きにすると即座に漏洩する**。防御テスト: `empty_v_element_does_not_leak_following_formula_text` ほか。
+かつては、空要素で終了が来ないため、`<f t="shared" si="N"/>` で `in_f` を立てないように `ParseCellFormulasHandler` の `on_empty` を開始の処理と分けていた。空要素で終了も呼ぶようにした（DP-XML-13）ので、分ける理由がなくなった。回帰テストは残している: `parse_cell_formulas_shared_formula_ref_does_not_leak_value` / `empty_v_element_does_not_leak_following_formula_text`。
 
 #### DP-XLSX-3: **inlineStr は `WmlRunState` に委譲し `</c>` でセル単位に push する**
 
@@ -1370,11 +1376,11 @@ sharedStrings が `</si>` で run を連結するのと粒度を揃えないと�
 #### DP-XLSX-4: **ふりがな（`<rPh>`）は検索対象から除外する（xlsx の sharedStrings / inlineStr 共通）**
 
 **結論**: ふりがな `<rPh>` は検索対象から除外する（sharedStrings / inlineStr 共通）。
-**壊れ方**: 素朴に拾うと「経費」＋「ケイヒ」→ `"経費ケイヒ"` と連結され、表示テキストが壊れ、基底文字列と読みをまたぐ誤マッチが起きる。**フラグは Start イベントでしか立てない** — 空要素 `<rPh/>` で立てると `</rPh>` が来ず以降の本文が丸ごと落ちる。
+**壊れ方**: 素朴に拾うと「経費」＋「ケイヒ」→ `"経費ケイヒ"` と連結され、表示テキストが壊れ、基底文字列と読みをまたぐ誤マッチが起きる。フラグは `</rPh>` で戻す。空要素 `<rPh/>` でも終了が呼ばれることに依存する（DP-XML-13）。
 **回帰テスト**: `parse_shared_strings_empty_phonetic_element_keeps_base_text` / `xlsx_*_phonetic_boundary_is_not_matched`
 **関連**: コメント本文へ広げない判断は DP-XLSX-6。
 
-`<si>` と `<is>` は同じ `CT_Rst` 型で、本文の後に `<rPh sb=".." eb=".."><t>ケイヒ</t></rPh>` と `<phoneticPr/>` を持てる。ふりがなも本文と同じ `<t>` を使うため、素朴に拾うと「経費」＋「ケイヒ」→ `"経費ケイヒ"` と連結される。**除外を選んだ判断**: (1) `full_value` / `highlighted` は UI・CSV に出るため表示テキストが壊れる、(2) 基底文字列と読みをまたぐ誤マッチが起きる（`"経費ケイヒ"` に対する `"費ケ"` 等）、(3) ふりがなは IME 変換時の自動生成で本文の著述内容ではない、(4) 読み側の再現率は失っても本文でヒットするため回復可能だが誤マッチは回復不能。calamine の xlsx リーダーも `is_phonetic_text` フラグで同じ除外をしている（`calamine/src/xlsx/mod.rs`）。本プロジェクトが `.xls` で使う BIFF リーダーは別実装だが、ふりがなを含む ExtRst ブロックを読み飛ばす（`calamine/src/xls.rs`）ため、結果として `.xls` 側とも挙動が揃う。**採らなかった選択肢**: ふりがなを別 `ItemType` として出す（コメント・名前付き範囲と同じ形）。本文を汚さず読み側の再現率も保てるが、需要が観測されておらず `<rPh>` の実ファイル出力形式も未検証のため現時点では採らない。**実装上の注意**: 「`<rPh>` 配下にいる」フラグは Start イベントでしか立てない。両ハンドラーの `on_empty` は Start と同じ処理に転送する（`<strike/>` 等の空要素を拾うため）ので、空要素 `<rPh/>` でフラグを立てると `</rPh>` が来ずに以降の本文が丸ごと落ちる ── `<f t="shared" si="N"/>` と同じ罠。回帰テスト: `parse_shared_strings_empty_phonetic_element_keeps_base_text` / `inline_string_empty_phonetic_element_keeps_base_text`、誤マッチ側は `tests/integration/office_integration.rs` の `xlsx_*_phonetic_boundary_is_not_matched`。
+`<si>` と `<is>` は同じ `CT_Rst` 型で、本文の後に `<rPh sb=".." eb=".."><t>ケイヒ</t></rPh>` と `<phoneticPr/>` を持てる。ふりがなも本文と同じ `<t>` を使うため、素朴に拾うと「経費」＋「ケイヒ」→ `"経費ケイヒ"` と連結される。**除外を選んだ判断**: (1) `full_value` / `highlighted` は UI・CSV に出るため表示テキストが壊れる、(2) 基底文字列と読みをまたぐ誤マッチが起きる（`"経費ケイヒ"` に対する `"費ケ"` 等）、(3) ふりがなは IME 変換時の自動生成で本文の著述内容ではない、(4) 読み側の再現率は失っても本文でヒットするため回復可能だが誤マッチは回復不能。calamine の xlsx リーダーも `is_phonetic_text` フラグで同じ除外をしている（`calamine/src/xlsx/mod.rs`）。本プロジェクトが `.xls` で使う BIFF リーダーは別実装だが、ふりがなを含む ExtRst ブロックを読み飛ばす（`calamine/src/xls.rs`）ため、結果として `.xls` 側とも挙動が揃う。**採らなかった選択肢**: ふりがなを別 `ItemType` として出す（コメント・名前付き範囲と同じ形）。本文を汚さず読み側の再現率も保てるが、需要が観測されておらず `<rPh>` の実ファイル出力形式も未検証のため現時点では採らない。回帰テスト: `parse_shared_strings_empty_phonetic_element_keeps_base_text` / `inline_string_empty_phonetic_element_keeps_base_text`、誤マッチ側は `tests/integration/office_integration.rs` の `xlsx_*_phonetic_boundary_is_not_matched`。
 
 #### DP-XLSX-5: **ヘッダー/フッターは書式コードを除き、左・中央・右の区画ごとに照合する**（`excel/xlsx_xml.rs::split_hf_sections` / `excel/xlsx.rs`）
 

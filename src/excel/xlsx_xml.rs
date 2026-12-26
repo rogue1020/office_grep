@@ -22,9 +22,6 @@ impl XmlParseHandler for ExtractHfTextHandler<'_> {
             self.inside = true;
         }
     }
-    fn on_empty(&mut self, e: &BytesStart<'_>) {
-        self.on_start(e);
-    }
     fn on_text(&mut self, text: &str) {
         if self.inside {
             self.buf.push_str(text);
@@ -139,8 +136,7 @@ pub(crate) fn parse_date1904(xml: &str) -> Result<bool, Truncated<bool>> {
 /// `parse_date_xf_indices` 用ハンドラー。
 ///
 /// numFmt は numFmts の中だけ（dxfs の差分書式の numFmt は番号の意味を変えない）、
-/// xf は cellXfs の中だけを数える。空要素の `<numFmts/>` `<cellXfs/>` は中身を持たない
-/// ので、状態を変えるのは開始タグだけ。
+/// xf は cellXfs の中だけを数える。
 #[derive(Default)]
 struct DateXfHandler {
     explicit: std::collections::HashMap<u32, bool>,
@@ -186,9 +182,6 @@ impl XmlParseHandler for DateXfHandler {
             "cellXfs" => self.in_cellxfs = true,
             _ => self.collect(e),
         }
-    }
-    fn on_empty(&mut self, e: &BytesStart<'_>) {
-        self.collect(e);
     }
     fn on_text(&mut self, _text: &str) {}
     fn on_end(&mut self, e: &BytesEnd<'_>) {
@@ -346,11 +339,8 @@ fn skip_hf_color(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
 //     本文を汚さず読み側の再現率も保てるが、需要が観測されておらず `<rPh>` の
 //     実ファイル出力形式も未検証のため現時点では採らない
 //
-// 実装上の注意: 「`<rPh>` 配下にいる」フラグは **Start イベントでしか立てない**。
-// 各ハンドラーの `on_empty` は Start と同じ処理に転送する（`<strike/>` 等の空要素を
-// 拾うため）ので、空要素 `<rPh/>` でフラグを立てると `</rPh>` が来ずに
-// 立ちっぱなしになり、以降の本文が丸ごと落ちる。
-// `<f t="shared" si="N"/>` と同じ罠（`ParseCellFormulasHandler::on_empty` 参照）。
+// 実装上の注意: 空要素 `<rPh/>` も開始と終了の両方が呼ばれるので
+// （`XmlParseHandler::on_empty`）、「`<rPh>` 配下にいる」フラグは残らない。
 // 回帰テスト: `parse_shared_strings_empty_phonetic_element_keeps_base_text` /
 // `inline_string_empty_phonetic_element_keeps_base_text`
 
@@ -365,11 +355,8 @@ struct ParseSharedStringsHandler {
     in_rph: bool,
 }
 
-impl ParseSharedStringsHandler {
-    /// Start / Empty 共通処理。
-    ///
-    /// `<rPh>` のフラグ立てだけはここに含めない（空要素で立ててはいけないため）。
-    fn handle_start(&mut self, e: &BytesStart<'_>) {
+impl XmlParseHandler for ParseSharedStringsHandler {
+    fn on_start(&mut self, e: &BytesStart<'_>) {
         match e.local_name().as_ref() {
             "si" => {
                 self.in_si = true;
@@ -377,23 +364,13 @@ impl ParseSharedStringsHandler {
                 self.run = WmlRunState::new(self.filter);
                 self.in_rph = false;
             }
-            _ => {
+            name => {
+                if name == "rPh" {
+                    self.in_rph = true;
+                }
                 self.run.on_start(e, self.in_si && !self.in_rph);
             }
         }
-    }
-}
-
-impl XmlParseHandler for ParseSharedStringsHandler {
-    fn on_start(&mut self, e: &BytesStart<'_>) {
-        if e.local_name().as_ref() == "rPh" {
-            self.in_rph = true;
-        }
-        self.handle_start(e);
-    }
-    fn on_empty(&mut self, e: &BytesStart<'_>) {
-        // 空要素 `<rPh/>` では in_rph を立てない（立てると以降の本文が落ちる）
-        self.handle_start(e);
     }
     fn on_text(&mut self, text: &str) {
         if self.run.in_t {
@@ -500,9 +477,6 @@ impl XmlParseHandler for WorkbookSheetsHandler {
     fn on_start(&mut self, e: &BytesStart<'_>) {
         self.collect(e);
     }
-    fn on_empty(&mut self, e: &BytesStart<'_>) {
-        self.collect(e);
-    }
     fn on_text(&mut self, _text: &str) {}
     fn on_end(&mut self, _e: &BytesEnd<'_>) {}
 }
@@ -532,7 +506,7 @@ pub fn col_str_to_num(cell_ref: &str) -> u32 {
 //                  t="str"/"inlineStr" → value_buf をそのまま使用
 //                  t="n"/""（数値。"" は既定値 n）→ 格納値をそのまま使用
 //                  t="b"/"e"/"d" → スキップ
-//   <rPh>        → in_rph=true（Start のみ。空要素 `<rPh/>` では立てない）
+//   <rPh>        → in_rph=true
 //   <r>/<t> 等  → in_c かつ非 in_rph のとき WmlRunState に委譲（inlineStr の run 収集）
 //   </t>         → run 単位のテキストが確定し is_buf に追記（取り消し線 run は除外）
 //                  ふりがな（in_rph）配下のテキストは捨てる
@@ -580,7 +554,7 @@ impl<'a> CellContext<'a> {
     /// `<c>` 以外の要素（`<v>` / `<t>` / `<f>`）は各ハンドラーの責務なので触らない。
     ///
     /// **不変条件: `false` を返す経路では自身の状態を一切変更しない。**
-    /// `ParseCellFormulasHandler::on_empty` はシート内のあらゆる空要素を
+    /// `ParseCellFormulasHandler` はシート内のあらゆる要素を
     /// この関数に通すため（対象要素のリストを持たせないための設計）、
     /// 対象外の要素が状態を書き換えないことが正しさの前提になっている。
     fn handle_start(&mut self, e: &BytesStart<'_>) -> bool {
@@ -666,7 +640,7 @@ impl<'a> CellContext<'a> {
 ///
 /// run コンテナの判定に `<is>` ではなく `in_c` を使うのは意図的:
 /// `<is>` を省いて `<c t="inlineStr"><t>…</t></c>` と書く生成系があった場合でも
-/// 取りこぼさない。`</c>` は空要素 `<c/>` を除いて必ず来るので push 地点として安全。
+/// 取りこぼさない。`</c>` は必ず来る（空要素 `<c/>` でも終了が呼ばれる）ので push 地点として安全。
 ///
 /// ただし `<rPh>`（ふりがな）配下の `<t>` は本文ではないので委譲しない
 /// （理由と実装上の注意: 上の「ふりがな（`<rPh>`）の扱い」）。
@@ -688,11 +662,11 @@ struct ParseSheetCellsHandler<'a> {
     in_rph: bool,
 }
 
-impl ParseSheetCellsHandler<'_> {
-    /// Start / Empty 共通処理。
-    ///
-    /// `<rPh>` のフラグ立てだけはここに含めない（空要素で立ててはいけないため）。
-    fn handle_start(&mut self, e: &BytesStart<'_>) {
+impl XmlParseHandler for ParseSheetCellsHandler<'_> {
+    fn on_start(&mut self, e: &BytesStart<'_>) {
+        if e.local_name().as_ref() == "rPh" {
+            self.in_rph = true;
+        }
         // --- 非表示行/列の記録・セル境界（共通） ---
         if self.ctx.handle_start(e) {
             if e.local_name().as_ref() == "c" {
@@ -713,19 +687,6 @@ impl ParseSheetCellsHandler<'_> {
         // `<r>` / `<rPr>` / `<strike>` / `<t>` は run 収集に委譲する
         // （ふりがな配下では委譲しない = `<rPh><t>` を拾わない）
         self.run.on_start(e, self.in_c && !self.in_rph);
-    }
-}
-
-impl XmlParseHandler for ParseSheetCellsHandler<'_> {
-    fn on_start(&mut self, e: &BytesStart<'_>) {
-        if e.local_name().as_ref() == "rPh" {
-            self.in_rph = true;
-        }
-        self.handle_start(e);
-    }
-    fn on_empty(&mut self, e: &BytesStart<'_>) {
-        // 空要素 `<rPh/>` では in_rph を立てない（立てると以降の本文が落ちる）
-        self.handle_start(e);
     }
     fn on_text(&mut self, text: &str) {
         if self.in_v {
@@ -904,7 +865,6 @@ fn attr_str(a: &quick_xml::events::attributes::Attribute<'_>) -> String {
 //   text          → in_f のとき formula_buf に蓄積
 //   </f>         → in_f=false
 // </c>           → formula_buf が空でなければ非表示/取り消し線チェック後に results に push
-// ※ <f t="shared" si="N"/> の空要素は on_empty で in_f を立てない（テキストなし）
 /// `parse_cell_formulas` 用ハンドラー
 struct ParseCellFormulasHandler<'a> {
     ctx: CellContext<'a>,
@@ -913,28 +873,13 @@ struct ParseCellFormulasHandler<'a> {
     formula_buf: String,
 }
 
-impl ParseCellFormulasHandler<'_> {
-    /// `CellContext` が扱う要素（`<col>` / `<row>` / `<c>`）なら処理して `true` を返す。
-    /// `<c>` のときは自分の収集バッファもリセットする。
-    ///
-    /// 対象要素の集合を `CellContext::handle_start` の1箇所だけに持たせるための関数。
-    /// `on_start` と `on_empty` の両方がこれを経由するので、`CellContext` に要素が
-    /// 増えたとき `on_empty` にだけ届かない、という取りこぼしが構造上起きない。
-    fn handle_structural(&mut self, e: &BytesStart<'_>) -> bool {
-        if !self.ctx.handle_start(e) {
-            return false;
-        }
-        if e.local_name().as_ref() == "c" {
-            self.formula_buf.clear();
-        }
-        true
-    }
-}
-
 impl XmlParseHandler for ParseCellFormulasHandler<'_> {
     fn on_start(&mut self, e: &BytesStart<'_>) {
         // --- 非表示行/列の記録・セル境界（共通） ---
-        if self.handle_structural(e) {
+        if self.ctx.handle_start(e) {
+            if e.local_name().as_ref() == "c" {
+                self.formula_buf.clear();
+            }
             return;
         }
         // --- 数式テキスト収集 ---
@@ -942,13 +887,6 @@ impl XmlParseHandler for ParseCellFormulasHandler<'_> {
             self.in_f = true;
             self.formula_buf.clear();
         }
-    }
-    fn on_empty(&mut self, e: &BytesStart<'_>) {
-        // 空要素では構造要素だけを処理し、`<f>` は意図的に無視する。
-        // <f t="shared" si="N"/>（共有数式の参照）で in_f=true にしてはならない。
-        // テキストを持たないため、in_f=true のままだと後続のテキストが formula_buf に漏れる。
-        // 回帰テスト: parse_cell_formulas_shared_formula_ref_does_not_leak_value
-        self.handle_structural(e);
     }
     fn on_text(&mut self, text: &str) {
         if self.in_f {
@@ -1036,7 +974,6 @@ impl XmlParseHandler for ParseConditionalFormatsHandler {
             _ => {}
         }
     }
-    fn on_empty(&mut self, _e: &BytesStart<'_>) {}
     fn on_text(&mut self, text: &str) {
         if self.in_formula {
             self.formula_buf.push(text);
@@ -1128,9 +1065,6 @@ impl XmlParseHandler for ParseCommentsXmlHandler {
             _ => {}
         }
     }
-    fn on_empty(&mut self, e: &BytesStart<'_>) {
-        self.on_start(e);
-    }
     fn on_text(&mut self, text: &str) {
         if self.in_t {
             self.text_buf.push_str(text);
@@ -1206,9 +1140,6 @@ impl XmlParseHandler for ExtractDrawingTextsHandler {
             _ => {}
         }
     }
-    fn on_empty(&mut self, e: &BytesStart<'_>) {
-        self.on_start(e);
-    }
     fn on_text(&mut self, text: &str) {
         if self.in_t {
             self.t_buf.push(text);
@@ -1264,7 +1195,7 @@ pub(crate) fn parse_strike_xf_indices(xml: &str) -> Result<HashSet<u32>, Truncat
     finish(r, handler.strike_xfs)
 }
 
-/// `parse_strike_xf_indices` 用ハンドラー。開始タグと空要素は同じ処理にする。
+/// `parse_strike_xf_indices` 用ハンドラー。
 #[derive(Default)]
 struct StrikeXfHandler {
     strike_fonts: HashSet<u32>,
@@ -1330,9 +1261,6 @@ impl XmlParseHandler for StrikeXfHandler {
     fn on_start(&mut self, e: &BytesStart<'_>) {
         self.visit(e);
     }
-    fn on_empty(&mut self, e: &BytesStart<'_>) {
-        self.visit(e);
-    }
     fn on_text(&mut self, _text: &str) {}
     fn on_end(&mut self, e: &BytesEnd<'_>) {
         match e.local_name().as_ref() {
@@ -1381,7 +1309,6 @@ impl XmlParseHandler for ParseDefinedNamesHandler {
             }
         }
     }
-    fn on_empty(&mut self, _e: &BytesStart<'_>) {}
     fn on_text(&mut self, text: &str) {
         if self.in_defined_name {
             self.name_buf.push(text);
@@ -1452,7 +1379,6 @@ impl XmlParseHandler for ParseDataValidationsHandler {
             _ => {}
         }
     }
-    fn on_empty(&mut self, _e: &BytesStart<'_>) {}
     fn on_text(&mut self, text: &str) {
         if self.in_formula {
             self.formula_buf.push(text);
@@ -1759,10 +1685,8 @@ mod tests {
 
     /// 空要素 `<rPh/>` で「ふりがな内」フラグが立ちっぱなしにならないこと。
     ///
-    /// `ParseSharedStringsHandler::on_empty` は全要素を `on_start` 相当に転送するため、
-    /// 空要素でフラグを立てると `</rPh>` が来ず本文が丸ごと落ちる。
-    /// `<f t="shared" si="N"/>`（`parse_cell_formulas_shared_formula_ref_does_not_leak_value`）
-    /// と同じ罠なので、同じ方針（Start でしか立てない）で塞ぐ。
+    /// 空要素は開始と終了の両方が呼ばれる（`XmlParseHandler::on_empty`）。終了が呼ばれないと、
+    /// フラグが残って本文が丸ごと落ちる。
     /// 実 Excel は `<rPh>` に必ず `<t>` を書くため、これは防御的なケース。
     #[test]
     fn parse_shared_strings_empty_phonetic_element_keeps_base_text() {
@@ -1981,10 +1905,8 @@ mod tests {
 
     /// `<f t="shared" si="N"/>`（共有数式参照）の空要素がテキストを飲み込まないこと。
     ///
-    /// この空要素で `in_f=true` を立ててしまうと `</f>` が来ないまま後続の
-    /// `<v>` テキストが formula_buf に流入し、以降のセルにも漏れ続ける。
-    /// `ParseCellFormulasHandler::on_empty` が `<f>` を処理しない
-    /// （構造要素だけを `handle_structural` に通す）理由がこれ。
+    /// この空要素で立てた `in_f` が残ると、後続の `<v>` テキストが formula_buf に
+    /// 流入し、以降のセルにも漏れ続ける。空要素は開始と終了の両方が呼ばれるので残らない。
     #[test]
     fn parse_cell_formulas_shared_formula_ref_does_not_leak_value() {
         let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
@@ -2002,8 +1924,8 @@ mod tests {
 
     /// 非表示「列」のスキップ。行・取り消し線と違いテストがなかった経路。
     ///
-    /// `<col/>` は自己終了タグなので `on_empty` 経由でハンドラーに届く。
-    /// `on_start` 経由の `<row>` とは配送経路が異なるため、別途固定しておく必要がある。
+    /// `<col/>` は自己終了タグなので `on_empty`（既定実装は開始と終了を呼ぶ）を通る。
+    /// `<row>` とはイベントが異なるため、別途固定しておく。
     #[test]
     fn parse_cell_formulas_skips_hidden_col() {
         let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
@@ -2037,6 +1959,14 @@ mod tests {
         let result = parse_cell_formulas(xml, false, &strike_set).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].0, "B1");
+    }
+
+    /// 除外したセルの数式が、数式を持たない次のセルのものとして出ないこと
+    #[test]
+    fn parse_cell_formulas_does_not_carry_skipped_formula_to_next_cell() {
+        let xml = r#"<worksheet><sheetData><row r="1"><c r="A1" s="1"><f>OBSOLETE()</f></c><c r="B1"><v>1</v></c></row></sheetData></worksheet>"#;
+        let strike = std::collections::HashSet::from([1u32]);
+        assert_eq!(parse_cell_formulas(xml, false, &strike).unwrap(), []);
     }
 
     // ─── parse_conditional_formats ──────────────────────────
@@ -2129,17 +2059,10 @@ mod tests {
         assert_eq!(result[0].2, "visible_sst_text");
     }
 
-    /// `<v/>` の空要素で立ちっぱなしになった `in_v` が、後続セルの数式テキストを
-    /// 値として混入させないこと。
+    /// `<v/>` の後で、後続セルの数式テキストが値として混入しないこと。
     ///
-    /// `ParseSheetCellsHandler::on_empty` は全要素を `on_start` に転送するため、
-    /// `<v/>` でも `in_v=true` になる。空要素では End が来ない
-    /// （`run_xml_loop` は `Event::Empty` を `on_empty` にしか流さない）ので
-    /// フラグは残り、次の `<c>` の `<f>` テキストが `value_buf` に流入する。
-    /// それでも結果が汚れないのは、push が起きる `</v>` の直前に必ず来る
-    /// `<v>` Start が `value_buf` を**無条件に**クリアするため。
-    /// この不変条件（`v` / `t` / `c` の各 Start での無条件クリア）が壊れると
-    /// このテストが落ちる。
+    /// 空要素 `<v/>` は開始と終了の両方が呼ばれるので `in_v` は残らない。
+    /// 加えて、`v` / `t` / `c` の各開始でバッファを無条件にクリアする。
     #[test]
     fn empty_v_element_does_not_leak_following_formula_text() {
         let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
@@ -2474,8 +2397,7 @@ mod tests {
     }
 
     /// セル単位バッファ `is_buf` が前のセルのテキストを持ち越さないこと。
-    /// 空要素 `<c/>`（`on_empty` 経由で `in_c=true` を立てるが `</c>` が来ない）を
-    /// 間に挟んで、新設フラグ `in_c` の stale 経路も同時に踏ませる。
+    /// 空要素 `<c/>`（開始と終了の両方が呼ばれる）を間に挟んでも持ち越さないこと。
     ///
     /// `<c>` での `is_buf.clear()` が抜けると A2 が `"一件目二件目"` になる。
     /// [`empty_v_element_does_not_leak_following_formula_text`] の inlineStr 版。
@@ -2979,11 +2901,10 @@ mod xml_loop_migration_characterization {
     }
 
     #[test]
-    fn strike_xf_indices_ignores_font_opened_outside_fonts_even_when_fonts_stays_open() {
-        // 整形式だがスキーマ上は無効な入力。空要素 `<fonts/>` は `in_fonts` を立てたまま戻さない
-        // （現状の固定）。外側の `<font>` は `in_fonts` が偽の間に開いたので無視され、`<strike/>` も
-        // `in_font` が偽のまま無視される。開始側の守りを `true` にすると、外側の `<font>` が
-        // `in_font` を立て、`</font>` で font 0 が取り消し線として登録されて `{0}` になる。
+    fn strike_xf_indices_ignores_font_wrapping_empty_fonts() {
+        // 整形式だがスキーマ上は無効な入力。外側の `<font>` は `in_fonts` が偽の間に開いたので
+        // 無視され、`<strike/>` も `in_font` が偽のまま無視される。空要素 `<fonts/>` は
+        // 開始と終了の両方が呼ばれるので、`in_fonts` は立ったままにならない。
         let xml = "<styleSheet>\
               <font><fonts/><strike/></font>\
               <cellXfs><xf fontId=\"0\"/></cellXfs>\

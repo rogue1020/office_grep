@@ -65,10 +65,6 @@ impl XmlParseHandler for ParagraphHandler {
             }
         }
     }
-    fn on_empty(&mut self, e: &BytesStart<'_>) {
-        // Start と同一の処理（元コードは Start | Empty を統一処理）
-        self.on_start(e);
-    }
     fn on_text(&mut self, text: &str) {
         if self.run.in_t {
             self.run.on_text(text);
@@ -145,19 +141,6 @@ impl XmlParseHandler for HfPlaceholderHandler {
             _ => {
                 self.run.on_start(e, self.in_sp);
             }
-        }
-    }
-    fn on_empty(&mut self, e: &BytesStart<'_>) {
-        // <p:ph/> 自己終了タグの処理（in_sp フラグが立っている場合のみ）
-        // on_start に委譲しない: <p:sp/> が来ると in_sp=true のまま End がなくなる
-        if e.local_name().as_ref() == "ph" && self.in_sp {
-            self.hf_label = match ph_type_of(e).as_deref() {
-                Some("ftr") => Some(ItemType::Footer),
-                Some("hdr") => Some(ItemType::Header),
-                _ => None,
-            };
-        } else {
-            self.run.on_start(e, self.in_sp);
         }
     }
     fn on_text(&mut self, text: &str) {
@@ -242,17 +225,6 @@ impl XmlParseHandler for NonHfParagraphHandler {
             _ => {
                 self.run.on_start(e, self.in_para);
             }
-        }
-    }
-    fn on_empty(&mut self, e: &BytesStart<'_>) {
-        // <p:ph/> 自己終了タグの処理
-        // on_start に委譲しない: <p:sp/> が来ると in_sp=true のまま End がなくなる
-        if e.local_name().as_ref() == "ph" && self.in_sp {
-            if matches!(ph_type_of(e).as_deref(), Some("ftr") | Some("hdr")) {
-                self.is_hf = true;
-            }
-        } else {
-            self.run.on_start(e, self.in_para);
         }
     }
     fn on_text(&mut self, text: &str) {

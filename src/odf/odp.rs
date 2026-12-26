@@ -49,13 +49,13 @@ pub fn search_odp_file_with_warnings(
 }
 
 // 状態遷移:
-// <draw:page>     → slide_count++, body_para=0
-//                   visibility="hidden" かつ exclude_hidden=true のときスキップ（in_slide は増やさない）
-// <presentation:notes>（in_slide > 0）
+// <draw:page>     → 外側のページの状態を退避し、slide_count++。visibility="hidden" かつ
+//                   exclude_hidden=true のページは visible=false
+// <presentation:notes>（visible）
 //                 → in_notes++
-// <office:annotation>（in_slide > 0）
+// <office:annotation>（visible）
 //                 → annotation_depth++
-// <text:p>/<text:h>（in_slide > 0）:
+// <text:p>/<text:h>（visible）:
 //   annotation_depth > 0:
 //     inner_p_depth==0 → annot_para++, inner_buf.clear()
 //     以降             → inner_p_depth++
@@ -64,7 +64,7 @@ pub fn search_odp_file_with_warnings(
 // <text:span>（skip_strikethrough）
 //                 → strike_styles に一致したとき strike_depth++
 // text            → annotation 内は inner_buf、通常は outer_buf に蓄積
-// </draw:page>    → in_slide--, in_notes=0
+// </draw:page>    → 外側のページの状態を戻す
 // </text:p>/</text:h>:
 //   annotation_depth > 0 → inner_p_depth--; 0 になったとき push_if_match（Comment）
 //   outer_p_depth > 0    → outer_p_depth--; 0 になったとき push_if_match
@@ -75,7 +75,21 @@ struct OdpXmlHandler<'a> {
     strike_styles: &'a HashSet<String>,
 
     slide_count: usize,
-    in_slide: u32,
+    annot_para: usize,
+
+    /// いま読んでいるページの状態。ページの外では既定値（`visible == false`）
+    page: PageState,
+    /// 入れ子のページに入る前の状態
+    outer_pages: Vec<PageState>,
+
+    results: Vec<MatchResult>,
+}
+
+/// `<draw:page>` ごとの状態
+struct PageState {
+    /// このページの内容を検索するか
+    visible: bool,
+    number: usize,
     in_notes: u32,
     annotation_depth: u32,
 
@@ -87,12 +101,29 @@ struct OdpXmlHandler<'a> {
 
     inner_p_depth: u32,
     inner_buf: String,
-    annot_para: usize,
 
     body_para: usize,
     strike_depth: u32,
+}
 
-    results: Vec<MatchResult>,
+impl Default for PageState {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            number: 0,
+            in_notes: 0,
+            annotation_depth: 0,
+            outer_p_depth: 0,
+            outer_buf: String::new(),
+            outer_section: String::new(),
+            outer_itype: ItemType::Paragraph,
+            outer_loc: String::new(),
+            inner_p_depth: 0,
+            inner_buf: String::new(),
+            body_para: 0,
+            strike_depth: 0,
+        }
+    }
 }
 
 impl<'a> OdpXmlHandler<'a> {
@@ -106,19 +137,9 @@ impl<'a> OdpXmlHandler<'a> {
             pattern,
             strike_styles,
             slide_count: 0,
-            in_slide: 0,
-            in_notes: 0,
-            annotation_depth: 0,
-            outer_p_depth: 0,
-            outer_buf: String::new(),
-            outer_section: String::new(),
-            outer_itype: ItemType::Paragraph,
-            outer_loc: String::new(),
-            inner_p_depth: 0,
-            inner_buf: String::new(),
             annot_para: 0,
-            body_para: 0,
-            strike_depth: 0,
+            page: PageState::default(),
+            outer_pages: Vec::new(),
             results: Vec::new(),
         }
     }
@@ -126,11 +147,11 @@ impl<'a> OdpXmlHandler<'a> {
 
 impl XmlParseHandler for OdpXmlHandler<'_> {
     fn on_start(&mut self, e: &BytesStart<'_>) {
+        let page = &mut self.page;
         match e.local_name().as_ref() {
             // --- スライド境界: 非表示スライドのスキップ判定 ---
             "page" => {
                 self.slide_count += 1;
-                self.body_para = 0;
 
                 // presentation:visibility="hidden" 属性をチェック
                 let visibility = e
@@ -141,120 +162,124 @@ impl XmlParseHandler for OdpXmlHandler<'_> {
                     .unwrap_or_default();
                 let is_hidden = visibility == "hidden";
 
-                // exclude_hidden が true かつスライドが非表示の場合、スキップ（in_slide は増やさない）
-                let skip = is_hidden && self.criteria.exclude_hidden;
-                if !skip {
-                    self.in_slide += 1;
-                }
+                // 表示するかは、外側のページではなくこのページ自身の属性で決める
+                let next = PageState {
+                    visible: !(is_hidden && self.criteria.exclude_hidden),
+                    number: self.slide_count,
+                    ..Default::default()
+                };
+                self.outer_pages.push(std::mem::replace(page, next));
             }
             // --- ノート/コメント境界 ---
-            "notes" if self.in_slide > 0 => self.in_notes += 1,
-            "annotation" if self.in_slide > 0 => self.annotation_depth += 1,
+            "notes" if page.visible => page.in_notes += 1,
+            "annotation" if page.visible => page.annotation_depth += 1,
             // --- 段落開始: コンテキストに応じてセクション/itype/loc を決定 ---
-            "p" | "h" if self.in_slide > 0 => {
-                if self.annotation_depth > 0 {
-                    if self.inner_p_depth == 0 {
+            "p" | "h" if page.visible => {
+                if page.annotation_depth > 0 {
+                    if page.inner_p_depth == 0 {
                         self.annot_para += 1;
-                        self.inner_buf.clear();
+                        page.inner_buf.clear();
                     }
-                    self.inner_p_depth += 1;
-                } else if self.outer_p_depth == 0 {
-                    self.body_para += 1;
-                    if self.in_notes > 0 {
-                        self.outer_section = format!("スライド{}ノート", self.slide_count);
+                    page.inner_p_depth += 1;
+                } else if page.outer_p_depth == 0 {
+                    page.body_para += 1;
+                    if page.in_notes > 0 {
+                        page.outer_section = format!("スライド{}ノート", page.number);
                     } else {
-                        self.outer_section = format!("スライド{}", self.slide_count);
+                        page.outer_section = format!("スライド{}", page.number);
                     }
-                    self.outer_itype = ItemType::Paragraph;
-                    self.outer_loc = format!("段落 {}", self.body_para);
-                    self.outer_buf.clear();
-                    self.outer_p_depth += 1;
+                    page.outer_itype = ItemType::Paragraph;
+                    page.outer_loc = format!("段落 {}", page.body_para);
+                    page.outer_buf.clear();
+                    page.outer_p_depth += 1;
                 } else {
-                    self.outer_p_depth += 1;
+                    page.outer_p_depth += 1;
                 }
             }
             // --- 取り消し線スパン検出 ---
             "span"
-                if self.in_slide > 0
+                if page.visible
                     && self.criteria.skip_strikethrough
                     && self.strike_styles.contains(&style_name(e)) =>
             {
-                self.strike_depth += 1;
+                page.strike_depth += 1;
+            }
+            "s" | "tab" if page.strike_depth == 0 => {
+                let buf = if page.annotation_depth > 0 {
+                    // 段落の外なら、次の段落の開始で消える
+                    &mut page.inner_buf
+                } else if page.outer_p_depth > 0 {
+                    &mut page.outer_buf
+                } else {
+                    return;
+                };
+                if e.local_name().as_ref() == "s" {
+                    super::push_spaces(buf, e);
+                } else {
+                    buf.push('\t');
+                }
             }
             _ => {}
         }
     }
 
     fn on_empty(&mut self, e: &BytesStart<'_>) {
-        if self.strike_depth > 0 {
-        } else if self.annotation_depth > 0 && self.inner_p_depth > 0 {
-            match e.local_name().as_ref() {
-                "s" => {
-                    super::push_spaces(&mut self.inner_buf, e);
-                }
-                "tab" => self.inner_buf.push('\t'),
-                _ => {}
-            }
-        } else if self.outer_p_depth > 0 {
-            match e.local_name().as_ref() {
-                "s" => {
-                    super::push_spaces(&mut self.outer_buf, e);
-                }
-                "tab" => self.outer_buf.push('\t'),
-                _ => {}
-            }
+        if super::ignores_empty_element(e) {
+            return;
         }
+        self.on_start(e);
+        self.on_end(&e.to_end());
     }
 
     fn on_text(&mut self, text: &str) {
-        if self.in_slide == 0 || self.strike_depth > 0 {
-        } else if self.annotation_depth > 0 && self.inner_p_depth > 0 {
-            self.inner_buf.push_str(text);
-        } else if self.outer_p_depth > 0 {
-            self.outer_buf.push_str(text);
+        let page = &mut self.page;
+        if !page.visible || page.strike_depth > 0 {
+        } else if page.annotation_depth > 0 {
+            // コメントの中の段落の外（作成者・日付）は、外側の段落に混ぜない
+            if page.inner_p_depth > 0 {
+                page.inner_buf.push_str(text);
+            }
+        } else if page.outer_p_depth > 0 {
+            page.outer_buf.push_str(text);
         }
     }
 
     fn on_end(&mut self, e: &BytesEnd<'_>) {
+        let page = &mut self.page;
         match e.local_name().as_ref() {
-            "page" if self.in_slide > 0 => {
-                self.in_slide -= 1;
-                if self.in_slide == 0 {
-                    self.in_notes = 0;
-                }
-            }
-            "notes" if self.in_notes > 0 => self.in_notes -= 1,
-            "annotation" if self.annotation_depth > 0 => self.annotation_depth -= 1,
-            "p" | "h" if self.in_slide > 0 => {
-                if self.annotation_depth > 0 && self.inner_p_depth > 0 {
-                    self.inner_p_depth -= 1;
-                    if self.inner_p_depth == 0 {
+            "page" => *page = self.outer_pages.pop().unwrap_or_default(),
+            "notes" if page.in_notes > 0 => page.in_notes -= 1,
+            "annotation" if page.annotation_depth > 0 => page.annotation_depth -= 1,
+            "p" | "h" if page.visible => {
+                if page.annotation_depth > 0 && page.inner_p_depth > 0 {
+                    page.inner_p_depth -= 1;
+                    if page.inner_p_depth == 0 {
                         push_if_match(
                             &mut self.results,
-                            &self.inner_buf,
+                            &page.inner_buf,
                             self.pattern,
                             self.criteria,
-                            format!("スライド{}コメント", self.slide_count),
+                            format!("スライド{}コメント", page.number),
                             ItemType::Comment,
                             format!("段落 {}", self.annot_para),
                         );
                     }
-                } else if self.outer_p_depth > 0 {
-                    self.outer_p_depth -= 1;
-                    if self.outer_p_depth == 0 {
+                } else if page.outer_p_depth > 0 {
+                    page.outer_p_depth -= 1;
+                    if page.outer_p_depth == 0 {
                         push_if_match(
                             &mut self.results,
-                            &self.outer_buf,
+                            &page.outer_buf,
                             self.pattern,
                             self.criteria,
-                            self.outer_section.clone(),
-                            self.outer_itype.clone(),
-                            self.outer_loc.clone(),
+                            page.outer_section.clone(),
+                            page.outer_itype.clone(),
+                            page.outer_loc.clone(),
                         );
                     }
                 }
             }
-            "span" if self.strike_depth > 0 => self.strike_depth -= 1,
+            "span" if page.strike_depth > 0 => page.strike_depth -= 1,
             _ => {}
         }
     }
@@ -335,20 +360,22 @@ impl XmlParseHandler for OdpMasterHandler<'_> {
             {
                 self.strike_depth += 1;
             }
+            "s" if self.in_master > 0 && self.p_depth > 0 && self.strike_depth == 0 => {
+                super::push_spaces(&mut self.p_buf, e);
+            }
+            "tab" if self.in_master > 0 && self.p_depth > 0 && self.strike_depth == 0 => {
+                self.p_buf.push('\t');
+            }
             _ => {}
         }
     }
 
     fn on_empty(&mut self, e: &BytesStart<'_>) {
-        if self.in_master > 0 && self.p_depth > 0 && self.strike_depth == 0 {
-            match e.local_name().as_ref() {
-                "s" => {
-                    super::push_spaces(&mut self.p_buf, e);
-                }
-                "tab" => self.p_buf.push('\t'),
-                _ => {}
-            }
+        if super::ignores_empty_element(e) {
+            return;
         }
+        self.on_start(e);
+        self.on_end(&e.to_end());
     }
 
     fn on_text(&mut self, text: &str) {
@@ -565,5 +592,98 @@ mod tests {
             "実体参照 &amp; が復元され R&D がヒットするはず: {:?}",
             results
         );
+    }
+
+    /// ヒットを (セクション名, 場所, 本文) で返す
+    fn hits(xml: &str, criteria: &SearchCriteria, master: bool) -> Vec<(String, String, String)> {
+        let pattern = build_pattern("KEY", false, false, false).unwrap();
+        let strike = HashSet::from(["Del".to_string()]);
+        let parse = if master {
+            parse_odp_masters
+        } else {
+            parse_odp_xml
+        };
+        parse(xml, criteria, &pattern, &strike)
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.sheet_or_section, r.location, r.full_value))
+            .collect()
+    }
+
+    fn found(list: &[(&str, &str, &str)]) -> Vec<(String, String, String)> {
+        list.iter()
+            .map(|&(s, l, v)| (s.to_string(), l.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn odp_body_after_notes_and_comments_keeps_its_location() {
+        let xml = r#"<office:presentation><draw:page><office:annotation><text:p>KEYc1</text:p><text:p>KEYc2</text:p></office:annotation><presentation:notes><text:p>KEYnote</text:p></presentation:notes><text:p>KEYbody</text:p><office:annotation><text:p>KEYc3</text:p></office:annotation><text:p>KEY前<draw:frame><draw:text-box><text:p>中</text:p></draw:text-box></draw:frame>後</text:p></draw:page></office:presentation>"#;
+        assert_eq!(
+            hits(xml, &make_criteria(), false),
+            found(&[
+                ("スライド1コメント", "段落 1", "KEYc1"),
+                ("スライド1コメント", "段落 2", "KEYc2"),
+                ("スライド1ノート", "段落 1", "KEYnote"),
+                ("スライド1", "段落 2", "KEYbody"),
+                ("スライド1コメント", "段落 3", "KEYc3"),
+                ("スライド1", "段落 3", "KEY前中後"),
+            ])
+        );
+    }
+
+    #[test]
+    fn odp_hidden_slide_notes_and_comments_are_skipped_and_not_numbered() {
+        let xml = r#"<office:presentation><draw:page presentation:visibility="hidden"><presentation:notes><text:p>KEYnote</text:p></presentation:notes><office:annotation><text:p>KEYc1</text:p></office:annotation></draw:page><draw:page><office:annotation><text:p>KEYc2</text:p></office:annotation><text:p>KEYbody</text:p></draw:page></office:presentation>"#;
+        let exclude = SearchCriteria {
+            exclude_hidden: true,
+            ..make_criteria()
+        };
+        assert_eq!(
+            hits(xml, &exclude, false),
+            found(&[
+                ("スライド2コメント", "段落 1", "KEYc2"),
+                ("スライド2", "段落 1", "KEYbody"),
+            ])
+        );
+        assert_eq!(
+            hits(xml, &make_criteria(), false),
+            found(&[
+                ("スライド1ノート", "段落 1", "KEYnote"),
+                ("スライド1コメント", "段落 1", "KEYc1"),
+                ("スライド2コメント", "段落 2", "KEYc2"),
+                ("スライド2", "段落 1", "KEYbody"),
+            ])
+        );
+    }
+
+    #[test]
+    fn odp_spaces_tabs_and_strikethrough_in_body_comment_and_master() {
+        let p = r#"<text:p>KEY<text:s text:c="2"/><text:tab/><text:span text:style-name="Plain">a</text:span><text:span text:style-name="Del">x<text:s/><text:tab/></text:span>z</text:p>"#;
+        let skip = SearchCriteria {
+            skip_strikethrough: true,
+            ..make_criteria()
+        };
+        for (criteria, value) in [(make_criteria(), "KEY  \tax \tz"), (skip, "KEY  \taz")] {
+            for (xml, master, section) in [
+                (format!("<draw:page>{p}</draw:page>"), false, "スライド1"),
+                (
+                    format!("<draw:page><office:annotation>{p}</office:annotation></draw:page>"),
+                    false,
+                    "スライド1コメント",
+                ),
+                (
+                    format!("<style:master-page>{p}</style:master-page>"),
+                    true,
+                    "マスター",
+                ),
+            ] {
+                assert_eq!(
+                    hits(&xml, &criteria, master),
+                    found(&[(section, "段落 1", value)]),
+                    "{section}"
+                );
+            }
+        }
     }
 }

@@ -16,31 +16,48 @@ use crate::zip_util::{
 };
 
 // 状態遷移:
-// <w:tbl>        → in_table をインクリメント（ネスト対応）。0を超える間は
+// <w:tbl>        → 段落の状態を退避し、in_table をインクリメント（ネスト対応）。0を超える間は
 //                  <w:p> を段落として扱わない（extract_table_cells 側の責務）
-// <w:p>          → in_table==0 のときのみ in_para=true, para_buf.clear()
+// <w:p>          → in_table==0 のときのみ段落の状態を退避し、in_para=true
+//                  （段落の中のテキストボックスに段落が入れ子になる）
 //   <w:br>/<w:cr> → para_buf に "\n" を追加
 //   <w:r>/<w:t>  → WmlRunState が管理（in_t, run_strike）
 //   text          → run.in_t のとき WmlRunState に蓄積
-// </w:p>         → in_table==0 のとき para_buf を paragraphs に push して in_para=false
-// </w:tbl>       → in_table をデクリメント
+// </w:p>         → in_table==0 のとき para_buf を paragraphs に push して、段落の状態を戻す
+// </w:tbl>       → in_table をデクリメントして、段落の状態を戻す
 struct ParagraphHandler {
     paragraphs: Vec<String>,
     in_para: bool,
     in_table: usize,
     run: WmlRunState,
     para_buf: TextBuffer,
+    /// 入れ子に入る前の段落の状態（`in_para`, `para_buf`）
+    outer: Vec<(bool, TextBuffer)>,
+}
+
+impl ParagraphHandler {
+    /// 段落の状態を退避して、空の状態にする
+    fn save_paragraph(&mut self) {
+        let in_para = std::mem::take(&mut self.in_para);
+        self.outer
+            .push((in_para, std::mem::take(&mut self.para_buf)));
+    }
+
+    fn restore_paragraph(&mut self) {
+        (self.in_para, self.para_buf) = self.outer.pop().unwrap_or_default();
+    }
 }
 
 impl XmlParseHandler for ParagraphHandler {
     fn on_start(&mut self, e: &BytesStart<'_>) {
         match e.local_name().as_ref() {
             "tbl" => {
+                self.save_paragraph();
                 self.in_table += 1;
             }
             "p" if self.in_table == 0 => {
+                self.save_paragraph();
                 self.in_para = true;
-                self.para_buf.clear();
             }
             "br" | "cr" if self.in_para => {
                 self.para_buf.push("\n");
@@ -49,9 +66,6 @@ impl XmlParseHandler for ParagraphHandler {
                 self.run.on_start(e, self.in_para);
             }
         }
-    }
-    fn on_empty(&mut self, e: &BytesStart<'_>) {
-        self.on_start(e);
     }
     fn on_text(&mut self, text: &str) {
         if self.run.in_t {
@@ -62,12 +76,13 @@ impl XmlParseHandler for ParagraphHandler {
         match e.local_name().as_ref() {
             "tbl" => {
                 self.in_table = self.in_table.saturating_sub(1);
+                self.restore_paragraph();
             }
             "p" if self.in_table == 0 => {
-                self.in_para = false;
                 if let Some(s) = self.para_buf.take() {
                     self.paragraphs.push(s);
                 }
+                self.restore_paragraph();
             }
             _ => {
                 if let Some(t) = self.run.on_end(e) {
@@ -91,6 +106,7 @@ pub fn extract_paragraphs(
         in_table: 0,
         run: WmlRunState::new(filter),
         para_buf: TextBuffer::default(),
+        outer: Vec::new(),
     };
     finish(run_xml_loop(xml, &mut handler), handler.paragraphs)
 }
@@ -171,9 +187,6 @@ impl XmlParseHandler for TableCellHandler {
                 self.run.on_start(e, self.in_cell);
             }
         }
-    }
-    fn on_empty(&mut self, e: &BytesStart<'_>) {
-        self.on_start(e);
     }
     fn on_text(&mut self, text: &str) {
         if self.run.in_t {
@@ -268,9 +281,6 @@ impl XmlParseHandler for TextBoxHandler {
             }
         }
     }
-    fn on_empty(&mut self, e: &BytesStart<'_>) {
-        self.on_start(e);
-    }
     fn on_text(&mut self, text: &str) {
         if self.run.in_t {
             self.run.on_text(text);
@@ -332,9 +342,6 @@ impl XmlParseHandler for CommentHandler {
             }
             _ => {}
         }
-    }
-    fn on_empty(&mut self, e: &BytesStart<'_>) {
-        self.on_start(e);
     }
     fn on_text(&mut self, text: &str) {
         if self.in_t {
@@ -399,6 +406,9 @@ impl XmlParseHandler for TrackedDeletionHandler {
             _ => {}
         }
     }
+    // 空要素は無視する。段落記号や行の削除を表す `<w:del/>` が削除範囲の中に現れると
+    // （削除したテキストボックスの段落記号など）、開始 + 終了にすると範囲がそこで終わり、
+    // 後ろの削除テキストが漏れる
     fn on_empty(&mut self, _e: &BytesStart<'_>) {}
     fn on_text(&mut self, text: &str) {
         if self.in_del_text {

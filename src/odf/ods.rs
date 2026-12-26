@@ -35,8 +35,9 @@ pub fn search_ods_file_with_warnings(
 // 状態遷移:
 // <table>              → table_depth++, 最外のとき sheet_name/table_row/hidden_col_ranges/col_counter を初期化
 //                        display="false" 属性で sheet_hidden を設定
-//   <table-column>     → (on_empty) 列の非表示範囲を hidden_col_ranges に記録
-//   <table-row>        → table_row++, table_col=0, visibility 属性で row_hidden を設定
+//   <table-column>     → 列の非表示範囲を hidden_col_ranges に記録
+//   <table-row>        → table_row++, number-rows-repeated を row_repeated に記録,
+//                        table_col=0, visibility 属性で row_hidden を設定
 //   <table-cell>/<covered-table-cell>
 //                      → table_col++, cell_col_repeated を記録, cell_depth++
 //                        非表示条件 (sheet/row/col) を cell_hidden に反映
@@ -50,6 +51,7 @@ pub fn search_ods_file_with_warnings(
 //                      → inner_p_depth--, 0 のとき push_if_match（Comment）
 //     </p>（セル内）   → outer_p_depth--, 0 のとき push_if_match（Cell）
 //   </table-cell>      → cell_depth--, number-columns-repeated 分 table_col を進める
+//   </table-row>       → number-rows-repeated 分 table_row を進める
 //   </annotation>      → annotation_depth--
 // </table>             → table_depth--
 struct OdsXmlHandler<'a> {
@@ -61,6 +63,7 @@ struct OdsXmlHandler<'a> {
     table_depth: u32,
     table_row: usize,
     table_col: usize,
+    row_repeated: usize,
     cell_col_repeated: usize,
     cell_depth: u32,
     annotation_depth: u32,
@@ -100,6 +103,7 @@ impl<'a> OdsXmlHandler<'a> {
             table_depth: 0,
             table_row: 0,
             table_col: 0,
+            row_repeated: 1,
             cell_col_repeated: 1,
             cell_depth: 0,
             annotation_depth: 0,
@@ -119,6 +123,12 @@ impl<'a> OdsXmlHandler<'a> {
             results: Vec::new(),
         }
     }
+}
+
+/// 繰り返し数の属性を読む。ファイルの値は信用できないので、0 と解釈できない値は 1 とする。
+/// 巨大な値もそのまま返すので、加算には `saturating_add` を使う
+fn repeat_count(value: &str) -> usize {
+    attr_str(value).parse().ok().filter(|&n| n > 0).unwrap_or(1)
 }
 
 impl XmlParseHandler for OdsXmlHandler<'_> {
@@ -146,29 +156,57 @@ impl XmlParseHandler for OdsXmlHandler<'_> {
                 }
                 self.table_depth += 1;
             }
+            // --- 非表示列の記録（ヘッダー行より前に出現）---
+            "table-column" if self.table_depth > 0 && self.table_row == 0 => {
+                let mut repeated = 1usize;
+                let mut hidden = false;
+                for attr in e.attributes().flatten() {
+                    match attr.key.local_name().as_ref() {
+                        "number-columns-repeated" => {
+                            repeated = repeat_count(&attr.value);
+                        }
+                        "visibility" => {
+                            let v = attr_str(&attr.value);
+                            hidden = v == "collapse" || v == "filter";
+                        }
+                        _ => {}
+                    }
+                }
+                if hidden {
+                    self.hidden_col_ranges.push((
+                        self.col_counter.saturating_add(1),
+                        self.col_counter.saturating_add(repeated),
+                    ));
+                }
+                self.col_counter = self.col_counter.saturating_add(repeated);
+            }
             // --- 行境界: 非表示属性を row_hidden に反映 ---
-            "table-row" if self.table_depth > 0 => {
-                self.table_row += 1;
+            // セルの中の表の行とセルは数えない（中の文字は外側のセルのものとする）
+            "table-row" if self.table_depth > 0 && self.cell_depth == 0 => {
+                self.table_row = self.table_row.saturating_add(1);
                 self.table_col = 0;
-                self.row_hidden = e
-                    .attributes()
-                    .flatten()
-                    .find(|a| a.key.local_name().as_ref() == "visibility")
-                    .map(|a| {
-                        let v = attr_str(&a.value);
-                        v == "collapse" || v == "filter"
-                    })
-                    .unwrap_or(false);
+                self.row_repeated = 1;
+                self.row_hidden = false;
+                for attr in e.attributes().flatten() {
+                    match attr.key.local_name().as_ref() {
+                        "number-rows-repeated" => self.row_repeated = repeat_count(&attr.value),
+                        "visibility" => {
+                            let v = attr_str(&attr.value);
+                            self.row_hidden = v == "collapse" || v == "filter";
+                        }
+                        _ => {}
+                    }
+                }
             }
             // --- セル境界: 非表示判定を cell_hidden に反映 ---
+            "table-cell" | "covered-table-cell" if self.cell_depth > 0 => self.cell_depth += 1,
             "table-cell" | "covered-table-cell" if self.table_depth > 0 => {
-                self.table_col += 1;
+                self.table_col = self.table_col.saturating_add(1);
                 self.cell_col_repeated = e
                     .attributes()
                     .flatten()
                     .find(|a| a.key.local_name().as_ref() == "number-columns-repeated")
-                    .and_then(|a| attr_str(&a.value).parse::<usize>().ok())
-                    .unwrap_or(1);
+                    .map_or(1, |a| repeat_count(&a.value));
                 self.cell_depth += 1;
                 self.cell_hidden = self.criteria.exclude_hidden
                     && (self.sheet_hidden
@@ -206,34 +244,6 @@ impl XmlParseHandler for OdsXmlHandler<'_> {
             {
                 self.strike_depth += 1;
             }
-            _ => {}
-        }
-    }
-
-    fn on_empty(&mut self, e: &BytesStart<'_>) {
-        match e.local_name().as_ref() {
-            // --- 非表示列の記録（ヘッダー行より前に出現）---
-            "table-column" if self.table_depth > 0 && self.table_row == 0 => {
-                let mut repeated = 1usize;
-                let mut hidden = false;
-                for attr in e.attributes().flatten() {
-                    match attr.key.local_name().as_ref() {
-                        "number-columns-repeated" => {
-                            repeated = attr_str(&attr.value).parse().unwrap_or(1);
-                        }
-                        "visibility" => {
-                            let v = attr_str(&attr.value);
-                            hidden = v == "collapse" || v == "filter";
-                        }
-                        _ => {}
-                    }
-                }
-                if hidden {
-                    self.hidden_col_ranges
-                        .push((self.col_counter + 1, self.col_counter + repeated));
-                }
-                self.col_counter += repeated;
-            }
             "s" if (self.outer_p_depth > 0 || self.inner_p_depth > 0) && self.strike_depth == 0 => {
                 let target = if self.annotation_depth > 0 {
                     &mut self.inner_buf
@@ -255,11 +265,22 @@ impl XmlParseHandler for OdsXmlHandler<'_> {
         }
     }
 
+    fn on_empty(&mut self, e: &BytesStart<'_>) {
+        if super::ignores_empty_element(e) {
+            return;
+        }
+        self.on_start(e);
+        self.on_end(&e.to_end());
+    }
+
     fn on_text(&mut self, text: &str) {
         if self.strike_depth > 0 {
             // skip
-        } else if self.annotation_depth > 0 && self.inner_p_depth > 0 {
-            self.inner_buf.push_str(text);
+        } else if self.annotation_depth > 0 {
+            // コメントの中の段落の外（作成者・日付）は、外側の段落に混ぜない
+            if self.inner_p_depth > 0 {
+                self.inner_buf.push_str(text);
+            }
         } else if self.outer_p_depth > 0 {
             self.outer_buf.push_str(text);
         }
@@ -272,8 +293,15 @@ impl XmlParseHandler for OdsXmlHandler<'_> {
             }
             "table-cell" | "covered-table-cell" if self.cell_depth > 0 => {
                 self.cell_depth -= 1;
-                self.table_col += self.cell_col_repeated - 1;
-                self.cell_col_repeated = 1;
+                if self.cell_depth == 0 {
+                    self.table_col = self.table_col.saturating_add(self.cell_col_repeated - 1);
+                    self.cell_col_repeated = 1;
+                }
+            }
+            // 繰り返し行のヒットは最初の行の番号で出し、行を抜けるときに残りを進める
+            "table-row" if self.table_depth > 0 && self.cell_depth == 0 => {
+                self.table_row = self.table_row.saturating_add(self.row_repeated - 1);
+                self.row_repeated = 1;
             }
             "annotation" if self.annotation_depth > 0 => self.annotation_depth -= 1,
             "p" => {
@@ -480,6 +508,114 @@ mod tests {
             results.iter().any(|r| r.full_value.contains("R&D")),
             "実体参照 &amp; が復元され R&D がヒットするはず: {:?}",
             results
+        );
+    }
+
+    /// ヒットを (シート名, セル番地, 本文) で返す
+    fn cells(body: &str, criteria: &SearchCriteria) -> Vec<(String, String, String)> {
+        let xml = format!(
+            r#"<office:document-content xmlns:office="o" xmlns:table="tb" xmlns:text="t" xmlns:draw="d"><office:body><office:spreadsheet>{body}</office:spreadsheet></office:body></office:document-content>"#
+        );
+        let pattern = build_pattern("KEY", false, false, false).unwrap();
+        parse_ods_xml(&xml, criteria, &pattern, &Default::default())
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.sheet_or_section, r.location, r.full_value))
+            .collect()
+    }
+
+    fn cell(text: &str) -> String {
+        format!("<table:table-cell><text:p>{text}</text:p></table:table-cell>")
+    }
+
+    fn found(list: &[(&str, &str, &str)]) -> Vec<(String, String, String)> {
+        list.iter()
+            .map(|&(s, l, v)| (s.to_string(), l.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn ods_hidden_columns_and_rows_are_excluded_only_when_requested() {
+        // 列は A: 表示、B・C: collapse、D: filter、E: 表示
+        let columns = r#"<table:table-column/><table:table-column table:number-columns-repeated="2" table:visibility="collapse"/><table:table-column table:visibility="filter"/><table:table-column/>"#;
+        let row = |attrs: &str, cells: String| {
+            format!("<table:table-row{attrs}>{cells}</table:table-row>")
+        };
+        let all: String = ["KEYa", "KEYb", "KEYc", "KEYd", "KEYe"].map(cell).concat();
+        let body = format!(
+            r#"<table:table table:name="S">{columns}{}{}{}{}</table:table><table:table table:name="T">{}</table:table>"#,
+            row("", all),
+            row(r#" table:visibility="filter""#, cell("KEYf")),
+            row(r#" table:visibility="collapse""#, cell("KEYg")),
+            // 空のセル（単独と繰り返し）の後ろにある、見えている列のセル
+            row(
+                "",
+                format!(
+                    r#"<table:table-cell/><table:table-cell table:number-columns-repeated="3"/>{}"#,
+                    cell("KEYh")
+                )
+            ),
+            // 次のシートには非表示の列の指定が持ち越されない
+            row("", format!("<table:table-cell/>{}", cell("KEYi"))),
+        );
+
+        let exclude = SearchCriteria {
+            exclude_hidden: true,
+            ..make_criteria()
+        };
+        assert_eq!(
+            cells(&body, &exclude),
+            found(&[
+                ("S", "A1", "KEYa"),
+                ("S", "E1", "KEYe"),
+                ("S", "E4", "KEYh"),
+                ("T", "B1", "KEYi"),
+            ])
+        );
+        assert_eq!(
+            cells(&body, &make_criteria()),
+            found(&[
+                ("S", "A1", "KEYa"),
+                ("S", "B1", "KEYb"),
+                ("S", "C1", "KEYc"),
+                ("S", "D1", "KEYd"),
+                ("S", "E1", "KEYe"),
+                ("S", "A2", "KEYf"),
+                ("S", "A3", "KEYg"),
+                ("S", "E4", "KEYh"),
+                ("T", "B1", "KEYi"),
+            ])
+        );
+    }
+
+    #[test]
+    fn ods_columns_of_subtable_do_not_hide_outer_columns() {
+        let subtable = r#"<table:table-cell><table:table><table:table-column table:visibility="collapse"/></table:table></table:table-cell>"#;
+        let body = format!(
+            r#"<table:table table:name="S"><table:table-column table:number-columns-repeated="2"/><table:table-row>{subtable}{}{}</table:table-row></table:table>"#,
+            cell("KEYb"),
+            cell("KEYc"),
+        );
+        let exclude = SearchCriteria {
+            exclude_hidden: true,
+            ..make_criteria()
+        };
+        assert_eq!(
+            cells(&body, &exclude),
+            found(&[("S", "B1", "KEYb"), ("S", "C1", "KEYc")])
+        );
+    }
+
+    /// セルの終了で cell_depth が戻らないと、後のシートの図形の段落がセルとして出る
+    #[test]
+    fn ods_paragraph_outside_cells_is_not_reported_as_cell() {
+        let body = format!(
+            r#"<table:table table:name="S"><table:table-row>{}</table:table-row></table:table><table:table table:name="T"><table:shapes><draw:frame><draw:text-box><text:p>KEYshape</text:p></draw:text-box></draw:frame></table:shapes></table:table>"#,
+            cell("KEYa")
+        );
+        assert_eq!(
+            cells(&body, &make_criteria()),
+            found(&[("S", "A1", "KEYa")])
         );
     }
 }
