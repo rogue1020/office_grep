@@ -1,14 +1,14 @@
 use quick_xml::events::{BytesEnd, BytesStart};
 use regex::Regex;
-use std::collections::HashSet;
 use std::path::Path;
 
 use crate::criteria::SearchCriteria;
 use crate::result::{ItemType, MatchResult};
 use crate::xml_util::{Truncated, XmlParseHandler, finish, run_xml_loop};
 
-use super::context::ParagraphState;
-use super::{attr_str, push_if_match, style_name};
+use super::context::{ParagraphState, StrikeStack};
+use super::styles::{StyleMap, Styles};
+use super::{attr_str, push_if_match};
 
 pub fn search_odt_file(
     path: &Path,
@@ -29,7 +29,7 @@ pub fn search_odt_file_with_warnings(
         "ODT",
         path,
         criteria,
-        |content, _styles, strike, _failures| parse_odt_xml(content, criteria, pattern, strike),
+        |content, _styles_xml, common, _failures| parse_odt_xml(content, criteria, pattern, common),
     )
 }
 
@@ -56,14 +56,14 @@ struct NoteFrame {
 //   annotation_depth > 0 : inner で段落収集（コメント）
 //   outer.depth == 0     : 最外段落の開始（本文/セル/テキストボックス/脚注/文末脚注を判定）
 //   それ以外               : outer.push_depth()（ネスト段落）
-// <span>          → strike_styles に一致したとき strike_depth++
+// （どの要素の開始と終了も、先に styles と strike に渡す。取り消し線は strike が持つ）
 // </p>/</h>       → inner.end() または outer.end() で push_if_match
 // </note-body>    → note_body_depth--, note_frames から復元
 // </table>        → table_depth--, 0 になったら table_name.clear()
 struct OdtXmlHandler<'a> {
     criteria: &'a SearchCriteria,
     pattern: &'a Regex,
-    strike_styles: &'a HashSet<String>,
+    styles: Styles<'a>,
 
     // コンテキスト depth カウンター
     annotation_depth: u32,
@@ -94,7 +94,7 @@ struct OdtXmlHandler<'a> {
     endnote_num: usize,
 
     // 取り消し線
-    strike_depth: u32,
+    strike: StrikeStack,
 
     hidden_section_stack: Vec<bool>,
     hidden_para_suppressed: bool,
@@ -104,15 +104,14 @@ struct OdtXmlHandler<'a> {
 }
 
 impl<'a> OdtXmlHandler<'a> {
-    fn new(
-        criteria: &'a SearchCriteria,
-        pattern: &'a Regex,
-        strike_styles: &'a HashSet<String>,
-    ) -> Self {
+    fn new(criteria: &'a SearchCriteria, pattern: &'a Regex, common_styles: &'a StyleMap) -> Self {
         Self {
             criteria,
             pattern,
-            strike_styles,
+            styles: Styles::for_content(
+                common_styles,
+                criteria.skip_strikethrough || criteria.exclude_hidden,
+            ),
             annotation_depth: 0,
             note_body_depth: 0,
             next_note_is_footnote: true,
@@ -133,7 +132,7 @@ impl<'a> OdtXmlHandler<'a> {
             annot_para: 0,
             footnote_num: 0,
             endnote_num: 0,
-            strike_depth: 0,
+            strike: StrikeStack::default(),
             hidden_section_stack: Vec::new(),
             hidden_para_suppressed: false,
             hidden_text_skip_depth: 0,
@@ -176,6 +175,9 @@ fn is_hidden_attr(e: &BytesStart<'_>) -> bool {
 
 impl XmlParseHandler for OdtXmlHandler<'_> {
     fn on_start(&mut self, e: &BytesStart<'_>) {
+        self.styles.on_start(e);
+        self.strike
+            .on_start(e, &self.styles, self.criteria.skip_strikethrough);
         match e.local_name().as_ref() {
             // --- 隠しセクション境界: text:display="none" を記録 ---
             "section" if self.annotation_depth == 0 && self.note_body_depth == 0 => {
@@ -255,7 +257,7 @@ impl XmlParseHandler for OdtXmlHandler<'_> {
             //     is-hidden="true" の間だけ内部テキストの取り込みを止める
             //     （段落全体ではなくインラインの一部だけを隠す点が hidden-paragraph と異なる）。
             //     ODF仕様上 <text:hidden-text> は子要素を持てない（文字データ内容のみ）ため
-            //     自己ネストは発生せず、Start/End のカウントは strike_depth と同様に対称 ---
+            //     自己ネストは発生せず、Start/End のカウントは対称 ---
             "hidden-text" if self.criteria.exclude_hidden => {
                 if is_hidden_attr(e) {
                     self.hidden_text_skip_depth += 1;
@@ -315,16 +317,9 @@ impl XmlParseHandler for OdtXmlHandler<'_> {
                     self.outer.push_depth();
                 }
             }
-            // --- 取り消し線スパン検出 ---
-            "span"
-                if self.criteria.skip_strikethrough
-                    && self.strike_styles.contains(&style_name(e)) =>
-            {
-                self.strike_depth += 1;
-            }
             // --- 空白とタブ ---
             "s" | "tab" => {
-                if self.strike_depth > 0
+                if self.strike.struck()
                     || self.in_hidden_section()
                     || self.hidden_text_skip_depth > 0
                 {
@@ -357,7 +352,7 @@ impl XmlParseHandler for OdtXmlHandler<'_> {
     }
 
     fn on_text(&mut self, text: &str) {
-        if self.strike_depth > 0 || self.in_hidden_section() || self.hidden_text_skip_depth > 0 {
+        if self.strike.struck() || self.in_hidden_section() || self.hidden_text_skip_depth > 0 {
             // 取り消し線中／非表示セクション中／隠しテキストフィールド中はスキップ
         } else if self.annotation_depth > 0 {
             // コメントの中の段落の外（作成者・日付）は、外側の段落に混ぜない
@@ -370,6 +365,8 @@ impl XmlParseHandler for OdtXmlHandler<'_> {
     }
 
     fn on_end(&mut self, e: &BytesEnd<'_>) {
+        self.styles.on_end(e);
+        self.strike.on_end(e);
         match e.local_name().as_ref() {
             "section" if self.annotation_depth == 0 && self.note_body_depth == 0 => {
                 self.hidden_section_stack.pop();
@@ -424,7 +421,6 @@ impl XmlParseHandler for OdtXmlHandler<'_> {
                     self.hidden_para_suppressed = false;
                 }
             }
-            "span" if self.strike_depth > 0 => self.strike_depth -= 1,
             "hidden-text" if self.hidden_text_skip_depth > 0 => self.hidden_text_skip_depth -= 1,
             _ => {}
         }
@@ -436,9 +432,9 @@ pub(crate) fn parse_odt_xml(
     xml: &str,
     criteria: &SearchCriteria,
     pattern: &Regex,
-    strike_styles: &HashSet<String>,
+    common_styles: &StyleMap,
 ) -> Result<Vec<MatchResult>, Truncated<Vec<MatchResult>>> {
-    let mut handler = OdtXmlHandler::new(criteria, pattern, strike_styles);
+    let mut handler = OdtXmlHandler::new(criteria, pattern, common_styles);
     let r = run_xml_loop(xml, &mut handler);
     finish(r, handler.results)
 }
@@ -634,9 +630,8 @@ mod tests {
         let mut criteria = make_criteria();
         criteria.skip_strikethrough = true;
         let pattern = build_pattern("STRIKE", false, false, false).unwrap();
-        let mut strike_styles = std::collections::HashSet::new();
-        strike_styles.insert("S1".to_string());
-        let results = parse_odt_xml(xml, &criteria, &pattern, &strike_styles).unwrap();
+        let styles = StyleMap::struck(&["S1"]);
+        let results = parse_odt_xml(xml, &criteria, &pattern, &styles).unwrap();
         assert!(results.is_empty(), "取り消し線テキストはヒットしないはず");
     }
 
@@ -901,7 +896,7 @@ mod tests {
             r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:text>{body}</office:text></office:body></office:document-content>"#
         );
         let pattern = build_pattern("KEY", false, false, false).unwrap();
-        let strike = HashSet::from(["Del".to_string()]);
+        let strike = StyleMap::struck(&["Del"]);
         parse_odt_xml(&xml, criteria, &pattern, &strike)
             .unwrap()
             .into_iter()

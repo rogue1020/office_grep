@@ -1,13 +1,14 @@
 use quick_xml::events::{BytesEnd, BytesStart};
 use regex::Regex;
-use std::collections::HashSet;
 use std::path::Path;
 
 use crate::criteria::SearchCriteria;
 use crate::result::{ItemType, MatchResult};
 use crate::xml_util::{Truncated, XmlParseHandler, finish, run_xml_loop};
 
-use super::{attr_str, col_to_label, push_if_match, style_name};
+use super::context::StrikeStack;
+use super::styles::{StyleMap, Styles};
+use super::{attr_str, col_to_label, push_if_match};
 
 pub fn search_ods_file(
     path: &Path,
@@ -28,13 +29,13 @@ pub fn search_ods_file_with_warnings(
         "ODS",
         path,
         criteria,
-        |content, _styles, strike, _failures| parse_ods_xml(content, criteria, pattern, strike),
+        |content, _styles_xml, common, _failures| parse_ods_xml(content, criteria, pattern, common),
     )
 }
 
 // 状態遷移:
 // <table>              → table_depth++, 最外のとき sheet_name/table_row/hidden_col_ranges/col_counter を初期化
-//                        display="false" 属性で sheet_hidden を設定
+//                        table:style-name のスタイルが非表示なら sheet_hidden を設定
 //   <table-column>     → 列の非表示範囲を hidden_col_ranges に記録
 //   <table-row>        → table_row++, number-rows-repeated を row_repeated に記録,
 //                        table_col=0, visibility 属性で row_hidden を設定
@@ -45,7 +46,7 @@ pub fn search_ods_file_with_warnings(
 //     <p>（annotation 内）
 //                      → inner_p_depth==0 のとき inner_buf.clear() してから inner_p_depth++
 //     <p>（セル内）    → outer_p_depth==0 のとき outer_buf.clear() してから outer_p_depth++
-//     <span>           → strike_styles に一致したとき strike_depth++
+//     （どの要素の開始と終了も、先に styles と strike に渡す。取り消し線は strike が持つ）
 //     text             → annotation 内なら inner_buf、セル内なら outer_buf に蓄積
 //     </p>（annotation 内）
 //                      → inner_p_depth--, 0 のとき push_if_match（Comment）
@@ -57,7 +58,7 @@ pub fn search_ods_file_with_warnings(
 struct OdsXmlHandler<'a> {
     criteria: &'a SearchCriteria,
     pattern: &'a Regex,
-    strike_styles: &'a HashSet<String>,
+    styles: Styles<'a>,
 
     sheet_name: String,
     table_depth: u32,
@@ -84,21 +85,20 @@ struct OdsXmlHandler<'a> {
     inner_row: usize,
     inner_sheet: String,
 
-    strike_depth: u32,
+    strike: StrikeStack,
 
     results: Vec<MatchResult>,
 }
 
 impl<'a> OdsXmlHandler<'a> {
-    fn new(
-        criteria: &'a SearchCriteria,
-        pattern: &'a Regex,
-        strike_styles: &'a HashSet<String>,
-    ) -> Self {
+    fn new(criteria: &'a SearchCriteria, pattern: &'a Regex, common_styles: &'a StyleMap) -> Self {
         Self {
             criteria,
             pattern,
-            strike_styles,
+            styles: Styles::for_content(
+                common_styles,
+                criteria.skip_strikethrough || criteria.exclude_hidden,
+            ),
             sheet_name: String::new(),
             table_depth: 0,
             table_row: 0,
@@ -119,7 +119,7 @@ impl<'a> OdsXmlHandler<'a> {
             inner_col: 0,
             inner_row: 0,
             inner_sheet: String::new(),
-            strike_depth: 0,
+            strike: StrikeStack::default(),
             results: Vec::new(),
         }
     }
@@ -133,6 +133,9 @@ fn repeat_count(value: &str) -> usize {
 
 impl XmlParseHandler for OdsXmlHandler<'_> {
     fn on_start(&mut self, e: &BytesStart<'_>) {
+        self.styles.on_start(e);
+        self.strike
+            .on_start(e, &self.styles, self.criteria.skip_strikethrough);
         match e.local_name().as_ref() {
             // --- シート境界: 最外のとき各カウンターを初期化 ---
             "table" => {
@@ -141,16 +144,10 @@ impl XmlParseHandler for OdsXmlHandler<'_> {
                     self.table_row = 0;
                     self.hidden_col_ranges.clear();
                     self.col_counter = 0;
-                    self.sheet_hidden = false;
+                    self.sheet_hidden = self.styles.table_hidden(e);
                     for attr in e.attributes().flatten() {
-                        match attr.key.local_name().as_ref() {
-                            "name" => {
-                                self.sheet_name = attr_str(&attr.value);
-                            }
-                            "display" => {
-                                self.sheet_hidden = attr_str(&attr.value) == "false";
-                            }
-                            _ => {}
+                        if attr.key.local_name().as_ref() == "name" {
+                            self.sheet_name = attr_str(&attr.value);
                         }
                     }
                 }
@@ -237,14 +234,7 @@ impl XmlParseHandler for OdsXmlHandler<'_> {
                     self.outer_p_depth += 1;
                 }
             }
-            // --- 取り消し線スパン検出 ---
-            "span"
-                if self.criteria.skip_strikethrough
-                    && self.strike_styles.contains(&style_name(e)) =>
-            {
-                self.strike_depth += 1;
-            }
-            "s" if (self.outer_p_depth > 0 || self.inner_p_depth > 0) && self.strike_depth == 0 => {
+            "s" if (self.outer_p_depth > 0 || self.inner_p_depth > 0) && !self.strike.struck() => {
                 let target = if self.annotation_depth > 0 {
                     &mut self.inner_buf
                 } else {
@@ -253,7 +243,7 @@ impl XmlParseHandler for OdsXmlHandler<'_> {
                 super::push_spaces(target, e);
             }
             "tab"
-                if (self.outer_p_depth > 0 || self.inner_p_depth > 0) && self.strike_depth == 0 =>
+                if (self.outer_p_depth > 0 || self.inner_p_depth > 0) && !self.strike.struck() =>
             {
                 if self.annotation_depth > 0 {
                     self.inner_buf.push('\t');
@@ -274,7 +264,7 @@ impl XmlParseHandler for OdsXmlHandler<'_> {
     }
 
     fn on_text(&mut self, text: &str) {
-        if self.strike_depth > 0 {
+        if self.strike.struck() {
             // skip
         } else if self.annotation_depth > 0 {
             // コメントの中の段落の外（作成者・日付）は、外側の段落に混ぜない
@@ -287,6 +277,8 @@ impl XmlParseHandler for OdsXmlHandler<'_> {
     }
 
     fn on_end(&mut self, e: &BytesEnd<'_>) {
+        self.styles.on_end(e);
+        self.strike.on_end(e);
         match e.local_name().as_ref() {
             "table" if self.table_depth > 0 => {
                 self.table_depth -= 1;
@@ -335,7 +327,6 @@ impl XmlParseHandler for OdsXmlHandler<'_> {
                     }
                 }
             }
-            "span" if self.strike_depth > 0 => self.strike_depth -= 1,
             _ => {}
         }
     }
@@ -345,9 +336,9 @@ pub(crate) fn parse_ods_xml(
     xml: &str,
     criteria: &SearchCriteria,
     pattern: &Regex,
-    strike_styles: &HashSet<String>,
+    common_styles: &StyleMap,
 ) -> Result<Vec<MatchResult>, Truncated<Vec<MatchResult>>> {
-    let mut handler = OdsXmlHandler::new(criteria, pattern, strike_styles);
+    let mut handler = OdsXmlHandler::new(criteria, pattern, common_styles);
     let r = run_xml_loop(xml, &mut handler);
     finish(r, handler.results)
 }
@@ -440,9 +431,9 @@ mod tests {
             skip_strikethrough: true,
             ..make_criteria()
         };
-        let strike_styles = std::collections::HashSet::from(["T1".to_string()]);
+        let styles = StyleMap::struck(&["T1"]);
         let pattern = build_pattern("head", true, false, false).unwrap();
-        let results = parse_ods_xml(xml, &criteria, &pattern, &strike_styles).unwrap();
+        let results = parse_ods_xml(xml, &criteria, &pattern, &styles).unwrap();
         assert_eq!(results.len(), 1, "{results:?}");
         assert_eq!(results[0].full_value, "headtail");
     }

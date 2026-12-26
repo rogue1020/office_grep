@@ -1,3 +1,6 @@
+use quick_xml::events::{BytesEnd, BytesStart};
+
+use super::styles::Styles;
 use crate::result::ItemType;
 
 /// ODF 段落コンテキストを一括管理する struct。
@@ -52,5 +55,50 @@ impl ParagraphState {
             self.depth -= 1;
         }
         self.depth == 0
+    }
+}
+
+/// 取り消し線の有無を、文字のスタイルを指す要素（スパン・リンク・ルビの文字）と段落ごとに積む。3 形式と odp のマスターで共用する。
+///
+/// ハンドラーは、条件を付けずにすべての開始と終了を渡す（積み下ろしがずれないように）。
+#[derive(Debug, Default)]
+pub(crate) struct StrikeStack(Vec<bool>);
+
+impl StrikeStack {
+    /// いまの位置の文字に取り消し線が付くか
+    pub fn struck(&self) -> bool {
+        self.0.last().copied().unwrap_or(false)
+    }
+
+    /// `skip` が偽なら何も積まないので、[`StrikeStack::struck`] は常に偽になる
+    #[inline]
+    pub fn on_start(&mut self, e: &BytesStart<'_>, styles: &Styles<'_>, skip: bool) {
+        if !skip {
+            return;
+        }
+        match e.local_name().as_ref() {
+            // リンク（`text:a`）とルビの文字も文字のスタイルを指す。指定のないものは、外側の指定を引き継ぐ
+            "span" | "a" | "ruby-text" => {
+                let struck = styles.strike(e).unwrap_or_else(|| self.struck());
+                self.0.push(struck);
+            }
+            // スパンの中の段落は、コメント・脚注・図形などの内容なので、外側の取り消し線が付かない
+            "p" | "h" => self.0.push(false),
+            _ => {}
+        }
+    }
+
+    #[inline]
+    pub fn on_end(&mut self, e: &BytesEnd<'_>) {
+        // 取り消し線を除かないときは、常に空
+        if self.0.is_empty() {
+            return;
+        }
+        if matches!(
+            e.local_name().as_ref(),
+            "span" | "a" | "ruby-text" | "p" | "h"
+        ) {
+            self.0.pop();
+        }
     }
 }

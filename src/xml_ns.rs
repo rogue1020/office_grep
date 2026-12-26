@@ -109,6 +109,8 @@ const ODF_ATTRIBUTE_NAMESPACES: &[&str] = &[
     "urn:oasis:names:tc:opendocument:xmlns:table:1.0",
     "urn:oasis:names:tc:opendocument:xmlns:style:1.0",
     "urn:oasis:names:tc:opendocument:xmlns:presentation:1.0",
+    // `draw:style-name`（非表示スライドのスタイルの参照）
+    "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0",
 ];
 
 /// SmartArt。`dgm:t` は `a:p` を持つので、本文の `t` と区別する
@@ -117,7 +119,7 @@ const DIAGRAM_NAMESPACES: &[&str] = &[
     "http://purl.oclc.org/ooxml/drawingml/diagram",
 ];
 
-/// `is_read_attribute` の最も長い名前（`number-columns-repeated`）の長さ。
+/// `is_read_attribute` の最も長い名前（`number-columns-repeated`・`text-line-through-style`）の長さ。
 const MAX_READ_ATTRIBUTE_LEN: usize = 23;
 
 /// パーサーが読む属性のローカル名。扱わない名前空間の属性は、この名前と重なるときだけ落とす。
@@ -136,6 +138,7 @@ fn is_read_attribute(local_name: &str) -> bool {
             | "date1904"
             | "descr"
             | "display"
+            | "family"
             | "fontId"
             | "formatCode"
             | "hidden"
@@ -149,6 +152,7 @@ fn is_read_attribute(local_name: &str) -> bool {
             | "numFmtId"
             | "number-columns-repeated"
             | "number-rows-repeated"
+            | "parent-style-name"
             | "r"
             | "ref"
             | "s"
@@ -156,9 +160,10 @@ fn is_read_attribute(local_name: &str) -> bool {
             | "sqref"
             | "state"
             | "strike"
-            | "strike-through-style"
             | "style-name"
             | "t"
+            | "text-line-through-style"
+            | "text-line-through-type"
             | "type"
             | "val"
             | "visibility"
@@ -175,7 +180,10 @@ fn is_read_element(local_name: &str) -> bool {
             | "Fallback"
             | "Manager"
             | "Relationship"
+            | "a"
             | "annotation"
+            | "automatic-styles"
+            | "body"
             | "br"
             | "c"
             | "cellXfs"
@@ -193,6 +201,7 @@ fn is_read_element(local_name: &str) -> bool {
             | "delText"
             | "description"
             | "docPr"
+            | "drawing-page-properties"
             | "evenFooter"
             | "evenHeader"
             | "f"
@@ -209,6 +218,7 @@ fn is_read_element(local_name: &str) -> bool {
             | "instrText"
             | "keywords"
             | "master-page"
+            | "master-styles"
             | "note"
             | "note-body"
             | "note-citation"
@@ -226,6 +236,7 @@ fn is_read_element(local_name: &str) -> bool {
             | "rPr"
             | "rPrChange"
             | "row"
+            | "ruby-text"
             | "s"
             | "section"
             | "sheet"
@@ -236,12 +247,14 @@ fn is_read_element(local_name: &str) -> bool {
             | "span"
             | "strike"
             | "style"
+            | "styles"
             | "subject"
             | "t"
             | "tab"
             | "table"
             | "table-cell"
             | "table-column"
+            | "table-properties"
             | "table-row"
             | "tbl"
             | "tc"
@@ -425,7 +438,17 @@ fn vocabulary_of(uri: &str) -> (Vocabulary, Names) {
         }
         "urn:oasis:names:tc:opendocument:xmlns:office:1.0" => (
             Vocabulary::Odf(Odf::Office),
-            Only(|n| matches!(n, "annotation" | "text")),
+            Only(|n| {
+                matches!(
+                    n,
+                    "annotation"
+                        | "text"
+                        | "automatic-styles"
+                        | "styles"
+                        | "body"
+                        | "master-styles"
+                )
+            }),
         ),
         "urn:oasis:names:tc:opendocument:xmlns:text:1.0" => (
             Vocabulary::Odf(Odf::Text),
@@ -434,6 +457,8 @@ fn vocabulary_of(uri: &str) -> (Vocabulary, Names) {
                     n,
                     "p" | "h"
                         | "span"
+                        | "a"
+                        | "ruby-text"
                         | "hidden-text"
                         | "hidden-paragraph"
                         | "s"
@@ -467,7 +492,16 @@ fn vocabulary_of(uri: &str) -> (Vocabulary, Names) {
         ),
         "urn:oasis:names:tc:opendocument:xmlns:style:1.0" => (
             Vocabulary::Odf(Odf::Style),
-            Only(|n| matches!(n, "style" | "text-properties" | "master-page")),
+            Only(|n| {
+                matches!(
+                    n,
+                    "style"
+                        | "text-properties"
+                        | "drawing-page-properties"
+                        | "table-properties"
+                        | "master-page"
+                )
+            }),
         ),
         "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" => (
             Vocabulary::Odf(Odf::Drawing),
@@ -886,16 +920,15 @@ impl Scopes {
                             || matches!(
                                 (element, owner.local_name, vocabulary, local_name),
                                 (
-                                    Odf::Drawing,
-                                    "page",
+                                    Odf::Style,
+                                    "drawing-page-properties",
                                     Vocabulary::Odf(Odf::Presentation),
                                     "visibility"
                                 ) | (
-                                    // `strike_styles` の読み取りが使う組
                                     Odf::Style,
-                                    "text-properties",
-                                    Vocabulary::Odf(Odf::Text),
-                                    "strike-through-style"
+                                    "table-properties",
+                                    Vocabulary::Odf(Odf::Table),
+                                    "display"
                                 )
                             )
                     })
@@ -1952,16 +1985,25 @@ mod tests {
                 r#"table:visibility="collapse""#,
             ),
             (
-                r#"<draw:page presentation:visibility="hidden"/>"#,
+                r#"<style:drawing-page-properties presentation:visibility="hidden"/>"#,
                 r#"presentation:visibility="hidden""#,
+            ),
+            (
+                r#"<style:table-properties table:display="false"/>"#,
+                r#"table:display="false""#,
+            ),
+            (r#"<draw:page presentation:visibility="hidden"/>"#, ""),
+            (
+                r#"<draw:page draw:style-name="dp1"/>"#,
+                r#"draw:style-name="dp1""#,
             ),
             (r#"<draw:frame presentation:visibility="hidden"/>"#, ""),
             (r#"<draw:page presentation:name="n"/>"#, ""),
             (
-                r#"<style:text-properties text:strike-through-style="solid"/>"#,
-                r#"text:strike-through-style="solid""#,
+                r#"<style:text-properties style:text-line-through-style="solid"/>"#,
+                r#"style:text-line-through-style="solid""#,
             ),
-            (r#"<style:style text:strike-through-style="solid"/>"#, ""),
+            (r#"<style:style text:text-line-through-style="solid"/>"#, ""),
             (r#"<style:text-properties text:name="n"/>"#, ""),
         ] {
             assert_eq!(attributes_of(element), kept, "{element}");

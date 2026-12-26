@@ -1,13 +1,14 @@
 use quick_xml::events::{BytesEnd, BytesStart};
 use regex::Regex;
-use std::collections::HashSet;
 use std::path::Path;
 
 use crate::criteria::SearchCriteria;
 use crate::result::{ItemType, MatchResult};
 use crate::xml_util::{Truncated, XmlParseHandler, finish, map_partial, run_xml_loop};
 
-use super::{attr_str, push_if_match, style_name};
+use super::context::StrikeStack;
+use super::push_if_match;
+use super::styles::{StyleMap, Styles};
 
 pub fn search_odp_file(
     path: &Path,
@@ -28,16 +29,16 @@ pub fn search_odp_file_with_warnings(
         "ODP",
         path,
         criteria,
-        |content, styles, strike, failures| {
-            let content_results = parse_odp_xml(content, criteria, pattern, strike);
+        |content, styles_xml, common, failures| {
+            let content_results = parse_odp_xml(content, criteria, pattern, common);
             // マスタースライド（styles.xml の office:master-styles > style:master-page）。
             // 打ち切りは警告にして、読めた分で続ける
-            let masters = if styles.is_empty() {
+            let masters = if styles_xml.is_empty() {
                 Vec::new()
             } else {
                 failures.absorb(
                     "styles.xml",
-                    parse_odp_masters(styles, criteria, pattern, strike),
+                    parse_odp_masters(styles_xml, criteria, pattern),
                 )
             };
             map_partial(content_results, |mut results| {
@@ -49,8 +50,8 @@ pub fn search_odp_file_with_warnings(
 }
 
 // 状態遷移:
-// <draw:page>     → 外側のページの状態を退避し、slide_count++。visibility="hidden" かつ
-//                   exclude_hidden=true のページは visible=false
+// <draw:page>     → 外側のページの状態を退避し、slide_count++。draw:style-name のスタイルが
+//                   非表示で exclude_hidden=true のページは visible=false
 // <presentation:notes>（visible）
 //                 → in_notes++
 // <office:annotation>（visible）
@@ -61,18 +62,16 @@ pub fn search_odp_file_with_warnings(
 //     以降             → inner_p_depth++
 //   outer_p_depth==0 → body_para++, outer_section/itype/loc を設定, outer_p_depth++
 //   それ以外         → outer_p_depth++（ネスト段落）
-// <text:span>（skip_strikethrough）
-//                 → strike_styles に一致したとき strike_depth++
+// （どの要素の開始と終了も、先に styles と page.strike に渡す。取り消し線はページごとに持つ）
 // text            → annotation 内は inner_buf、通常は outer_buf に蓄積
 // </draw:page>    → 外側のページの状態を戻す
 // </text:p>/</text:h>:
 //   annotation_depth > 0 → inner_p_depth--; 0 になったとき push_if_match（Comment）
 //   outer_p_depth > 0    → outer_p_depth--; 0 になったとき push_if_match
-// </text:span>    → strike_depth--
 struct OdpXmlHandler<'a> {
     criteria: &'a SearchCriteria,
     pattern: &'a Regex,
-    strike_styles: &'a HashSet<String>,
+    styles: Styles<'a>,
 
     slide_count: usize,
     annot_para: usize,
@@ -103,7 +102,7 @@ struct PageState {
     inner_buf: String,
 
     body_para: usize,
-    strike_depth: u32,
+    strike: StrikeStack,
 }
 
 impl Default for PageState {
@@ -121,21 +120,20 @@ impl Default for PageState {
             inner_p_depth: 0,
             inner_buf: String::new(),
             body_para: 0,
-            strike_depth: 0,
+            strike: StrikeStack::default(),
         }
     }
 }
 
 impl<'a> OdpXmlHandler<'a> {
-    fn new(
-        criteria: &'a SearchCriteria,
-        pattern: &'a Regex,
-        strike_styles: &'a HashSet<String>,
-    ) -> Self {
+    fn new(criteria: &'a SearchCriteria, pattern: &'a Regex, common_styles: &'a StyleMap) -> Self {
         Self {
             criteria,
             pattern,
-            strike_styles,
+            styles: Styles::for_content(
+                common_styles,
+                criteria.skip_strikethrough || criteria.exclude_hidden,
+            ),
             slide_count: 0,
             annot_para: 0,
             page: PageState::default(),
@@ -147,22 +145,18 @@ impl<'a> OdpXmlHandler<'a> {
 
 impl XmlParseHandler for OdpXmlHandler<'_> {
     fn on_start(&mut self, e: &BytesStart<'_>) {
+        self.styles.on_start(e);
         let page = &mut self.page;
+        page.strike
+            .on_start(e, &self.styles, self.criteria.skip_strikethrough);
         match e.local_name().as_ref() {
             // --- スライド境界: 非表示スライドのスキップ判定 ---
             "page" => {
                 self.slide_count += 1;
 
-                // presentation:visibility="hidden" 属性をチェック
-                let visibility = e
-                    .attributes()
-                    .flatten()
-                    .find(|a| a.key.local_name().as_ref() == "visibility")
-                    .map(|a| attr_str(&a.value))
-                    .unwrap_or_default();
-                let is_hidden = visibility == "hidden";
+                let is_hidden = self.styles.page_hidden(e);
 
-                // 表示するかは、外側のページではなくこのページ自身の属性で決める
+                // 表示するかは、外側のページではなくこのページ自身のスタイルで決める
                 let next = PageState {
                     visible: !(is_hidden && self.criteria.exclude_hidden),
                     number: self.slide_count,
@@ -196,15 +190,7 @@ impl XmlParseHandler for OdpXmlHandler<'_> {
                     page.outer_p_depth += 1;
                 }
             }
-            // --- 取り消し線スパン検出 ---
-            "span"
-                if page.visible
-                    && self.criteria.skip_strikethrough
-                    && self.strike_styles.contains(&style_name(e)) =>
-            {
-                page.strike_depth += 1;
-            }
-            "s" | "tab" if page.strike_depth == 0 => {
+            "s" | "tab" if !page.strike.struck() => {
                 let buf = if page.annotation_depth > 0 {
                     // 段落の外なら、次の段落の開始で消える
                     &mut page.inner_buf
@@ -233,7 +219,7 @@ impl XmlParseHandler for OdpXmlHandler<'_> {
 
     fn on_text(&mut self, text: &str) {
         let page = &mut self.page;
-        if !page.visible || page.strike_depth > 0 {
+        if !page.visible || page.strike.struck() {
         } else if page.annotation_depth > 0 {
             // コメントの中の段落の外（作成者・日付）は、外側の段落に混ぜない
             if page.inner_p_depth > 0 {
@@ -245,7 +231,9 @@ impl XmlParseHandler for OdpXmlHandler<'_> {
     }
 
     fn on_end(&mut self, e: &BytesEnd<'_>) {
+        self.styles.on_end(e);
         let page = &mut self.page;
+        page.strike.on_end(e);
         match e.local_name().as_ref() {
             "page" => *page = self.outer_pages.pop().unwrap_or_default(),
             "notes" if page.in_notes > 0 => page.in_notes -= 1,
@@ -279,7 +267,6 @@ impl XmlParseHandler for OdpXmlHandler<'_> {
                     }
                 }
             }
-            "span" if page.strike_depth > 0 => page.strike_depth -= 1,
             _ => {}
         }
     }
@@ -290,9 +277,9 @@ pub(crate) fn parse_odp_xml(
     xml: &str,
     criteria: &SearchCriteria,
     pattern: &Regex,
-    strike_styles: &HashSet<String>,
+    common_styles: &StyleMap,
 ) -> Result<Vec<MatchResult>, Truncated<Vec<MatchResult>>> {
-    let mut handler = OdpXmlHandler::new(criteria, pattern, strike_styles);
+    let mut handler = OdpXmlHandler::new(criteria, pattern, common_styles);
     let r = run_xml_loop(xml, &mut handler);
     finish(r, handler.results)
 }
@@ -302,40 +289,35 @@ pub(crate) fn parse_odp_xml(
 // <text:p>/<text:h>（in_master > 0）:
 //   p_depth==0 → para_num++, p_buf.clear(), p_depth++
 //   p_depth > 0 → p_depth++（ネスト段落）
-// <text:span>（skip_strikethrough）
-//              → strike_styles に一致したとき strike_depth++
-// text          → in_master > 0 かつ p_depth > 0 かつ strike_depth==0 のとき p_buf に蓄積
+// （どの要素の開始と終了も、先に styles と strike に渡す）
+// text          → in_master > 0 かつ p_depth > 0 かつ取り消し線でない のとき p_buf に蓄積
 // </text:p>/</text:h> → p_depth--; 0 になったとき push_if_match（セクション "マスター"）
 // </style:master-page> → in_master--
 struct OdpMasterHandler<'a> {
     criteria: &'a SearchCriteria,
     pattern: &'a Regex,
-    strike_styles: &'a HashSet<String>,
+    styles: Styles<'static>,
 
     in_master: u32,
     p_depth: u32,
     p_buf: String,
     para_num: usize,
-    strike_depth: u32,
+    strike: StrikeStack,
 
     results: Vec<MatchResult>,
 }
 
 impl<'a> OdpMasterHandler<'a> {
-    fn new(
-        criteria: &'a SearchCriteria,
-        pattern: &'a Regex,
-        strike_styles: &'a HashSet<String>,
-    ) -> Self {
+    fn new(criteria: &'a SearchCriteria, pattern: &'a Regex) -> Self {
         Self {
             criteria,
             pattern,
-            strike_styles,
+            styles: Styles::for_styles_xml(criteria.skip_strikethrough),
             in_master: 0,
             p_depth: 0,
             p_buf: String::new(),
             para_num: 0,
-            strike_depth: 0,
+            strike: StrikeStack::default(),
             results: Vec::new(),
         }
     }
@@ -343,6 +325,9 @@ impl<'a> OdpMasterHandler<'a> {
 
 impl XmlParseHandler for OdpMasterHandler<'_> {
     fn on_start(&mut self, e: &BytesStart<'_>) {
+        self.styles.on_start(e);
+        self.strike
+            .on_start(e, &self.styles, self.criteria.skip_strikethrough);
         match e.local_name().as_ref() {
             "master-page" => self.in_master += 1,
             "p" | "h" if self.in_master > 0 && self.p_depth == 0 => {
@@ -353,17 +338,10 @@ impl XmlParseHandler for OdpMasterHandler<'_> {
             "p" | "h" if self.in_master > 0 => {
                 self.p_depth += 1;
             }
-            "span"
-                if self.in_master > 0
-                    && self.criteria.skip_strikethrough
-                    && self.strike_styles.contains(&style_name(e)) =>
-            {
-                self.strike_depth += 1;
-            }
-            "s" if self.in_master > 0 && self.p_depth > 0 && self.strike_depth == 0 => {
+            "s" if self.in_master > 0 && self.p_depth > 0 && !self.strike.struck() => {
                 super::push_spaces(&mut self.p_buf, e);
             }
-            "tab" if self.in_master > 0 && self.p_depth > 0 && self.strike_depth == 0 => {
+            "tab" if self.in_master > 0 && self.p_depth > 0 && !self.strike.struck() => {
                 self.p_buf.push('\t');
             }
             _ => {}
@@ -379,12 +357,14 @@ impl XmlParseHandler for OdpMasterHandler<'_> {
     }
 
     fn on_text(&mut self, text: &str) {
-        if self.in_master > 0 && self.p_depth > 0 && self.strike_depth == 0 {
+        if self.in_master > 0 && self.p_depth > 0 && !self.strike.struck() {
             self.p_buf.push_str(text);
         }
     }
 
     fn on_end(&mut self, e: &BytesEnd<'_>) {
+        self.styles.on_end(e);
+        self.strike.on_end(e);
         match e.local_name().as_ref() {
             "master-page" if self.in_master > 0 => self.in_master -= 1,
             "p" | "h" if self.in_master > 0 && self.p_depth > 0 => {
@@ -401,7 +381,6 @@ impl XmlParseHandler for OdpMasterHandler<'_> {
                     );
                 }
             }
-            "span" if self.strike_depth > 0 => self.strike_depth -= 1,
             _ => {}
         }
     }
@@ -412,9 +391,8 @@ pub(crate) fn parse_odp_masters(
     xml: &str,
     criteria: &SearchCriteria,
     pattern: &Regex,
-    strike_styles: &HashSet<String>,
 ) -> Result<Vec<MatchResult>, Truncated<Vec<MatchResult>>> {
-    let mut handler = OdpMasterHandler::new(criteria, pattern, strike_styles);
+    let mut handler = OdpMasterHandler::new(criteria, pattern);
     let r = run_xml_loop(xml, &mut handler);
     finish(r, handler.results)
 }
@@ -511,8 +489,7 @@ mod tests {
     fn odp_text_s_count_is_capped_in_master() {
         let xml = r#"<office:document-styles xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:master-styles><style:master-page><draw:text-box><text:p>head<text:s text:c="150"/>tail</text:p></draw:text-box></style:master-page></office:master-styles></office:document-styles>"#;
         let pattern = build_pattern("head", false, false, false).unwrap();
-        let results =
-            parse_odp_masters(xml, &make_criteria(), &pattern, &Default::default()).unwrap();
+        let results = parse_odp_masters(xml, &make_criteria(), &pattern).unwrap();
         assert_eq!(results.len(), 1, "{results:?}");
         assert_eq!(
             results[0].full_value,
@@ -562,8 +539,7 @@ mod tests {
     fn odp_master_matched() {
         let criteria = make_criteria();
         let pattern = build_pattern("Master", false, false, false).unwrap();
-        let results =
-            parse_odp_masters(MASTER_XML, &criteria, &pattern, &Default::default()).unwrap();
+        let results = parse_odp_masters(MASTER_XML, &criteria, &pattern).unwrap();
         assert!(
             results.iter().any(|r| r.sheet_or_section == "マスター"),
             "マスターがヒットするはず: {:?}",
@@ -598,13 +574,14 @@ mod tests {
     /// ヒットを (セクション名, 場所, 本文) で返す
     fn hits(xml: &str, criteria: &SearchCriteria, master: bool) -> Vec<(String, String, String)> {
         let pattern = build_pattern("KEY", false, false, false).unwrap();
-        let strike = HashSet::from(["Del".to_string()]);
-        let parse = if master {
-            parse_odp_masters
+        let results = if master {
+            // マスターのスタイルは、同じ文書（styles.xml）から集める
+            let styles = r#"<office:styles><style:style style:name="Del" style:family="text"><style:text-properties style:text-line-through-style="solid"/></style:style></office:styles>"#;
+            parse_odp_masters(&format!("<r>{styles}{xml}</r>"), criteria, &pattern)
         } else {
-            parse_odp_xml
+            parse_odp_xml(xml, criteria, &pattern, &StyleMap::struck(&["Del"]))
         };
-        parse(xml, criteria, &pattern, &strike)
+        results
             .unwrap()
             .into_iter()
             .map(|r| (r.sheet_or_section, r.location, r.full_value))
@@ -635,7 +612,7 @@ mod tests {
 
     #[test]
     fn odp_hidden_slide_notes_and_comments_are_skipped_and_not_numbered() {
-        let xml = r#"<office:presentation><draw:page presentation:visibility="hidden"><presentation:notes><text:p>KEYnote</text:p></presentation:notes><office:annotation><text:p>KEYc1</text:p></office:annotation></draw:page><draw:page><office:annotation><text:p>KEYc2</text:p></office:annotation><text:p>KEYbody</text:p></draw:page></office:presentation>"#;
+        let xml = r#"<office:document-content><office:automatic-styles><style:style style:name="Hid" style:family="drawing-page"><style:drawing-page-properties presentation:visibility="hidden"/></style:style></office:automatic-styles><office:presentation><draw:page draw:style-name="Hid"><presentation:notes><text:p>KEYnote</text:p></presentation:notes><office:annotation><text:p>KEYc1</text:p></office:annotation></draw:page><draw:page><office:annotation><text:p>KEYc2</text:p></office:annotation><text:p>KEYbody</text:p></draw:page></office:presentation></office:document-content>"#;
         let exclude = SearchCriteria {
             exclude_hidden: true,
             ..make_criteria()

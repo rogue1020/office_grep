@@ -10,7 +10,7 @@
 | .odt | `odf/odt.rs` (quick-xml) | 本文段落・表セル・テキストボックス・コメント・脚注/文末脚注・取り消し線スキップ・隠しセクション（`text:section display="none"`）/隠し段落（`text:hidden-paragraph`）/隠しテキストフィールド（`text:hidden-text`）スキップ |
 | .pptx / .ppsx / .pptm / .ppsm / .potx / .potm | `powerpoint/pptx.rs` (quick-xml) | スライド本文・発表者ノート・H&F（マスター/レイアウト）・ノートマスター・配布資料マスター・非表示スライド（`show="0"`）スキップ・カスタムプロパティ・会社名/管理者・SmartArt(図表)・コメント(レガシー/モダン2形式)・図形の代替テキスト・図形名・セクション名 |
 | .ppt | `powerpoint/ppt.rs` | **スタブ**（COM 未実装、常に `Err` を返しスキップ一覧に「未対応形式」と表示） |
-| .odp | `odf/odp.rs` (quick-xml) | スライド本文・ノート・コメント・マスタースライド（styles.xml）・取り消し線スキップ・非表示スライド対応（`presentation:visibility="hidden"`） |
+| .odp | `odf/odp.rs` (quick-xml) | スライド本文・ノート・コメント・マスタースライド（styles.xml）・取り消し線スキップ・非表示スライド対応（ページのスタイルの指定。`ARCHITECTURE.md` DP-XML-15） |
 | .pdf | `pdf.rs` (pdf_oxide) | テキストベース PDF のみ。スキャン PDF はスキップ一覧に通知。一部ページの抽出失敗は読み飛ばして残りを検索（DP-PDF-4）。`pdf_fuzzy_whitespace`（既定 ON）有効時はページ単位でマッチし、抽出時に空白・改行で分断された語もヒットする。表領域の再出力（`extract_tables`）は無効化しているため、この経路での二重ヒットは起きない（いずれも仕組み・トレードオフ: `ARCHITECTURE.md` DP-PDF-1 / DP-PDF-2） |
 | .txt / .md / .log / .csv | `text.rs` (chardetng + encoding_rs) | 行単位、UTF-8/UTF-16/Shift-JIS/EUC-JP 自動判定（UTF-16 BOM は手動判定、それ以外は chardetng で検出） |
 | 未知拡張子 | `searcher.rs` → `text.rs` | 先頭 512バイト NULL チェック通過後にテキストとして検索（UTF-16 BOM 付きはチェックせず通す）。`BINARY_EXTS` 該当・NULL ありは対象外スキップ。表に載せる基準: `ARCHITECTURE.md` DP-PARSER-12 |

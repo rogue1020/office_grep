@@ -3,25 +3,26 @@ pub(crate) mod context;
 pub mod odp;
 pub mod ods;
 pub mod odt;
+pub(crate) mod styles;
 
-use quick_xml::XmlVersion;
-use quick_xml::events::{BytesEnd, BytesStart};
-use std::collections::HashSet;
+use quick_xml::events::BytesStart;
 use std::path::Path;
 use zip::ZipArchive;
 
 use crate::criteria::SearchCriteria;
 use crate::matcher::{MATCH_CONTEXT_CHARS, highlight_match};
 use crate::result::{ItemType, MatchResult};
-use crate::xml_util::{Truncated, XmlParseHandler, XmlTruncated, finish, run_xml_loop_with};
+use crate::xml_util::Truncated;
 use crate::zip_util::{PartFailures, require};
 use regex::Regex;
+use styles::{StyleMap, collect_common_styles};
 
 pub(super) use crate::xml_util::attr_str;
 
 /// ODF 3形式（odt / ods / odp）に共通するエントリ処理。
-/// content.xml（必須）と styles.xml（任意）を読み、取り消し線スタイル名を集めてから
-/// `parse` に渡す。`kind` は "ODT" 等のエラーメッセージ用ラベル。
+/// content.xml（必須）と styles.xml（任意）を読み、styles.xml の `office:styles` を
+/// 集めてから `parse` に渡す。content.xml のスタイルは `parse` が読みながら集める。
+/// `kind` は "ODT" 等のエラーメッセージ用ラベル。
 /// `parse` は `content.xml` の結果を返す（打ち切りならファイル全体の `Err`）。
 /// `styles.xml` を読む形式（ODP のマスター）は、渡される `failures` に `absorb` する。
 /// 結果の `file_name` は searcher.rs がルートからの相対パスへ上書きする（DP-PARSER-4）。
@@ -32,7 +33,7 @@ pub(super) fn search_odf_file(
     parse: impl FnOnce(
         &str,
         &str,
-        &HashSet<String>,
+        &StyleMap,
         &mut PartFailures,
     ) -> Result<Vec<MatchResult>, Truncated<Vec<MatchResult>>>,
 ) -> Result<(Vec<MatchResult>, Vec<String>), String> {
@@ -53,21 +54,17 @@ pub(super) fn search_odf_file(
     .unwrap_or_default();
 
     // 取り消し線の判定に使う文書が打ち切られていたら、どの文書かを示して Err にする
-    let strike_styles = if criteria.skip_strikethrough {
-        let mut set = require("content.xml", collect_strike_styles(&content_xml, ""))?;
-        set.extend(require(
-            "styles.xml",
-            collect_strike_styles("", &styles_xml),
-        )?);
-        set
+    // （content.xml の打ち切りは、下の `require` で Err になる）
+    let common_styles = if criteria.skip_strikethrough {
+        require("styles.xml", collect_common_styles(&styles_xml))?
     } else {
-        HashSet::new()
+        StyleMap::default()
     };
 
     // content.xml は本体なので、打ち切りはファイル全体の Err にする
     let mut results = require(
         "content.xml",
-        parse(&content_xml, &styles_xml, &strike_styles, &mut failures),
+        parse(&content_xml, &styles_xml, &common_styles, &mut failures),
     )?;
 
     let abs_path = path.to_string_lossy().to_string();
@@ -81,16 +78,6 @@ pub(super) fn search_odf_file(
         r.file_name = basename.clone();
     }
     Ok((results, failures.into_warnings()))
-}
-
-/// 要素の `style-name` 属性値を返す（属性がなければ空文字列）。
-/// 取り消し線スタイル名の照合に 3 形式すべてが使う。
-pub(super) fn style_name(e: &BytesStart) -> String {
-    e.attributes()
-        .flatten()
-        .find(|a| a.key.local_name().as_ref() == "style-name")
-        .map(|a| attr_str(&a.value))
-        .unwrap_or_default()
 }
 
 /// ODF パーサー共通の「マッチしたら結果に追加」ヘルパー。
@@ -129,10 +116,9 @@ pub(super) fn push_if_match(
 ///
 /// - 自己閉じの段落 `<text:p/>` `<text:h/>`: 数えると「段落 N」「行 N」「コメントの段落 N」の
 ///   番号が変わる
-/// - `<text:span/>`: 中身が無いので無視しても結果は変わらない。`</text:span>` は
-///   どのスパンの終了かを見ずに取り消し線の深さを減らすので、終了として扱うと、
-///   取り消し線のスパンの中の空のスパンでそこから後ろの除外が解けてしまう
-/// - `<text:hidden-text/>`: `span` と同じ理由（隠しテキストの除外が途中で解ける）
+/// - `<text:span/>`: 中身が無いので無視しても結果は変わらない
+/// - `<text:hidden-text/>`: `</text:hidden-text>` はどの要素の終了かを見ずに隠しテキストの
+///   深さを減らすので、終了として扱うと、隠しテキストの除外が途中で解ける
 pub(super) fn ignores_empty_element(e: &BytesStart) -> bool {
     matches!(e.local_name().as_ref(), "p" | "h" | "span" | "hidden-text")
 }
@@ -170,80 +156,6 @@ pub(super) fn col_to_label(col: usize) -> String {
         n /= 26;
     }
     result.chars().rev().collect()
-}
-
-/// content.xml と styles.xml から取り消し線スタイル名セットを収集する。
-///
-/// 両方の文書を最後まで読み、打ち切りがあれば先に打ち切られた側の原因を返す
-/// （`partial` は両方から集めた分）。
-pub(super) fn collect_strike_styles(
-    content_xml: &str,
-    styles_xml: &str,
-) -> Result<HashSet<String>, Truncated<HashSet<String>>> {
-    let mut set = HashSet::new();
-    let mut cause: Option<XmlTruncated> = None;
-    for xml in &[content_xml, styles_xml] {
-        if xml.is_empty() {
-            continue;
-        }
-        // 文書ごとにハンドラーを作り直す（`cur_name` を文書をまたいで持ち越さない）
-        let mut handler = StrikeStylesHandler {
-            cur_name: None,
-            set: &mut set,
-        };
-        if let Err(c) = run_xml_loop_with(xml, &mut handler, true) {
-            cause.get_or_insert(c);
-        }
-    }
-    finish(cause.map_or(Ok(()), Err), set)
-}
-
-/// `collect_strike_styles` 用ハンドラー。
-struct StrikeStylesHandler<'a> {
-    cur_name: Option<String>,
-    set: &'a mut HashSet<String>,
-}
-
-impl StrikeStylesHandler<'_> {
-    fn visit(&mut self, e: &BytesStart<'_>) {
-        match e.local_name().as_ref() {
-            "style" => {
-                self.cur_name = e
-                    .attributes()
-                    .flatten()
-                    .find(|a| a.key.local_name().as_ref() == "name")
-                    .and_then(|a| a.normalized_value(XmlVersion::Implicit1_0).ok())
-                    .map(|v| v.to_string());
-            }
-            "text-properties" => {
-                if let Some(ref name) = self.cur_name {
-                    let has_strike = e
-                        .attributes()
-                        .flatten()
-                        .find(|a| a.key.local_name().as_ref() == "strike-through-style")
-                        .and_then(|a| a.normalized_value(XmlVersion::Implicit1_0).ok())
-                        .map(|v| v != "none")
-                        .unwrap_or(false);
-                    if has_strike {
-                        self.set.insert(name.clone());
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-impl XmlParseHandler for StrikeStylesHandler<'_> {
-    fn on_start(&mut self, e: &BytesStart<'_>) {
-        self.visit(e);
-    }
-    fn on_text(&mut self, _text: &str) {}
-    fn on_end(&mut self, e: &BytesEnd<'_>) {
-        if e.local_name().as_ref() == "style" {
-            self.cur_name = None;
-        }
-    }
 }
 
 #[cfg(test)]
@@ -287,92 +199,6 @@ mod tests {
         assert_eq!(col_to_label(26), "Z");
         assert_eq!(col_to_label(27), "AA");
         assert_eq!(col_to_label(28), "AB");
-    }
-
-    #[test]
-    fn collect_strike_styles_detects_strike() {
-        let xml = r#"<office:document-content xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
-                                               xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
-          <office:automatic-styles>
-            <style:style style:name="T1" style:family="text">
-              <style:text-properties text:strike-through-style="solid"/>
-            </style:style>
-            <style:style style:name="T2" style:family="text">
-              <style:text-properties text:strike-through-style="none"/>
-            </style:style>
-          </office:automatic-styles>
-        </office:document-content>"#;
-        let styles = collect_strike_styles(xml, "").unwrap();
-        assert!(styles.contains("T1"), "T1 は取り消し線スタイルのはず");
-        assert!(
-            !styles.contains("T2"),
-            "T2（none）は取り消し線スタイルではないはず"
-        );
-    }
-}
-
-/// 手書きの XML ループから `run_xml_loop_with` への移行（振る舞い保存）の特性テスト。
-/// 移行前の実装で緑にしてから、移行後も同じ出力であることを確かめる。
-#[cfg(test)]
-mod xml_loop_migration_characterization {
-    use super::*;
-
-    fn set(v: &[&str]) -> HashSet<String> {
-        v.iter().map(|s| s.to_string()).collect()
-    }
-
-    #[test]
-    fn strike_styles_reads_both_documents_and_skips_empty_one() {
-        let content = "<office:document-content xmlns:style=\"urn:oasis:names:tc:opendocument:xmlns:style:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\">\n\
-              <office:automatic-styles>\n\
-                <style:style style:name=\"T1\" style:family=\"text\">\n\
-                  <style:text-properties text:strike-through-style=\"solid\"/>\n\
-                </style:style>\n\
-                <style:style style:name=\"T2\">\n\
-                  <style:text-properties text:strike-through-style=\"none\"/>\n\
-                </style:style>\n\
-                <style:style style:name=\"A &amp; B\">\n\
-                  <style:text-properties text:strike-through-style=\"double\"></style:text-properties>\n\
-                </style:style>\n\
-                <style:style style:name=\"T3\">\n\
-                  <style:text-properties fo:color=\"#000000\"/>\n\
-                </style:style>\n\
-                <style:text-properties text:strike-through-style=\"solid\"/>\n\
-              </office:automatic-styles>\n\
-            </office:document-content>";
-        let styles = "<office:document-styles xmlns:style=\"urn:oasis:names:tc:opendocument:xmlns:style:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\">\n\
-              <style:style style:name=\"S1\">\n\
-                <style:text-properties text:strike-through-style=\"solid\"/>\n\
-              </style:style>\n\
-            </office:document-styles>";
-        assert_eq!(
-            collect_strike_styles(content, styles).unwrap(),
-            set(&["T1", "A & B", "S1"])
-        );
-        assert_eq!(
-            collect_strike_styles(content, "").unwrap(),
-            set(&["T1", "A & B"]),
-            "styles.xml が空でも content.xml の分は集める"
-        );
-    }
-
-    #[test]
-    fn strike_styles_ignores_text_properties_after_empty_style() {
-        // 空要素 `<style/>` の名前が残ると、後ろの style 外の取り消し線がその名前のものになり、
-        // 「取り消し線を除く」で通常の文字が検索から漏れる
-        let after_empty = "<r xmlns:style=\"urn:oasis:names:tc:opendocument:xmlns:style:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\">\
-              <style:style style:name=\"Lone\"/>\
-              <style:text-properties text:strike-through-style=\"solid\"/>\
-            </r>";
-        assert_eq!(collect_strike_styles(after_empty, "").unwrap(), set(&[]));
-
-        // cur_name は文書をまたいで持ち越さない（content.xml の末尾の `Lone` が
-        // styles.xml の style 外の text-properties に帰属しない）
-        let content = "<r xmlns:style=\"urn:oasis:names:tc:opendocument:xmlns:style:1.0\"><style:style style:name=\"Lone\"/></r>";
-        let styles = "<r xmlns:style=\"urn:oasis:names:tc:opendocument:xmlns:style:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\">\
-              <style:text-properties text:strike-through-style=\"solid\"/>\
-            </r>";
-        assert_eq!(collect_strike_styles(content, styles).unwrap(), set(&[]));
     }
 }
 

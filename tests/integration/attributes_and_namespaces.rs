@@ -149,7 +149,7 @@ fn pptx(tree: &str) -> Parts {
 const ODF_NS: &str = r#"xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:presentation="urn:oasis:names:tc:opendocument:xmlns:presentation:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:x="urn:x""#;
 
 fn odf(kind: &str, body: &str) -> Parts {
-    let auto = r#"<office:automatic-styles><style:style style:name="Del"><style:text-properties text:strike-through-style="solid"/></style:style></office:automatic-styles>"#;
+    let auto = r#"<office:automatic-styles><style:style style:name="Del" style:family="text"><style:text-properties style:text-line-through-style="solid"/></style:style><style:style style:name="Hid" style:family="drawing-page"><style:drawing-page-properties presentation:visibility="hidden"/></style:style></office:automatic-styles>"#;
     vec![(
         "content.xml",
         format!(
@@ -1849,12 +1849,20 @@ fn odf_attribute_of_other_odf_namespace_does_not_hide_content() {
     );
     assert_eq!(search("odp", &parts, "KEY", &exclude_hidden()).len(), 1);
 
-    // `draw:page` の `presentation:visibility` は今までどおり効く
+    // 非表示はページのスタイルの指定が効き、`draw:page` に直接書いた指定は効かない
+    let parts = odf(
+        "presentation",
+        r#"<draw:page draw:style-name="Hid"><text:p>KEY</text:p></draw:page>"#,
+    );
+    assert_eq!(search("odp", &parts, "KEY", &exclude_hidden()), vec![]);
     let parts = odf(
         "presentation",
         r#"<draw:page presentation:visibility="hidden"><text:p>KEY</text:p></draw:page>"#,
     );
-    assert_eq!(search("odp", &parts, "KEY", &exclude_hidden()), vec![]);
+    assert_eq!(
+        search("odp", &parts, "KEY", &exclude_hidden()),
+        vec![hit("スライド1", "段落 1", "KEY")]
+    );
 }
 
 #[test]

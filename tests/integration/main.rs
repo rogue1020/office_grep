@@ -91,6 +91,7 @@ mod gif_realworld;
 mod matched_terms;
 mod nesting_and_empty_elements;
 mod odf_integration;
+mod odf_styles;
 mod office_integration;
 mod pdf_memory;
 mod pdf_table_duplicate;

@@ -112,7 +112,7 @@ fn pptx_parts(tree: &str) -> Parts {
 const ODF_NS: &str = r#"xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:presentation="urn:oasis:names:tc:opendocument:xmlns:presentation:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0""#;
 
 fn odf_parts(kind: &str, body: &str) -> Parts {
-    let auto = r#"<office:automatic-styles><style:style style:name="Del"><style:text-properties text:strike-through-style="solid"/></style:style></office:automatic-styles>"#;
+    let auto = r#"<office:automatic-styles><style:style style:name="Del" style:family="text"><style:text-properties style:text-line-through-style="solid"/></style:style><style:style style:name="Hid" style:family="drawing-page"><style:drawing-page-properties presentation:visibility="hidden"/></style:style></office:automatic-styles>"#;
     vec![(
         "content.xml",
         format!(
@@ -476,17 +476,14 @@ fn docx_nested_run_format_does_not_affect_outer_run() {
 fn odp_nested_page_does_not_break_outer_slide() {
     for (nested, criteria) in [
         (
-            r#"<draw:page presentation:visibility="hidden"></draw:page>"#,
+            r#"<draw:page draw:style-name="Hid"></draw:page>"#,
             exclude_hidden(),
         ),
         (
-            r#"<draw:page presentation:visibility="hidden"><text:p>KEYsecret</text:p></draw:page>"#,
+            r#"<draw:page draw:style-name="Hid"><text:p>KEYsecret</text:p></draw:page>"#,
             exclude_hidden(),
         ),
-        (
-            r#"<draw:page presentation:visibility="hidden"/>"#,
-            exclude_hidden(),
-        ),
+        (r#"<draw:page draw:style-name="Hid"/>"#, exclude_hidden()),
     ] {
         let parts = odf_parts(
             "presentation",
@@ -511,7 +508,7 @@ fn odp_nested_page_does_not_break_outer_slide() {
 fn odp_nested_visible_page_in_hidden_page_uses_own_visibility() {
     let parts = odf_parts(
         "presentation",
-        r#"<draw:page presentation:visibility="hidden"><text:p>KEYhidden<draw:page><text:p>KEY中</text:p></draw:page></text:p><text:p>KEYhidden2</text:p></draw:page>"#,
+        r#"<draw:page draw:style-name="Hid"><text:p>KEYhidden<draw:page><text:p>KEY中</text:p></draw:page></text:p><text:p>KEYhidden2</text:p></draw:page>"#,
     );
     assert_eq!(
         search("odp", &parts, "KEY", &exclude_hidden()),

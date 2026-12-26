@@ -407,17 +407,17 @@ fn build_odt_strikethrough() -> Vec<u8> {
   <manifest:file-entry manifest:full-path="styles.xml" manifest:media-type="text/xml"/>
 </manifest:manifest>"#;
 
-    // styles.xml: スタイル "StrikeStyle" に strike-through-style=solid を定義
+    // styles.xml: スタイル "StrikeStyle" に text-line-through-style=solid を定義
     let styles_xml = r#"<?xml version="1.0"?>
 <office:document-styles
   xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
   xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
   xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
-  <office:automatic-styles>
+  <office:styles>
     <style:style style:name="StrikeStyle" style:family="text">
-      <style:text-properties text:strike-through-style="solid"/>
+      <style:text-properties style:text-line-through-style="solid"/>
     </style:style>
-  </office:automatic-styles>
+  </office:styles>
 </office:document-styles>"#;
 
     // content.xml: "StrikeStyle" スタイルの span に取り消し線テキストを含む
@@ -464,10 +464,16 @@ const ODS_HIDDEN_SHEET_XML: &str = r#"<?xml version="1.0"?>
 <office:document-content
   xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
   xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
-  xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+  xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+  xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0">
+  <office:automatic-styles>
+    <style:style style:name="ta1" style:family="table">
+      <style:table-properties table:display="false"/>
+    </style:style>
+  </office:automatic-styles>
   <office:body>
     <office:spreadsheet>
-      <table:table table:name="HiddenSheet" table:display="false">
+      <table:table table:name="HiddenSheet" table:style-name="ta1">
         <table:table-row>
           <table:table-cell><text:p>ods_hidden_sheet_text</text:p></table:table-cell>
         </table:table-row>
@@ -574,10 +580,16 @@ const ODP_HIDDEN_SLIDE_XML: &str = r#"<?xml version="1.0"?>
   xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
   xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
   xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
-  xmlns:presentation="urn:oasis:names:tc:opendocument:xmlns:presentation:1.0">
+  xmlns:presentation="urn:oasis:names:tc:opendocument:xmlns:presentation:1.0"
+  xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0">
+  <office:automatic-styles>
+    <style:style style:name="dp1" style:family="drawing-page">
+      <style:drawing-page-properties presentation:visibility="hidden"/>
+    </style:style>
+  </office:automatic-styles>
   <office:body>
     <office:presentation>
-      <draw:page draw:name="Slide1" presentation:visibility="hidden">
+      <draw:page draw:name="Slide1" draw:style-name="dp1">
         <draw:text-box><text:p>odp_hidden_slide_text</text:p></draw:text-box>
       </draw:page>
     </office:presentation>
