@@ -30,7 +30,7 @@ pub fn search_odp_file_with_warnings(
         criteria,
         |content, styles, strike, failures| {
             let content_results = parse_odp_xml(content, criteria, pattern, strike);
-            // マスタースライド（styles.xml の office:master-styles > draw:master-page）。
+            // マスタースライド（styles.xml の office:master-styles > style:master-page）。
             // 打ち切りは警告にして、読めた分で続ける
             let masters = if styles.is_empty() {
                 Vec::new()
@@ -298,7 +298,7 @@ pub(crate) fn parse_odp_xml(
 }
 
 // 状態遷移:
-// <draw:master-page>  → in_master++
+// <style:master-page>  → in_master++
 // <text:p>/<text:h>（in_master > 0）:
 //   p_depth==0 → para_num++, p_buf.clear(), p_depth++
 //   p_depth > 0 → p_depth++（ネスト段落）
@@ -306,7 +306,7 @@ pub(crate) fn parse_odp_xml(
 //              → strike_styles に一致したとき strike_depth++
 // text          → in_master > 0 かつ p_depth > 0 かつ strike_depth==0 のとき p_buf に蓄積
 // </text:p>/</text:h> → p_depth--; 0 になったとき push_if_match（セクション "マスター"）
-// </draw:master-page> → in_master--
+// </style:master-page> → in_master--
 struct OdpMasterHandler<'a> {
     criteria: &'a SearchCriteria,
     pattern: &'a Regex,
@@ -484,12 +484,13 @@ mod tests {
     const MASTER_XML: &str = r#"<?xml version="1.0"?>
 <office:document-styles
   xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+  xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"
   xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"
   xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
   <office:master-styles>
-    <draw:master-page>
+    <style:master-page>
       <draw:text-box><text:p>MasterText</text:p></draw:text-box>
-    </draw:master-page>
+    </style:master-page>
   </office:master-styles>
 </office:document-styles>"#;
 
@@ -508,7 +509,7 @@ mod tests {
 
     #[test]
     fn odp_text_s_count_is_capped_in_master() {
-        let xml = r#"<office:document-styles xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:master-styles><draw:master-page><draw:text-box><text:p>head<text:s text:c="150"/>tail</text:p></draw:text-box></draw:master-page></office:master-styles></office:document-styles>"#;
+        let xml = r#"<office:document-styles xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:master-styles><style:master-page><draw:text-box><text:p>head<text:s text:c="150"/>tail</text:p></draw:text-box></style:master-page></office:master-styles></office:document-styles>"#;
         let pattern = build_pattern("head", false, false, false).unwrap();
         let results =
             parse_odp_masters(xml, &make_criteria(), &pattern, &Default::default()).unwrap();

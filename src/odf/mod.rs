@@ -384,7 +384,7 @@ mod truncation_tests {
     use std::io::Write;
     use zip::write::{SimpleFileOptions, ZipWriter};
 
-    const NS: &str = r#"xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0""#;
+    const NS: &str = r#"xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0""#;
 
     /// 形式ごとの、整形式の `content.xml` と、終了タグを落として切った版
     fn content(kind: &str, cut: bool) -> String {
@@ -423,7 +423,7 @@ mod truncation_tests {
             "</office:master-styles></office:document-styles>"
         };
         format!(
-            "<office:document-styles {NS}><office:master-styles><draw:master-page><draw:text-box><text:p>MasterText</text:p></draw:text-box></draw:master-page>{tail}"
+            "<office:document-styles {NS}><office:master-styles><style:master-page><draw:text-box><text:p>MasterText</text:p></draw:text-box></style:master-page>{tail}"
         )
     }
 

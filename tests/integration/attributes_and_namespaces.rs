@@ -231,6 +231,7 @@ fn xlsx_foreign_date1904_does_not_change_date_base() {
     for extra in [
         r#"<workbookPr xmlns:x="urn:x" x:date1904="1"/>"#,
         r#"<x:workbookPr xmlns:x="urn:x" date1904="1"/><workbookPr/>"#,
+        r#"<x:workbookPr xmlns:x="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" date1904="1"/><workbookPr/>"#,
     ] {
         let mut parts = xlsx_book(
             SML,
@@ -1668,4 +1669,441 @@ fn wordprocessing_attributes_other_than_val_in_word_are_not_read() {
     );
     let hits = search("docx", &parts, "KEY", &exclude_hidden());
     assert_eq!(hits.len(), 1, "{hits:?}");
+}
+
+// ─── 名前空間ごとの要素名と属性名 ──────────────────────────────
+
+const X14: &str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main";
+const WPD: &str = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing";
+const P14: &str = "http://schemas.microsoft.com/office/powerpoint/2010/main";
+const CP: &str = "http://schemas.openxmlformats.org/package/2006/metadata/core-properties";
+
+/// 名前を借りた要素は、そのパートで扱わないものとして落とす
+#[test]
+fn xlsx_element_name_of_other_namespace_does_not_shift_shared_strings() {
+    for ns in [DML, X14] {
+        let sst = "<a:si/><si><t>KEY</t></si>";
+        let parts = with_root_attrs(shared_strings_book(sst), &format!(r#"xmlns:a="{ns}""#));
+        assert_eq!(
+            search("xlsx", &parts, "KEY", &plain()),
+            vec![hit("S", "A1", "KEY")],
+            "{ns}"
+        );
+    }
+}
+
+#[test]
+fn xlsx_element_name_of_other_namespace_does_not_hide_column() {
+    for ns in [DML, X14] {
+        let row = format!(r#"<a:col min="1" max="1" hidden="1"/><row r="1">{KEY_CELL}</row>"#);
+        let parts = with_root_attrs(xlsx_rows(&row), &format!(r#"xmlns:a="{ns}""#));
+        assert_eq!(
+            search("xlsx", &parts, "KEY", &exclude_hidden()),
+            vec![hit("S", "A1", "KEY")],
+            "{ns}"
+        );
+    }
+}
+
+fn with_dml(body: &str) -> Parts {
+    with_root_attrs(docx(body), &format!(r#"xmlns:a="{DML}""#))
+}
+
+#[test]
+fn docx_drawingml_table_and_run_properties_do_not_hide_text() {
+    let parts = with_dml(&format!("<a:tbl>{}</a:tbl>", para("KEY")));
+    assert_eq!(
+        search("docx", &parts, "KEY", &plain()),
+        vec![hit("本文", "段落1", "KEY")]
+    );
+
+    let parts =
+        with_dml("<w:p><w:r><a:rPr><w:strike/><w:vanish/></a:rPr><w:t>KEY</w:t></w:r></w:p>");
+    for criteria in [skip_strike(), exclude_hidden()] {
+        assert_eq!(
+            search("docx", &parts, "KEY", &criteria),
+            vec![hit("本文", "段落1", "KEY")]
+        );
+    }
+
+    let table = |extra_row: &str, extra_cell: &str| {
+        with_dml(&format!(
+            "<w:tbl>{extra_row}<w:tr>{extra_cell}<w:tc>{}</w:tc></w:tr></w:tbl>",
+            para("KEY")
+        ))
+    };
+    for parts in [table("<a:tr/>", ""), table("", "<a:tc/>")] {
+        assert_eq!(
+            search("docx", &parts, "KEY", &plain()),
+            vec![hit("本文", "表1[行1列1]", "KEY")]
+        );
+    }
+}
+
+#[test]
+fn docx_wps_paragraph_does_not_split_text() {
+    let parts = with_root_attrs(
+        docx("<w:p><w:r><w:t>K</w:t></w:r><wps:p><w:r><w:t>EY</w:t></w:r></wps:p></w:p>"),
+        &format!(r#"xmlns:wps="{WPS}""#),
+    );
+    assert_eq!(
+        search("docx", &parts, "KEY", &plain()),
+        vec![hit("本文", "段落1", "KEY")]
+    );
+}
+
+#[test]
+fn pptx_element_name_of_other_namespace_does_not_strike_or_end_shape() {
+    let run = r#"<a:r><p:rPr strike="sngStrike"/><a:t>KEY</a:t></a:r>"#;
+    let parts = pptx(&shape(&format!("<a:p>{run}</a:p>")));
+    assert_eq!(
+        search("pptx", &parts, "KEY", &skip_strike()),
+        vec![hit("スライド1", "", "KEY")]
+    );
+
+    let tree = format!(
+        r#"<p:sp><p14:sp xmlns:p14="{P14}"/><p:txBody><a:p><a:r><a:t>KEY</a:t></a:r></a:p></p:txBody></p:sp>"#
+    );
+    let parts = vec![(
+        "ppt/slideMasters/slideMaster1.xml",
+        slide_ns(PML, DML, &tree),
+    )];
+    assert_eq!(
+        search("pptx", &parts, "KEY", &plain()),
+        vec![hit("スライドマスター", "", "KEY")]
+    );
+}
+
+#[test]
+fn odf_element_name_of_other_namespace_does_not_move_position() {
+    let key_row = "<table:table-row><table:table-cell><text:p>KEY</text:p></table:table-cell></table:table-row>";
+    let parts = ods(&format!("<text:table-row/>{key_row}"));
+    assert_eq!(
+        search("ods", &parts, "KEY", &plain()),
+        vec![hit("S", "A1", "KEY")]
+    );
+
+    for before in [
+        "<draw:p>x</draw:p>".to_string(),
+        format!(r#"<a:p xmlns:a="{DML}">x</a:p>"#),
+    ] {
+        let parts = odf("text", &format!("{before}<text:p>KEY</text:p>"));
+        assert_eq!(
+            search("odt", &parts, "KEY", &plain()),
+            vec![hit("本文", "段落 1", "KEY")],
+            "{before}"
+        );
+    }
+}
+
+#[test]
+fn package_part_does_not_read_common_namespace_element() {
+    // `a` は `title` を定義しないが、グラフは定義するので、根の形式で落とす
+    for ns in [
+        DML,
+        "http://schemas.openxmlformats.org/drawingml/2006/chart",
+    ] {
+        let parts = vec![
+            ("word/document.xml", docx("").remove(0).1),
+            (
+                "docProps/core.xml",
+                format!(
+                    r#"<cp:coreProperties xmlns:cp="{CP}" xmlns:dc="{DC}" xmlns:a="{ns}"><dc:title>KEY<a:title></a:title></dc:title></cp:coreProperties>"#
+                ),
+            ),
+        ];
+        assert_eq!(
+            search("docx", &parts, "KEY", &plain()),
+            vec![hit("ドキュメントプロパティ", "タイトル", "KEY")],
+            "{ns}"
+        );
+    }
+}
+
+#[test]
+fn odf_attribute_of_other_odf_namespace_does_not_hide_content() {
+    let row = |attr: &str| {
+        ods(&format!(
+            "<table:table-row {attr}><table:table-cell><text:p>KEY</text:p></table:table-cell></table:table-row>"
+        ))
+    };
+    // 別の ODF の名前空間と、接頭辞のない属性
+    for attr in [r#"text:visibility="collapse""#, r#"visibility="collapse""#] {
+        assert_eq!(
+            search("ods", &row(attr), "KEY", &exclude_hidden()),
+            vec![hit("S", "A1", "KEY")],
+            "{attr}"
+        );
+    }
+    let parts = odf(
+        "text",
+        r#"<text:p><text:hidden-paragraph table:is-hidden="true"/>KEY</text:p>"#,
+    );
+    assert_eq!(
+        search("odt", &parts, "KEY", &exclude_hidden()),
+        vec![hit("本文", "段落 1", "KEY")]
+    );
+    let parts = odf(
+        "presentation",
+        r#"<draw:page text:visibility="hidden"><text:p>KEY</text:p></draw:page>"#,
+    );
+    assert_eq!(search("odp", &parts, "KEY", &exclude_hidden()).len(), 1);
+
+    // `draw:page` の `presentation:visibility` は今までどおり効く
+    let parts = odf(
+        "presentation",
+        r#"<draw:page presentation:visibility="hidden"><text:p>KEY</text:p></draw:page>"#,
+    );
+    assert_eq!(search("odp", &parts, "KEY", &exclude_hidden()), vec![]);
+}
+
+#[test]
+fn docx_unprefixed_val_does_not_override_format() {
+    for (format, criteria) in [("strike", skip_strike()), ("vanish", exclude_hidden())] {
+        let parts = docx(&format!(
+            r#"<w:p><w:r><w:rPr><w:{format} val="1" w:val="0"/></w:rPr><w:t>KEY</w:t></w:r></w:p>"#
+        ));
+        assert_eq!(
+            search("docx", &parts, "KEY", &criteria),
+            vec![hit("本文", "段落1", "KEY")],
+            "{format}"
+        );
+    }
+}
+
+#[test]
+fn xlsx_unprefixed_id_does_not_change_sheet_part() {
+    let sheets = r#"<sheet name="S" sheetId="1" r:id="rId1" id="rId2"/>"#;
+    let other = r#"<row r="1"><c r="A1" t="inlineStr"><is><t>other</t></is></c></row>"#;
+    let key = format!(r#"<row r="1">{KEY_CELL}</row>"#);
+    let parts = xlsx_book(SML, REL, sheets, &[&key, other], "");
+    assert_eq!(
+        search("xlsx", &parts, "KEY", &plain()),
+        vec![hit("S", "A1", "KEY")]
+    );
+}
+
+/// SpreadsheetML の `val` と、DrawingML の `strike` は接頭辞なしが正規
+#[test]
+fn unprefixed_regular_attributes_are_read() {
+    let row = r#"<row r="1"><c r="A1" t="inlineStr"><is><r><rPr><strike val="0"/></rPr><t>KEY</t></r></is></c></row>"#;
+    assert_eq!(
+        search("xlsx", &xlsx_rows(row), "KEY", &skip_strike()),
+        vec![hit("S", "A1", "KEY")]
+    );
+
+    let parts = pptx(&shape(
+        r#"<a:p><a:r><a:rPr strike="sngStrike"/><a:t>KEY</a:t></a:r></a:p>"#,
+    ));
+    assert_eq!(search("pptx", &parts, "KEY", &skip_strike()), vec![]);
+
+    let parts = docx(&format!(
+        r#"<w:p><w:r><w:drawing><wp:inline xmlns:wp="{WPD}"><wp:docPr id="1" name="n" descr="KEY"/></wp:inline></w:drawing></w:r></w:p>"#
+    ));
+    assert_eq!(search("docx", &parts, "KEY", &plain()).len(), 1);
+}
+
+#[test]
+fn docx_locked_canvas_text_is_read() {
+    let parts = with_dml(
+        r#"<w:p><w:r><w:drawing><lc:lockedCanvas xmlns:lc="http://schemas.openxmlformats.org/drawingml/2006/lockedCanvas"><a:sp><a:txSp><a:txBody><a:p><a:r><a:t>KEY</a:t></a:r></a:p></a:txBody></a:txSp></a:sp></lc:lockedCanvas></w:drawing></w:r><w:r><w:t>other</w:t></w:r></w:p>"#,
+    );
+    // `a:p` は、外側の段落とは別の段落になる
+    let hits = search("docx", &parts, "KEY", &plain());
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].2, "KEY");
+}
+
+#[test]
+fn math_run_keeps_its_run_properties() {
+    let parts =
+        docx("<w:p><m:oMath><m:r><w:rPr><w:strike/></w:rPr><m:t>KEY</m:t></m:r></m:oMath></w:p>");
+    assert_eq!(search("docx", &parts, "KEY", &plain()).len(), 1);
+    assert_eq!(search("docx", &parts, "KEY", &skip_strike()), vec![]);
+
+    let parts = with_root_attrs(
+        pptx(&shape(
+            r#"<a:p><m:oMath><m:r><a:rPr strike="sngStrike"/><m:t>KEY</m:t></m:r></m:oMath></a:p>"#,
+        )),
+        &format!(r#"xmlns:m="{MATH}""#),
+    );
+    assert_eq!(search("pptx", &parts, "KEY", &plain()).len(), 1);
+    assert_eq!(search("pptx", &parts, "KEY", &skip_strike()), vec![]);
+}
+
+// ─── 名前空間のない要素と、構造のおかしい要素 ──────────────────
+
+/// 根の形式が決まるパートで、名前空間のない要素（`xmlns=""` と、宣言のないもの）は、
+/// 読む名前なら落とす
+#[test]
+fn xlsx_element_without_namespace_does_not_shift_strings_or_hide_column() {
+    let parts = shared_strings_book(r#"<si xmlns=""/><si><t>KEY</t></si>"#);
+    assert_eq!(
+        search("xlsx", &parts, "KEY", &plain()),
+        vec![hit("S", "A1", "KEY")]
+    );
+
+    let row = format!(r#"<col xmlns="" min="1" max="1" hidden="1"/><row r="1">{KEY_CELL}</row>"#);
+    assert_eq!(
+        search("xlsx", &xlsx_rows(&row), "KEY", &exclude_hidden()),
+        vec![hit("S", "A1", "KEY")]
+    );
+}
+
+#[test]
+fn docx_element_without_namespace_does_not_hide_text() {
+    for (body, criteria) in [
+        (
+            "<w:p><w:r><rPr><w:strike/></rPr><w:t>KEY</w:t></w:r></w:p>",
+            skip_strike(),
+        ),
+        ("<tbl><w:p><w:r><w:t>KEY</w:t></w:r></w:p></tbl>", plain()),
+    ] {
+        assert_eq!(
+            search("docx", &docx(body), "KEY", &criteria),
+            vec![hit("本文", "段落1", "KEY")],
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn pptx_element_without_namespace_does_not_hide_text() {
+    for (paragraph, criteria) in [
+        (
+            r#"<a:p><a:r><rPr strike="sngStrike"/><a:t>KEY</a:t></a:r></a:p>"#,
+            skip_strike(),
+        ),
+        (
+            "<a:p><a:r><a:t>K</a:t></a:r><p/><a:r><a:t>EY</a:t></a:r></a:p>",
+            plain(),
+        ),
+    ] {
+        assert_eq!(
+            search("pptx", &pptx(&shape(paragraph)), "KEY", &criteria),
+            vec![hit("スライド1", "", "KEY")],
+            "{paragraph}"
+        );
+    }
+}
+
+/// 図形の `sp` は PresentationML で書く
+#[test]
+fn pptx_sp_of_other_namespace_does_not_end_shape() {
+    for first in [
+        "<sp/>",
+        "<a:sp/>",
+        r#"<xdr:sp xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"/>"#,
+    ] {
+        let tree = format!(
+            "<p:sp>{first}<p:txBody><a:p><a:r><a:t>KEY</a:t></a:r></a:p></p:txBody></p:sp>"
+        );
+        let parts = vec![(
+            "ppt/slideMasters/slideMaster1.xml",
+            slide_ns(PML, DML, &tree),
+        )];
+        assert_eq!(
+            search("pptx", &parts, "KEY", &plain()),
+            vec![hit("スライドマスター", "", "KEY")],
+            "{first}"
+        );
+    }
+}
+
+#[test]
+fn odf_element_without_namespace_does_not_hide_content() {
+    let key_row = "<table:table-row><table:table-cell><text:p>KEY</text:p></table:table-cell></table:table-row>";
+    for before in [r#"<table-column visibility="collapse"/>"#, "<table-row/>"] {
+        assert_eq!(
+            search(
+                "ods",
+                &ods(&format!("{before}{key_row}")),
+                "KEY",
+                &exclude_hidden()
+            ),
+            vec![hit("S", "A1", "KEY")],
+            "{before}"
+        );
+    }
+    for body in [
+        r#"<text:p><hidden-paragraph is-hidden="true"/>KEY</text:p>"#,
+        "<p>x</p><text:p>KEY</text:p>",
+    ] {
+        assert_eq!(
+            search("odt", &odf("text", body), "KEY", &exclude_hidden()),
+            vec![hit("本文", "段落 1", "KEY")],
+            "{body}"
+        );
+    }
+}
+
+/// run の中の run と `ctrlPr` は、run の書式を変えない
+#[test]
+fn pptx_nested_run_or_control_properties_do_not_strike_run() {
+    let struck = r#"<a:rPr strike="sngStrike"/>"#;
+    for inner in [
+        format!("<m:r>{struck}</m:r>"),
+        format!("<a:r>{struck}</a:r>"),
+        format!("<m:ctrlPr>{struck}</m:ctrlPr>"),
+        format!("<a:rPr><m:ctrlPr>{struck}</m:ctrlPr></a:rPr>"),
+    ] {
+        let paragraph = format!("<a:p><a:r>{inner}<a:t>KEY</a:t></a:r></a:p>");
+        let parts = with_root_attrs(pptx(&shape(&paragraph)), &format!(r#"xmlns:m="{MATH}""#));
+        assert_eq!(
+            search("pptx", &parts, "KEY", &skip_strike()),
+            vec![hit("スライド1", "", "KEY")],
+            "{inner}"
+        );
+    }
+}
+
+/// `Fallback` は `mc` の要素
+#[test]
+fn fallback_of_other_namespace_does_not_hide_alt_text() {
+    let parts = docx(&format!(
+        r#"<w:p><w:r><w:Fallback><w:drawing><wp:inline xmlns:wp="{WPD}"><wp:docPr id="1" name="n" descr="KEY"/></wp:inline></w:drawing></w:Fallback></w:r></w:p>"#
+    ));
+    assert_eq!(search("docx", &parts, "KEY", &plain()).len(), 1);
+
+    let parts = pptx(
+        r#"<p:Fallback><p:sp><p:nvSpPr><p:cNvPr id="1" name="n" descr="KEY"/></p:nvSpPr></p:sp></p:Fallback>"#,
+    );
+    assert_eq!(search("pptx", &parts, "KEY", &plain()).len(), 1);
+}
+
+fn master(tree: &str) -> Parts {
+    vec![(
+        "ppt/slideMasters/slideMaster1.xml",
+        slide_ns(PML, DML, tree),
+    )]
+}
+
+/// 図形の中の図形は落とす。描画キャンバスの `a:sp` は図形の中にないので読む
+#[test]
+fn pptx_nested_shape_does_not_end_outer_shape() {
+    let text = "<p:txBody><a:p><a:r><a:t>KEY</a:t></a:r></a:p></p:txBody>";
+    for inner in ["<p:sp/>", "<a:sp/>", "<x:z xmlns:x=\"urn:x\"><p:sp/></x:z>"] {
+        let parts = master(&format!("<p:sp>{inner}{text}</p:sp>"));
+        assert_eq!(
+            search("pptx", &parts, "KEY", &plain()),
+            vec![hit("スライドマスター", "", "KEY")],
+            "{inner}"
+        );
+    }
+
+    let canvas = r#"<p:graphicFrame><a:graphic><a:graphicData><lc:lockedCanvas xmlns:lc="http://schemas.openxmlformats.org/drawingml/2006/lockedCanvas"><a:sp><a:txSp><a:txBody><a:p><a:r><a:t>KEY</a:t></a:r></a:p></a:txBody></a:txSp></a:sp></lc:lockedCanvas></a:graphicData></a:graphic></p:graphicFrame>"#;
+    assert_eq!(
+        search("pptx", &master(canvas), "KEY", &plain()),
+        vec![hit("スライドマスター", "", "KEY")]
+    );
+}
+
+/// 段落の間に図形を挟んでも、段落の入れ子の規則をすり抜けない
+#[test]
+fn pptx_shape_inside_paragraph_does_not_split_text() {
+    let body = "<a:p><a:r><a:t>K</a:t></a:r><p:sp><a:p/></p:sp><a:r><a:t>EY</a:t></a:r></a:p>";
+    assert_eq!(
+        search("pptx", &pptx(&shape(body)), "KEY", &plain()),
+        vec![hit("スライド1", "", "KEY")]
+    );
 }

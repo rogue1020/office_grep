@@ -2,8 +2,9 @@
 //!
 //! パーサーは要素と属性をローカル名だけで見分け、開始で状態を立てて終了で戻す。別の名前空間の
 //! 同名のものや、セルの中のセルのようなスキーマにない位置の要素を混ぜると、画面に見えている内容を
-//! 検索から漏らせる。そこで、扱わない名前空間のものと、親子関係のおかしい要素は、ハンドラーに
-//! 渡す前にここで落とす。宣言のない接頭辞と、名前空間のないものは通す。
+//! 検索から漏らせる。そこで、扱わない名前空間のもの、名前空間が定義していない名前の要素と属性、
+//! 親子関係のおかしい要素は、ハンドラーに渡す前にここで落とす。宣言のない接頭辞のものは通す。
+//! 名前空間のない要素は、根の形式が決まるパートでは、パーサーが読む名前のものだけ落とす。
 
 use std::borrow::Cow;
 
@@ -164,6 +165,358 @@ fn is_read_attribute(local_name: &str) -> bool {
     )
 }
 
+/// パーサーが読む要素のローカル名。名前空間が定義していない名前なら、その要素は落とす。
+/// `cNvPr` は図形の各名前空間が正規に持つので含めない。
+/// **新しい要素を読むときは、その名前をここと `vocabulary_of` に足す。**
+fn is_read_element(local_name: &str) -> bool {
+    matches!(
+        local_name,
+        "Company"
+            | "Fallback"
+            | "Manager"
+            | "Relationship"
+            | "annotation"
+            | "br"
+            | "c"
+            | "cellXfs"
+            | "cfRule"
+            | "col"
+            | "comment"
+            | "conditionalFormatting"
+            | "covered-table-cell"
+            | "cr"
+            | "creator"
+            | "ctrlPr"
+            | "dataValidation"
+            | "definedName"
+            | "del"
+            | "delText"
+            | "description"
+            | "docPr"
+            | "evenFooter"
+            | "evenHeader"
+            | "f"
+            | "firstFooter"
+            | "firstHeader"
+            | "font"
+            | "fonts"
+            | "formula"
+            | "formula1"
+            | "formula2"
+            | "h"
+            | "hidden-paragraph"
+            | "hidden-text"
+            | "instrText"
+            | "keywords"
+            | "master-page"
+            | "note"
+            | "note-body"
+            | "note-citation"
+            | "notes"
+            | "numFmt"
+            | "numFmts"
+            | "oddFooter"
+            | "oddHeader"
+            | "p"
+            | "page"
+            | "ph"
+            | "property"
+            | "r"
+            | "rPh"
+            | "rPr"
+            | "rPrChange"
+            | "row"
+            | "s"
+            | "section"
+            | "sheet"
+            | "si"
+            | "slicer"
+            | "sld"
+            | "sp"
+            | "span"
+            | "strike"
+            | "style"
+            | "subject"
+            | "t"
+            | "tab"
+            | "table"
+            | "table-cell"
+            | "table-column"
+            | "table-row"
+            | "tbl"
+            | "tc"
+            | "text"
+            | "text-box"
+            | "text-properties"
+            | "title"
+            | "tr"
+            | "txbx"
+            | "txbxContent"
+            | "v"
+            | "vanish"
+            | "workbookPr"
+            | "xf"
+    )
+}
+
+/// 読む要素の名前のうち、名前空間が定義しているもの。関数は `matches!` で名前を調べる
+/// （一覧との順次比較は、要素の多いファイルで目立って遅い）
+#[derive(Clone, Copy)]
+enum Names {
+    /// 照合しない
+    All,
+    /// `Fallback`（`mc` の要素）のほかはすべて
+    NoFallback,
+    Except(fn(&str) -> bool),
+    Only(fn(&str) -> bool),
+}
+
+impl Names {
+    #[inline]
+    fn allows(self, local_name: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::NoFallback => local_name != "Fallback",
+            Self::Except(excluded) => !excluded(local_name),
+            // よく現れる名前は定義しているものにあるので、先に調べる
+            Self::Only(defined) => defined(local_name) || !is_read_element(local_name),
+        }
+    }
+}
+
+/// 名前や属性の扱いが、ほかと違う名前空間の区分
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Vocabulary {
+    Wordprocessing,
+    Spreadsheet,
+    DrawingMl,
+    /// `mc`。どのパートでも `Fallback` を読む
+    Compatibility,
+    Odf(Odf),
+    Other,
+}
+
+/// ODF の名前空間
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Odf {
+    Office,
+    Text,
+    Table,
+    Style,
+    Drawing,
+    Presentation,
+}
+
+fn is_chart_name(local_name: &str) -> bool {
+    matches!(
+        local_name,
+        "v" | "f"
+            | "h"
+            | "title"
+            | "style"
+            | "numFmt"
+            | "oddHeader"
+            | "oddFooter"
+            | "evenHeader"
+            | "evenFooter"
+            | "firstHeader"
+            | "firstFooter"
+    )
+}
+
+/// 名前空間の区分と、定義している読む要素の名前。パッケージはすべて許す
+fn vocabulary_of(uri: &str) -> (Vocabulary, Names) {
+    use Names::Only;
+    use Vocabulary::Other;
+    match uri {
+        "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+        | "http://purl.oclc.org/ooxml/wordprocessingml/main" => {
+            (Vocabulary::Wordprocessing, Names::NoFallback)
+        }
+        "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+        | "http://purl.oclc.org/ooxml/spreadsheetml/main" => {
+            (Vocabulary::Spreadsheet, Names::NoFallback)
+        }
+        "http://schemas.openxmlformats.org/presentationml/2006/main"
+        | "http://purl.oclc.org/ooxml/presentationml/main" => (
+            Other,
+            Names::Except(|n| {
+                matches!(
+                    n,
+                    "p" | "r" | "t" | "rPr" | "br" | "ctrlPr" | "tbl" | "tr" | "tc" | "Fallback"
+                )
+            }),
+        ),
+        "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
+        | "http://purl.oclc.org/ooxml/drawingml/wordprocessingDrawing" => {
+            (Other, Only(|n| n == "docPr"))
+        }
+        "http://schemas.microsoft.com/office/word/2010/wordprocessingShape" => {
+            (Other, Only(|n| matches!(n, "txbx" | "style")))
+        }
+        "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup"
+        | "http://schemas.openxmlformats.org/drawingml/2006/picture"
+        | "http://purl.oclc.org/ooxml/drawingml/picture"
+        | "http://schemas.microsoft.com/office/excel/2010/spreadsheetDrawing" => {
+            (Other, Only(|_| false))
+        }
+        "http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments" => {
+            (Other, Only(|n| n == "text"))
+        }
+        "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" => (
+            Other,
+            Only(|n| {
+                matches!(
+                    n,
+                    "conditionalFormatting"
+                        | "cfRule"
+                        | "formula1"
+                        | "formula2"
+                        | "dataValidation"
+                        | "definedName"
+                        | "slicer"
+                )
+            }),
+        ),
+        "http://schemas.microsoft.com/office/excel/2006/main" => (Other, Only(|n| n == "f")),
+        "http://schemas.microsoft.com/office/powerpoint/2010/main" => {
+            (Other, Only(|n| n == "section"))
+        }
+        "http://schemas.openxmlformats.org/officeDocument/2006/math"
+        | "http://purl.oclc.org/ooxml/officeDocument/math" => {
+            (Other, Only(|n| matches!(n, "r" | "t" | "ctrlPr" | "f")))
+        }
+        "http://schemas.openxmlformats.org/drawingml/2006/main"
+        | "http://purl.oclc.org/ooxml/drawingml/main" => (
+            Vocabulary::DrawingMl,
+            Only(|n| {
+                matches!(
+                    n,
+                    "p" | "r"
+                        | "t"
+                        | "rPr"
+                        | "br"
+                        | "sp"
+                        | "tbl"
+                        | "tr"
+                        | "tc"
+                        | "tab"
+                        | "style"
+                        | "font"
+                )
+            }),
+        ),
+        "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"
+        | "http://purl.oclc.org/ooxml/drawingml/spreadsheetDrawing" => {
+            (Other, Only(|n| matches!(n, "sp" | "row" | "col" | "style")))
+        }
+        "http://schemas.openxmlformats.org/drawingml/2006/chart"
+        | "http://purl.oclc.org/ooxml/drawingml/chart"
+        | "http://schemas.microsoft.com/office/drawing/2014/chartex" => {
+            (Other, Only(is_chart_name))
+        }
+        "http://schemas.openxmlformats.org/drawingml/2006/diagram"
+        | "http://purl.oclc.org/ooxml/drawingml/diagram" => {
+            (Other, Only(|n| matches!(n, "t" | "title" | "style")))
+        }
+        "urn:schemas-microsoft-com:vml" => (Other, Only(|n| matches!(n, "f" | "h"))),
+        "http://schemas.openxmlformats.org/markup-compatibility/2006" => {
+            (Vocabulary::Compatibility, Only(|n| n == "Fallback"))
+        }
+        "urn:oasis:names:tc:opendocument:xmlns:office:1.0" => (
+            Vocabulary::Odf(Odf::Office),
+            Only(|n| matches!(n, "annotation" | "text")),
+        ),
+        "urn:oasis:names:tc:opendocument:xmlns:text:1.0" => (
+            Vocabulary::Odf(Odf::Text),
+            Only(|n| {
+                matches!(
+                    n,
+                    "p" | "h"
+                        | "span"
+                        | "hidden-text"
+                        | "hidden-paragraph"
+                        | "s"
+                        | "tab"
+                        | "section"
+                        | "note"
+                        | "note-body"
+                        | "note-citation"
+                        | "page"
+                        | "title"
+                        | "subject"
+                        | "creator"
+                        | "keywords"
+                        | "description"
+                )
+            }),
+        ),
+        "urn:oasis:names:tc:opendocument:xmlns:table:1.0" => (
+            Vocabulary::Odf(Odf::Table),
+            Only(|n| {
+                matches!(
+                    n,
+                    "table"
+                        | "table-column"
+                        | "table-row"
+                        | "table-cell"
+                        | "covered-table-cell"
+                        | "title"
+                )
+            }),
+        ),
+        "urn:oasis:names:tc:opendocument:xmlns:style:1.0" => (
+            Vocabulary::Odf(Odf::Style),
+            Only(|n| matches!(n, "style" | "text-properties" | "master-page")),
+        ),
+        "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" => (
+            Vocabulary::Odf(Odf::Drawing),
+            Only(|n| matches!(n, "page" | "text-box")),
+        ),
+        "urn:oasis:names:tc:opendocument:xmlns:presentation:1.0" => {
+            (Vocabulary::Odf(Odf::Presentation), Only(|n| n == "notes"))
+        }
+        _ => (Other, Names::All),
+    }
+}
+
+/// 属性を持つ要素の、属性の扱いを決める情報
+struct Owner<'a> {
+    local_name: &'a str,
+    /// ODF の要素なら、その名前空間
+    odf: Option<Odf>,
+    /// 落とす接頭辞のない属性
+    bare: Bare,
+}
+
+impl<'a> Owner<'a> {
+    #[inline]
+    fn new(vocabulary: Vocabulary, local_name: &'a str) -> Self {
+        let (odf, bare) = match vocabulary {
+            Vocabulary::Odf(odf) => (Some(odf), Bare::AllRead),
+            Vocabulary::Wordprocessing if matches!(local_name, "strike" | "dstrike" | "vanish") => {
+                (None, Bare::Named("val"))
+            }
+            Vocabulary::Spreadsheet if local_name == "sheet" => (None, Bare::Named("id")),
+            _ => (None, Bare::None),
+        };
+        Self {
+            local_name,
+            odf,
+            bare,
+        }
+    }
+}
+
+/// 落とす接頭辞のない属性（正規のものは接頭辞を持ち、同じ名前を足すと結果が変わる）
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Bare {
+    None,
+    Named(&'static str),
+    /// パーサーが読む名前のすべて
+    AllRead,
+}
+
 /// 属性の値の参照を解決する。参照がなければ複製しない
 fn resolved(value: &str) -> Cow<'_, str> {
     if value.contains('&') {
@@ -224,6 +577,8 @@ struct Binding {
     prefix: Option<String>,
     element: ElementClass,
     attribute: AttributeClass,
+    vocabulary: Vocabulary,
+    names: Names,
     /// SmartArt の名前空間か
     diagram: bool,
 }
@@ -262,10 +617,13 @@ impl Binding {
             };
             (element, attribute)
         };
+        let (vocabulary, names) = vocabulary_of(uri);
         Self {
             prefix: prefix.map(str::to_owned),
             element,
             attribute,
+            vocabulary,
+            names,
             diagram: DIAGRAM_NAMESPACES.contains(&uri),
         }
     }
@@ -429,37 +787,119 @@ impl Scopes {
         self.last
     }
 
-    /// 要素の名前空間を扱うか（`Err` は扱わない）。`Ok` の値は SmartArt の名前空間か
+    /// 要素の名前空間を扱うか（`Err` は扱わない）。根の形式が決まるパートでは、名前空間のない
+    /// 読む名前の要素も扱わない（正規の要素は根の形式の名前空間を持つ）。
+    ///
+    /// `local_name` は `name` のローカル名（呼び出し側と 2 度切り出さない）。
+    /// `Ok` の値は、SmartArt の名前空間かと、名前空間の区分
     #[inline]
-    fn judge_element(&mut self, name: QName<'_>) -> Result<bool, Foreign> {
+    fn judge_element(
+        &mut self,
+        name: QName<'_>,
+        local_name: &str,
+    ) -> Result<(bool, Vocabulary), Foreign> {
         let Some(i) = self.element_binding(name) else {
-            return Ok(false);
+            // 束縛がないのは、既定の名前空間の宣言がないか、宣言のない接頭辞
+            if name.prefix().is_none() && self.is_unqualified_read_element(name) {
+                return Err(Foreign);
+            }
+            return Ok((false, Vocabulary::Other));
         };
         let binding = &self.bindings[i];
-        if self.handles(binding.element) {
-            Ok(binding.diagram)
+        // `xmlns=""` で取り消した既定の名前空間
+        if binding.element == ElementClass::Undeclared
+            && binding.prefix.is_none()
+            && self.is_unqualified_read_element(name)
+        {
+            return Err(Foreign);
+        }
+        if self.handles(binding.element) && self.defines(binding, local_name) {
+            Ok((binding.diagram, binding.vocabulary))
         } else {
             Err(Foreign)
         }
     }
 
+    /// 根の形式が決まるパートの、読む名前の要素か（名前空間のない要素に使う）。
+    /// 正規のファイルではほとんど呼ばないので、要素ごとの処理に展開しない
+    #[inline(never)]
+    fn is_unqualified_read_element(&self, name: QName<'_>) -> bool {
+        self.format.is_some() && is_read_element(name.as_ref())
+    }
+
+    /// 要素の名前を、その名前空間がこのパートで定義しているか
+    #[inline]
+    fn defines(&self, binding: &Binding, local_name: &str) -> bool {
+        // 根の形式による制限は共通の名前空間だけなので、要素の多い 2 つの名前空間は先に決める
+        if matches!(binding.names, Names::All | Names::NoFallback) {
+            return binding.names.allows(local_name);
+        }
+        match self.format {
+            // 本文を図形の名前空間で書かない形式。ハンドラーは `a:p` なども自分のものとして読む
+            Some(RootFormat::Only(Format::Excel | Format::Package | Format::Odf))
+                if binding.element == ElementClass::Common
+                    && binding.vocabulary != Vocabulary::Compatibility =>
+            {
+                !is_read_element(local_name)
+            }
+            // Word の run の書式と表は WordprocessingML で書く。`a:p` は描画キャンバスにある
+            Some(RootFormat::Only(Format::Word))
+                if binding.vocabulary == Vocabulary::DrawingMl
+                    && matches!(local_name, "rPr" | "tbl" | "tr" | "tc") =>
+            {
+                false
+            }
+            _ => binding.names.allows(local_name),
+        }
+    }
+
     /// 属性を残すか。`xmlns:*` の宣言も、ローカル名が読む属性の名前と重なれば落とす。
-    fn keeps_attribute(&mut self, key: QName<'_>) -> bool {
-        if !is_read_attribute(key.local_name().as_ref()) {
+    fn keeps_attribute(&mut self, key: QName<'_>, owner: &Owner<'_>) -> bool {
+        let local_name = key.local_name();
+        let local_name = local_name.as_ref();
+        if !is_read_attribute(local_name) {
             return true;
         }
         if key.as_namespace_binding().is_some() {
             return false;
         }
         let Some(prefix) = key.prefix() else {
-            return true;
+            return match owner.bare {
+                Bare::None => true,
+                Bare::Named(name) => local_name != name,
+                Bare::AllRead => false,
+            };
         };
-        let Some(class) = self.lookup(Some(prefix)).map(|b| b.attribute) else {
+        let Some((class, vocabulary)) = self
+            .lookup(Some(prefix))
+            .map(|b| (b.attribute, b.vocabulary))
+        else {
             return true;
         };
         match class {
             AttributeClass::Undeclared => true,
-            AttributeClass::Odf => self.handles(ElementClass::Only(Format::Odf)),
+            // ODF の要素の属性は、要素と同じ名前空間のものが正規
+            AttributeClass::Odf => {
+                self.handles(ElementClass::Only(Format::Odf))
+                    && owner.odf.is_none_or(|element| {
+                        vocabulary == Vocabulary::Odf(element)
+                            || matches!(
+                                (element, owner.local_name, vocabulary, local_name),
+                                (
+                                    Odf::Drawing,
+                                    "page",
+                                    Vocabulary::Odf(Odf::Presentation),
+                                    "visibility"
+                                ) | (
+                                    // `strike_styles` の読み取りが使う組
+                                    Odf::Style,
+                                    "text-properties",
+                                    Vocabulary::Odf(Odf::Text),
+                                    "strike-through-style"
+                                )
+                            )
+                    })
+            }
             AttributeClass::Wordprocessing => {
                 key.local_name().as_ref() == "val" && self.handles(ElementClass::Only(Format::Word))
             }
@@ -472,7 +912,7 @@ impl Scopes {
     ///
     /// ほとんどの要素をここで除くための下調べで、値の中の `:` に反応して `true` を返すことは
     /// あるが、落とす属性があるのに `false` を返すことはない。
-    fn may_have_foreign_attribute(&mut self, raw: &str) -> bool {
+    fn may_have_foreign_attribute(&mut self, raw: &str, owner: &Owner<'_>) -> bool {
         let is_boundary = |b: &u8| b.is_ascii_whitespace() || matches!(b, b'=' | b'"' | b'\'');
         let bytes = raw.as_bytes();
         let mut from = 0;
@@ -493,7 +933,7 @@ impl Scopes {
                     .iter()
                     .rposition(is_boundary)
                     .map_or(0, |n| n + 1);
-                if !self.keeps_attribute(QName(&raw[start..end])) {
+                if !self.keeps_attribute(QName(&raw[start..end]), owner) {
                     return true;
                 }
             }
@@ -502,9 +942,30 @@ impl Scopes {
     }
 
     /// 落とす属性があるときだけ、残りの属性で作り直した要素を返す。値は原文のまま写す。
-    fn without_foreign_attributes(&mut self, e: &BytesStart<'_>) -> Option<BytesStart<'static>> {
+    fn without_foreign_attributes(
+        &mut self,
+        e: &BytesStart<'_>,
+        vocabulary: Vocabulary,
+    ) -> Option<BytesStart<'static>> {
         let raw = e.attributes_raw();
-        if !has_byte(raw.as_bytes(), b':') || !self.may_have_foreign_attribute(raw) {
+        // 接頭辞のない属性を落とすのは ODF・WordprocessingML・SpreadsheetML の要素だけ
+        let has_prefix = has_byte(raw.as_bytes(), b':');
+        if raw.is_empty()
+            || (!has_prefix
+                && matches!(
+                    vocabulary,
+                    Vocabulary::DrawingMl | Vocabulary::Compatibility | Vocabulary::Other
+                ))
+        {
+            return None;
+        }
+        let qname = e.name();
+        let name = qname.as_ref();
+        let owner = Owner::new(vocabulary, qname.local_name().into_inner());
+        // 接頭辞のない属性を落とす要素は、下調べ（`:` を手がかりにする）を使えない
+        if owner.bare == Bare::None
+            && (!has_prefix || !self.may_have_foreign_attribute(raw, &owner))
+        {
             return None;
         }
         // 重複の検査は属性の数の 2 乗かかるので行わない（ハンドラーの読み取りは今までどおり行う）
@@ -513,16 +974,14 @@ impl Scopes {
         if attributes
             .clone()
             .flatten()
-            .all(|a| self.keeps_attribute(a.key))
+            .all(|a| self.keeps_attribute(a.key, &owner))
         {
             return None;
         }
-        let qname = e.name();
-        let name = qname.as_ref();
         let mut content = String::with_capacity(name.len() + raw.len());
         content.push_str(name);
         for a in attributes.flatten() {
-            if self.keeps_attribute(a.key) {
+            if self.keeps_attribute(a.key, &owner) {
                 // 原文の値は、元の引用符を含まない
                 let quote = if a.value.contains('"') { '\'' } else { '"' };
                 content.push(' ');
@@ -589,6 +1048,8 @@ mod kind {
     pub(super) const R: u32 = 1 << 26;
     pub(super) const RPR: u32 = 1 << 27;
     pub(super) const COMMENT: u32 = 1 << 28;
+    /// 図形（PowerPoint と共通）
+    pub(super) const SP: u32 = 1 << 29;
     /// 文字だけを持ち、子要素を持たない要素。`formula1` は x14 で `xm:f` を持つので含めない
     pub(super) const TEXT_ONLY: u32 =
         T | V | F | FORMULA | DEFINED_NAME | HEADER_FOOTER | PPT_COMMENT_TEXT;
@@ -669,7 +1130,12 @@ fn rule(rules: Rules, local_name: &str) -> Option<Rule> {
         (Rules::Word, "comment") => child_of_across_walls(COMMENT, 0),
 
         (Rules::Other, "p") => rule(P, P | R | T | RPR | PPT_COMMENT_TEXT),
-        (Rules::Other, "r") => rule(R, T | RPR | PPT_COMMENT_TEXT),
+        // 描画キャンバスの `a:sp` は `p:graphicFrame` の中にあり、図形の中にはない
+        (Rules::Other, "sp") => rule(SP, SP | P | R | T | RPR | PPT_COMMENT_TEXT),
+        // DrawingML の run は入れ子にならない（数式の `m:r` は `a:p` の中の `a14:m` に入る）
+        (Rules::Other, "r") => rule(R, R | T | RPR | PPT_COMMENT_TEXT),
+        // 数式の制御文字の書式。run の中の `rPr` を書き換えないように落とす
+        (Rules::Other, "ctrlPr") => rule(0, R | T | RPR),
         (Rules::Other, "t") => rule(T, T | RPR),
         (Rules::Other, "rPr") => rule(RPR, WALL | T),
         // 従来形式のコメントの本文（`p:text`）
@@ -816,11 +1282,15 @@ impl<'i> FilteringReader<'i> {
         if depth == 1 {
             self.rules = self.scopes.decide_format(e.name());
         }
-        let verdict = match self.scopes.judge_element(e.name()) {
-            Err(Foreign) => Verdict::SkipTag,
-            Ok(diagram) => self.judge_structure(e.name().local_name().as_ref(), diagram),
+        let name = e.name();
+        let local_name = name.local_name();
+        let local_name = local_name.as_ref();
+        let (verdict, vocabulary) = match self.scopes.judge_element(name, local_name) {
+            // 中身を読まないので、属性の扱いは区別しない
+            Err(Foreign) => (Verdict::SkipTag, Vocabulary::Other),
+            Ok((diagram, vocabulary)) => (self.judge_structure(local_name, diagram), vocabulary),
         };
-        match self.scopes.without_foreign_attributes(&e) {
+        match self.scopes.without_foreign_attributes(&e, vocabulary) {
             Some(filtered) => (filtered, verdict),
             None => (e, verdict),
         }
@@ -890,9 +1360,11 @@ mod tests {
 
     /// 親子の組ごとの扱いを確かめる。
     /// 集合は `Ok` なら「これ以外の下では落とす」、`Err` なら「この下では落とす」
-    fn check_rules(ns: &str, parents: &[&str], table: &[RuleCase]) {
+    /// `root` は根の要素の名前と、名前空間の宣言
+    fn check_rules(root: (&str, &str), parents: &[&str], table: &[RuleCase]) {
         let delivered = |body: &str| {
-            let xml = format!(r#"<root xmlns="{ns}" xmlns:x="urn:x">{body}</root>"#);
+            let (name, declarations) = root;
+            let xml = format!(r#"<{name} {declarations} xmlns:x="urn:x">{body}</{name}>"#);
             events(&xml).iter().any(|e| e.ends_with(r#" k="1""#))
         };
         for &(child, ancestors, dropped_under_wall) in table {
@@ -956,7 +1428,10 @@ mod tests {
             "oddHeader",
         ];
         check_rules(
-            "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+            (
+                "root",
+                r#"xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main""#,
+            ),
             &parents,
             &[
                 ("row", Ok(&[]), true),
@@ -1005,7 +1480,10 @@ mod tests {
             "comment",
         ];
         check_rules(
-            "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
+            (
+                "root",
+                r#"xmlns="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#,
+            ),
             &parents,
             &[
                 ("t", Err(RUN), false),
@@ -1030,16 +1508,24 @@ mod tests {
 
     #[test]
     fn presentation_and_drawing_elements_are_dropped_under_unexpected_parents() {
-        const PARAGRAPH: &[&str] = &["p", "r", "t", "rPr", "text"];
+        const PARAGRAPH: &[&str] = &["p", "r", "t", "rPr", "p:text"];
         check_rules(
-            "http://schemas.openxmlformats.org/presentationml/2006/main",
-            &["p", "r", "t", "rPr", "text"],
+            (
+                "p:root",
+                r#"xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns="http://schemas.openxmlformats.org/drawingml/2006/main""#,
+            ),
+            &["p", "r", "t", "rPr", "p:text", "p:sp"],
             &[
+                (
+                    "p:sp",
+                    Err(&["p", "r", "t", "rPr", "p:text", "p:sp"]),
+                    false,
+                ),
                 ("p", Err(PARAGRAPH), false),
-                ("r", Err(&["t", "rPr", "text"]), false),
-                ("t", Err(&["t", "rPr", "text"]), false),
-                ("rPr", Err(&["t", "text"]), true),
-                ("text", Err(PARAGRAPH), false),
+                ("r", Err(&["r", "t", "rPr", "p:text"]), false),
+                ("t", Err(&["t", "rPr", "p:text"]), false),
+                ("rPr", Err(&["t", "p:text"]), true),
+                ("p:text", Err(PARAGRAPH), false),
             ],
         );
     }
@@ -1172,5 +1658,370 @@ mod tests {
     fn element_without_foreign_attribute_is_not_rebuilt() {
         let xml = r#"<a ref="A1:B2"  u:r='2'/>"#;
         assert_eq!(events(xml), [r#"+a ref="A1:B2"  u:r='2'"#]);
+    }
+
+    /// 根の名前空間が `root` のパートで、名前空間 `ns` の要素 `name` を渡すか
+    fn accepted(root: &str, ns: &str, name: &str) -> bool {
+        let xml = format!(r#"<root xmlns="{root}" xmlns:n="{ns}"><n:{name} k="1"/></root>"#);
+        events(&xml).iter().any(|e| e.ends_with(r#" k="1""#))
+    }
+
+    const OOXML: &str = "http://schemas.openxmlformats.org";
+    const MS: &str = "http://schemas.microsoft.com/office";
+    const ODF: &str = "urn:oasis:names:tc:opendocument:xmlns";
+
+    fn chart_root() -> String {
+        format!("{OOXML}/drawingml/2006/chart")
+    }
+
+    /// 名前空間が定義する、読む要素の名前は渡し、それ以外の読む要素の名前は落とす
+    #[test]
+    fn each_namespace_accepts_only_the_names_it_defines() {
+        let chart = chart_root();
+        let sml = format!("{OOXML}/spreadsheetml/2006/main");
+        let wml = format!("{OOXML}/wordprocessingml/2006/main");
+        let pml = format!("{OOXML}/presentationml/2006/main");
+        let odt = format!("{ODF}:office:1.0");
+        let header_footer = [
+            "oddHeader",
+            "oddFooter",
+            "evenHeader",
+            "evenFooter",
+            "firstHeader",
+            "firstFooter",
+        ];
+        let chart_names: Vec<&str> = ["v", "f", "h", "title", "style", "numFmt"]
+            .into_iter()
+            .chain(header_footer)
+            .collect();
+        // (根, 名前空間, 渡す名前, 落とす名前)
+        type Case<'a> = (&'a str, String, &'a [&'a str], &'a [&'a str]);
+        let cases: &[Case] = &[
+            (
+                &wml,
+                wml.clone(),
+                &["p", "tbl", "rPr", "sheet", "title"],
+                &[],
+            ),
+            (&sml, sml.clone(), &["si", "col", "p", "sp"], &[]),
+            (
+                &pml,
+                pml.clone(),
+                &["sp", "ph", "text", "sld", "notes", "style"],
+                &["p", "r", "t", "rPr", "br"],
+            ),
+            (
+                &wml,
+                format!("{OOXML}/drawingml/2006/wordprocessingDrawing"),
+                &["docPr"],
+                &["p", "r"],
+            ),
+            (
+                &wml,
+                format!("{MS}/word/2010/wordprocessingShape"),
+                &["txbx", "style"],
+                &["p", "r", "t"],
+            ),
+            (
+                &wml,
+                format!("{MS}/word/2010/wordprocessingGroup"),
+                &[],
+                &["p", "txbx", "style"],
+            ),
+            (
+                &sml,
+                format!("{MS}/spreadsheetml/2009/9/main"),
+                &[
+                    "conditionalFormatting",
+                    "cfRule",
+                    "formula1",
+                    "formula2",
+                    "dataValidation",
+                    "definedName",
+                    "slicer",
+                ],
+                &["si", "col", "row", "c", "v", "t", "sheet", "workbookPr"],
+            ),
+            (
+                &sml,
+                format!("{MS}/excel/2006/main"),
+                &["f"],
+                &["v", "c", "si"],
+            ),
+            (
+                &sml,
+                format!("{MS}/spreadsheetml/2018/threadedcomments"),
+                &["text"],
+                &["comment", "t"],
+            ),
+            (
+                &pml,
+                format!("{MS}/powerpoint/2010/main"),
+                &["section"],
+                &["sp", "p", "text"],
+            ),
+            (
+                &pml,
+                format!("{OOXML}/officeDocument/2006/math"),
+                &["r", "t", "ctrlPr", "f"],
+                &["rPr", "p"],
+            ),
+            (
+                &pml,
+                format!("{OOXML}/drawingml/2006/main"),
+                &[
+                    "p", "r", "t", "rPr", "br", "sp", "tbl", "tr", "tc", "tab", "style", "font",
+                ],
+                &["si", "col", "row", "docPr", "title"],
+            ),
+            (
+                &chart,
+                format!("{OOXML}/drawingml/2006/picture"),
+                &[],
+                &["p", "sp", "style"],
+            ),
+            (
+                &chart,
+                format!("{OOXML}/drawingml/2006/spreadsheetDrawing"),
+                &["sp", "row", "col", "style"],
+                &["p", "t", "c"],
+            ),
+            (
+                &chart,
+                format!("{MS}/excel/2010/spreadsheetDrawing"),
+                &[],
+                &["sp", "col"],
+            ),
+            (&chart, chart.clone(), &chart_names, &["p", "t", "r"]),
+            (
+                &chart,
+                format!("{MS}/drawing/2014/chartex"),
+                &chart_names,
+                &["p", "t"],
+            ),
+            (
+                &chart,
+                format!("{OOXML}/drawingml/2006/diagram"),
+                &["t", "title", "style"],
+                &["p", "r"],
+            ),
+            (
+                &chart,
+                "urn:schemas-microsoft-com:vml".to_string(),
+                &["f", "h"],
+                &["p", "t"],
+            ),
+            (
+                &chart,
+                format!("{OOXML}/markup-compatibility/2006"),
+                &["Fallback"],
+                &["p", "t"],
+            ),
+            (
+                &odt,
+                format!("{ODF}:text:1.0"),
+                &[
+                    "p",
+                    "h",
+                    "span",
+                    "hidden-text",
+                    "hidden-paragraph",
+                    "s",
+                    "tab",
+                    "section",
+                    "note",
+                    "note-body",
+                    "note-citation",
+                    "page",
+                    "title",
+                    "subject",
+                    "creator",
+                    "keywords",
+                    "description",
+                ],
+                &["table-row"],
+            ),
+            (
+                &odt,
+                format!("{ODF}:table:1.0"),
+                &[
+                    "table",
+                    "table-column",
+                    "table-row",
+                    "table-cell",
+                    "covered-table-cell",
+                    "title",
+                ],
+                &["p", "page"],
+            ),
+            (
+                &odt,
+                format!("{ODF}:drawing:1.0"),
+                &["page", "text-box"],
+                &["p", "table-row"],
+            ),
+            (
+                &odt,
+                format!("{ODF}:office:1.0"),
+                &["annotation", "text"],
+                &["p"],
+            ),
+            (
+                &odt,
+                format!("{ODF}:style:1.0"),
+                &["style", "text-properties", "master-page"],
+                &["p"],
+            ),
+            (
+                &odt,
+                format!("{ODF}:presentation:1.0"),
+                &["notes"],
+                &["p", "page"],
+            ),
+        ];
+        for (root, ns, passed, dropped) in cases {
+            for name in *passed {
+                assert!(accepted(root, ns, name), "{ns} {name}");
+            }
+            for name in *dropped {
+                assert!(!accepted(root, ns, name), "{ns} {name}");
+            }
+            // 読まない名前は、どの名前空間でも渡す
+            assert!(accepted(root, ns, "other"), "{ns}");
+        }
+    }
+
+    #[test]
+    fn root_format_limits_common_namespace_elements() {
+        let dml = format!("{OOXML}/drawingml/2006/main");
+        let mc = format!("{OOXML}/markup-compatibility/2006");
+        for root in [
+            format!("{OOXML}/spreadsheetml/2006/main"),
+            format!("{OOXML}/package/2006/metadata/core-properties"),
+            format!("{ODF}:office:1.0"),
+        ] {
+            for name in ["p", "r", "t"] {
+                assert!(!accepted(&root, &dml, name), "{root} {name}");
+            }
+            assert!(accepted(&root, &mc, "Fallback"), "{root}");
+            assert!(accepted(&root, &dml, "other"), "{root}");
+        }
+        let wml = format!("{OOXML}/wordprocessingml/2006/main");
+        for name in ["rPr", "tbl", "tr", "tc"] {
+            assert!(!accepted(&wml, &dml, name), "{name}");
+        }
+        for name in ["p", "r", "t", "br", "sp"] {
+            assert!(accepted(&wml, &dml, name), "{name}");
+        }
+    }
+
+    /// `element` を渡したときに残る属性
+    fn attributes_of(element: &str) -> String {
+        let xml = format!(
+            r#"<root xmlns:w="{OOXML}/wordprocessingml/2006/main" xmlns:s="{OOXML}/spreadsheetml/2006/main" xmlns:text="{ODF}:text:1.0" xmlns:table="{ODF}:table:1.0" xmlns:style="{ODF}:style:1.0" xmlns:draw="{ODF}:drawing:1.0" xmlns:presentation="{ODF}:presentation:1.0">{element}</root>"#
+        );
+        let out = events(&xml);
+        out[1]
+            .split_once(' ')
+            .map_or(String::new(), |(_, a)| a.to_string())
+    }
+
+    #[test]
+    fn attributes_are_kept_only_from_the_expected_namespace() {
+        for (element, kept) in [
+            (r#"<w:strike val="1"/>"#, ""),
+            (r#"<w:dstrike val="1"/>"#, ""),
+            (r#"<w:vanish val="1"/>"#, ""),
+            (r#"<w:sz val="1"/>"#, r#"val="1""#),
+            (r#"<s:strike val="0"/>"#, r#"val="0""#),
+            (r#"<s:sheet id="a" sheetId="1"/>"#, r#"sheetId="1""#),
+            (r#"<s:c t="s" r="A1"/>"#, r#"t="s" r="A1""#),
+            // 宣言のない接頭辞の要素は今までどおり
+            (r#"<u:strike val="1"/>"#, r#"val="1""#),
+            (
+                r#"<u:p name="n" text:name="m"/>"#,
+                r#"name="n" text:name="m""#,
+            ),
+            (
+                r#"<table:table-row visibility="collapse" x="1"/>"#,
+                r#"x="1""#,
+            ),
+            (r#"<table:table-row text:visibility="collapse"/>"#, ""),
+            (
+                r#"<table:table-row table:visibility="collapse"/>"#,
+                r#"table:visibility="collapse""#,
+            ),
+            (
+                r#"<draw:page presentation:visibility="hidden"/>"#,
+                r#"presentation:visibility="hidden""#,
+            ),
+            (r#"<draw:frame presentation:visibility="hidden"/>"#, ""),
+            (r#"<draw:page presentation:name="n"/>"#, ""),
+            (
+                r#"<style:text-properties text:strike-through-style="solid"/>"#,
+                r#"text:strike-through-style="solid""#,
+            ),
+            (r#"<style:style text:strike-through-style="solid"/>"#, ""),
+            (r#"<style:text-properties text:name="n"/>"#, ""),
+        ] {
+            assert_eq!(attributes_of(element), kept, "{element}");
+        }
+    }
+
+    #[test]
+    fn names_that_a_namespace_does_not_define_are_dropped_and_regular_ones_are_kept() {
+        let wml = format!("{OOXML}/wordprocessingml/2006/main");
+        let sml = format!("{OOXML}/spreadsheetml/2006/main");
+        let pml = format!("{OOXML}/presentationml/2006/main");
+        for root in [&wml, &sml] {
+            assert!(!accepted(root, root, "Fallback"), "{root}");
+        }
+        for name in ["ctrlPr", "tbl", "tr", "tc", "Fallback"] {
+            assert!(!accepted(&pml, &pml, name), "{name}");
+        }
+        for ns in [
+            format!("{OOXML}/drawingml/2006/chart"),
+            format!("{MS}/drawing/2014/chartex"),
+        ] {
+            assert!(accepted(&chart_root(), &ns, "h"), "{ns}");
+        }
+        assert!(accepted(
+            &format!("{ODF}:office:1.0"),
+            &format!("{ODF}:text:1.0"),
+            "page"
+        ));
+        let threaded = format!("{MS}/spreadsheetml/2018/threadedcomments");
+        assert!(accepted(&sml, &threaded, "text"));
+    }
+
+    /// 根の形式が決まらないパートと、宣言のない接頭辞の要素は、名前空間がなくても渡す
+    #[test]
+    fn element_without_namespace_is_dropped_only_in_a_part_with_a_known_root() {
+        let wml = format!("{OOXML}/wordprocessingml/2006/main");
+        let root = format!(r#"<w:a xmlns:w="{wml}">"#);
+        assert_eq!(
+            names(&format!(r#"{root}<p/><other/><u:p/><p xmlns=""/></w:a>"#)),
+            ["+w:a", "+other", "+u:p", "-w:a"]
+        );
+        for xml in [
+            "<a><p/></a>",
+            r#"<x:a xmlns:x="urn:x"><p/></x:a>"#,
+            r#"<u:a><p/></u:a>"#,
+        ] {
+            assert!(names(xml).contains(&"+p".to_string()), "{xml}");
+        }
+    }
+
+    #[test]
+    fn control_properties_inside_run_and_text_are_dropped() {
+        let dml = format!("{OOXML}/drawingml/2006/main");
+        let math = format!("{OOXML}/officeDocument/2006/math");
+        for parent in ["r", "t", "rPr", "p"] {
+            let xml = format!(
+                r#"<root xmlns="{dml}" xmlns:m="{math}"><{parent}><m:ctrlPr k="1"/></{parent}></root>"#
+            );
+            let delivered = events(&xml).iter().any(|e| e.ends_with(r#" k="1""#));
+            assert_eq!(delivered, parent == "p", "{parent}");
+        }
     }
 }

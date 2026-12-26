@@ -401,8 +401,8 @@ fn odf_truncated_content_fails_the_whole_file() {
 }
 
 /// ODP のマスタースライド（`styles.xml`）。ヒットの語を含む
-const ODP_STYLES_PREFIX: &str = r#"<office:document-styles xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:master-styles><draw:master-page><draw:frame><draw:text-box><text:p>XMLCUTHITWORD</text:p>"#;
-const ODP_STYLES_TAIL: &str = "</draw:text-box></draw:frame></draw:master-page></office:master-styles></office:document-styles>";
+const ODP_STYLES_PREFIX: &str = r#"<office:document-styles xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:master-styles><style:master-page><draw:frame><draw:text-box><text:p>XMLCUTHITWORD</text:p>"#;
+const ODP_STYLES_TAIL: &str = "</draw:text-box></draw:frame></style:master-page></office:master-styles></office:document-styles>";
 
 fn odp_with_styles(cut: Cut) -> Outcome {
     odf(
