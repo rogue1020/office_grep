@@ -98,7 +98,7 @@ pub(crate) struct WmlRunState {
     run_vanish: bool,
     pub in_t: bool,
     t_buf: String,
-    /// `<w:r>` `<w:txbxContent>` `<w:rPrChange>` ごとに退避した外側の状態。run の中の
+    /// `<w:r>` `<w:txbxContent>` `<w:rPrChange>` `<m:ctrlPr>` ごとに退避した外側の状態。run の中の
     /// テキストボックスなどで入れ子になるため、終了で戻す
     outer: Vec<SavedRun>,
 }
@@ -143,8 +143,9 @@ impl WmlRunState {
                 }
             }
             // テキストボックスの中の `<w:rPr>` は、段落記号・コンテンツコントロール・数式なども
-            // 持つ。`<w:rPrChange>` の中のものは変更前の書式。どちらも外側の run の書式ではない
-            "txbxContent" | "rPrChange" => {
+            // 持つ。`<w:rPrChange>` の中のものは変更前の書式、`<m:ctrlPr>` の中のものは数式の
+            // 制御文字の書式。どれも外側の run の書式ではない
+            "txbxContent" | "rPrChange" | "ctrlPr" => {
                 self.save_run();
                 self.in_r = false;
                 self.in_rpr = false;
@@ -189,7 +190,7 @@ impl WmlRunState {
                     || (self.filter.exclude_hidden && self.run_vanish);
                 (!excluded).then_some(text)
             }
-            "r" | "txbxContent" | "rPrChange" => {
+            "r" | "txbxContent" | "rPrChange" | "ctrlPr" => {
                 if let Some(saved) = self.outer.pop() {
                     self.in_r = saved.in_r;
                     self.in_rpr = saved.in_rpr;
@@ -1057,6 +1058,7 @@ pub(crate) fn concat_partial<T>(
 /// `on_general_ref` は `zip_util::resolve_ref()` でデコードした文字列として渡す
 /// （解決できない参照は原文のまま）。`Event::CData` は `on_text` へ渡す。
 /// `trim_text(false)` で初期化するため、テキストノードの先頭/末尾空白は保持される。
+/// 扱わない名前空間の要素と属性は、ハンドラーに渡さない（`xml_ns`、DP-XML-14）。
 ///
 /// 打ち切りは `Err` で返す（[`XmlTruncated`]）。それまでのイベントは通常どおり
 /// ハンドラーに渡っているので、呼び出し側は部分結果を残せる。
@@ -1080,30 +1082,38 @@ pub(crate) fn run_xml_loop_with(
     use quick_xml::events::Event;
     let mut reader = make_xml_reader(xml);
     reader.config_mut().trim_text(trim_text);
+    let mut reader = crate::xml_ns::FilteringReader::new(reader);
     // 開いている要素の深さ。`Empty` は Start/End の対にならないので変えない
     let mut depth: usize = 0;
     loop {
+        // ハンドラーに渡さない要素（`foreign`）も、深さには数える
         match reader.read_event() {
-            Ok(Event::Start(e)) => {
+            Ok((Event::Start(e), foreign)) => {
                 depth += 1;
                 if depth > MAX_XML_DEPTH {
                     return Err(XmlTruncated::TooDeep {
                         limit: MAX_XML_DEPTH,
                     });
                 }
-                handler.on_start(&e);
+                if !foreign {
+                    handler.on_start(&e);
+                }
             }
-            Ok(Event::Empty(e)) => handler.on_empty(&e),
-            Ok(Event::Text(e)) => handler.on_text(&e),
-            Ok(Event::End(e)) => {
+            Ok((Event::Empty(e), false)) => handler.on_empty(&e),
+            Ok((Event::Text(e), false)) => handler.on_text(&e),
+            Ok((Event::End(e), foreign)) => {
                 // quick-xml は対の無い End を `Err` にするので 0 未満は通常来ないが、防御として止める
                 depth = depth.saturating_sub(1);
-                handler.on_end(&e);
+                if !foreign {
+                    handler.on_end(&e);
+                }
             }
-            Ok(Event::GeneralRef(e)) => handler.on_general_ref(&crate::zip_util::resolve_ref(&e)),
+            Ok((Event::GeneralRef(e), false)) => {
+                handler.on_general_ref(&crate::zip_util::resolve_ref(&e))
+            }
             // CDATA の中身も本文テキストとして渡す（`<` `&` はそのまま）
-            Ok(Event::CData(e)) => handler.on_text(&e),
-            Ok(Event::Eof) => {
+            Ok((Event::CData(e), false)) => handler.on_text(&e),
+            Ok((Event::Eof, _)) => {
                 return if depth == 0 {
                     Ok(())
                 } else {
@@ -1236,7 +1246,7 @@ mod text_buffer_tests {
     #[test]
     fn run_xml_loop_strips_namespace_prefix() {
         // local_name() は名前空間プレフィックスを除去する
-        let xml = r#"<w:document xmlns:w="http://example.com"><w:p>text</w:p></w:document>"#;
+        let xml = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p>text</w:p></w:document>"#;
         let mut h = EventCollector { events: Vec::new() };
         run_xml_loop(xml, &mut h).unwrap();
         // "start:document" が含まれること（w: プレフィックスが除去されている）
@@ -1362,7 +1372,7 @@ mod text_buffer_tests {
 
     #[test]
     fn collect_attr_values_single_tag() {
-        let xml = r#"<table xmlns="ns" name="Sheet1Table"><tableColumns/></table>"#;
+        let xml = r#"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" name="Sheet1Table"><tableColumns/></table>"#;
         let result = collect_attr_values(xml, &["table"], "name").unwrap();
         assert_eq!(result, vec!["Sheet1Table".to_string()]);
     }
@@ -1687,6 +1697,18 @@ mod truncation_tests {
             check(name, xml, false, expect);
             check(name, xml, true, expect);
         }
+    }
+
+    #[test]
+    fn run_xml_loop_reports_position_of_malformed_xml() {
+        let position = |xml: &str| match run_xml_loop(xml, &mut Recorder::default()) {
+            Err(XmlTruncated::Malformed { pos, .. }) => pos,
+            other => panic!("{other:?}"),
+        };
+        let near = position("<r><a>x</b>");
+        assert!(near > 1);
+        // 前に 4 バイト増やすと、位置も 4 バイト後ろになる
+        assert_eq!(position("<r><c/><a>x</b>"), near + 4);
     }
 
     #[test]

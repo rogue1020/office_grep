@@ -76,7 +76,7 @@ fn xlsx_parts(rows: &str, shared: &str, styles: &str) -> Parts {
     vec![
         (
             "xl/workbook.xml",
-            r#"<workbook xmlns:r="r"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>"#.into(),
+            r#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>"#.into(),
         ),
         (
             "xl/_rels/workbook.xml.rels",
@@ -94,7 +94,9 @@ fn xlsx_parts(rows: &str, shared: &str, styles: &str) -> Parts {
 fn docx_parts(body: &str) -> Parts {
     vec![(
         "word/document.xml",
-        format!(r#"<w:document xmlns:w="w" xmlns:wps="s"><w:body>{body}</w:body></w:document>"#),
+        format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:body>{body}</w:body></w:document>"#
+        ),
     )]
 }
 
@@ -102,12 +104,12 @@ fn pptx_parts(tree: &str) -> Parts {
     vec![(
         "ppt/slides/slide1.xml",
         format!(
-            r#"<p:sld xmlns:p="p" xmlns:a="a"><p:cSld><p:spTree>{tree}</p:spTree></p:cSld></p:sld>"#
+            r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree>{tree}</p:spTree></p:cSld></p:sld>"#
         ),
     )]
 }
 
-const ODF_NS: &str = r#"xmlns:office="o" xmlns:text="t" xmlns:table="tb" xmlns:draw="d" xmlns:presentation="pr" xmlns:style="s""#;
+const ODF_NS: &str = r#"xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:presentation="urn:oasis:names:tc:opendocument:xmlns:presentation:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0""#;
 
 fn odf_parts(kind: &str, body: &str) -> Parts {
     let auto = r#"<office:automatic-styles><style:style style:name="Del"><style:text-properties text:strike-through-style="solid"/></style:style></office:automatic-styles>"#;

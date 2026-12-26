@@ -79,6 +79,7 @@ fn every_test_file_is_declared_as_a_mod() {
 }
 
 mod app_logic;
+mod attributes_and_namespaces;
 mod common;
 mod csv_output;
 mod docx_parser;

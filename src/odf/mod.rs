@@ -323,7 +323,7 @@ mod xml_loop_migration_characterization {
 
     #[test]
     fn strike_styles_reads_both_documents_and_skips_empty_one() {
-        let content = "<office:document-content xmlns:style=\"s\" xmlns:text=\"t\">\n\
+        let content = "<office:document-content xmlns:style=\"urn:oasis:names:tc:opendocument:xmlns:style:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\">\n\
               <office:automatic-styles>\n\
                 <style:style style:name=\"T1\" style:family=\"text\">\n\
                   <style:text-properties text:strike-through-style=\"solid\"/>\n\
@@ -340,7 +340,7 @@ mod xml_loop_migration_characterization {
                 <style:text-properties text:strike-through-style=\"solid\"/>\n\
               </office:automatic-styles>\n\
             </office:document-content>";
-        let styles = "<office:document-styles xmlns:style=\"s\" xmlns:text=\"t\">\n\
+        let styles = "<office:document-styles xmlns:style=\"urn:oasis:names:tc:opendocument:xmlns:style:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\">\n\
               <style:style style:name=\"S1\">\n\
                 <style:text-properties text:strike-through-style=\"solid\"/>\n\
               </style:style>\n\
@@ -360,7 +360,7 @@ mod xml_loop_migration_characterization {
     fn strike_styles_ignores_text_properties_after_empty_style() {
         // 空要素 `<style/>` の名前が残ると、後ろの style 外の取り消し線がその名前のものになり、
         // 「取り消し線を除く」で通常の文字が検索から漏れる
-        let after_empty = "<r xmlns:style=\"s\" xmlns:text=\"t\">\
+        let after_empty = "<r xmlns:style=\"urn:oasis:names:tc:opendocument:xmlns:style:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\">\
               <style:style style:name=\"Lone\"/>\
               <style:text-properties text:strike-through-style=\"solid\"/>\
             </r>";
@@ -368,8 +368,8 @@ mod xml_loop_migration_characterization {
 
         // cur_name は文書をまたいで持ち越さない（content.xml の末尾の `Lone` が
         // styles.xml の style 外の text-properties に帰属しない）
-        let content = "<r xmlns:style=\"s\"><style:style style:name=\"Lone\"/></r>";
-        let styles = "<r xmlns:style=\"s\" xmlns:text=\"t\">\
+        let content = "<r xmlns:style=\"urn:oasis:names:tc:opendocument:xmlns:style:1.0\"><style:style style:name=\"Lone\"/></r>";
+        let styles = "<r xmlns:style=\"urn:oasis:names:tc:opendocument:xmlns:style:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\">\
               <style:text-properties text:strike-through-style=\"solid\"/>\
             </r>";
         assert_eq!(collect_strike_styles(content, styles).unwrap(), set(&[]));

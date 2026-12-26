@@ -139,7 +139,7 @@ fn matching_cells(
 }
 
 /// 列インデックス（0始まり）を Excel 列文字に変換する
-fn col_num_to_letter(col: usize) -> String {
+pub(super) fn col_num_to_letter(col: usize) -> String {
     let mut result = String::new();
     let mut n = col;
     loop {

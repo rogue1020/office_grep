@@ -4,6 +4,8 @@ use quick_xml::events::{BytesEnd, BytesStart, Event};
 use std::collections::HashSet;
 use std::rc::Rc;
 
+use super::xls::col_num_to_letter;
+use crate::xml_ns::FilteringReader;
 use crate::xml_util::{
     RunFilter, TextBuffer, Truncated, WmlRunState, XmlParseHandler, XmlTruncated,
     collect_tag_texts, dml_is_strike, finish, map_partial, run_xml_loop, run_xml_loop_with,
@@ -96,11 +98,11 @@ pub fn is_date_format_code(code: &str) -> bool {
 /// `workbookPr` を見つけたらその場で返す（以降が切れていても `Ok`）。見つからないまま
 /// `Err` か、深さ ≠ 0 の `Eof` で終わったら `Err`（`partial` は `false`）。
 pub(crate) fn parse_date1904(xml: &str) -> Result<bool, Truncated<bool>> {
-    let mut reader = Reader::from_str(xml);
+    let mut reader = FilteringReader::new(Reader::from_str(xml));
     let mut depth: usize = 0;
     let cause = loop {
         match reader.read_event() {
-            Ok(Event::Start(e)) | Ok(Event::Empty(e))
+            Ok((Event::Start(e), false)) | Ok((Event::Empty(e), false))
                 if e.local_name().as_ref() == "workbookPr" =>
             {
                 // xsd:boolean なので "1" と "true" が真
@@ -110,9 +112,9 @@ pub(crate) fn parse_date1904(xml: &str) -> Result<bool, Truncated<bool>> {
                     .find(|a| a.key.local_name().as_ref() == "date1904")
                     .is_some_and(|a| matches!(attr_str(&a).as_str(), "1" | "true")));
             }
-            Ok(Event::Start(_)) => depth += 1,
-            Ok(Event::End(_)) => depth = depth.saturating_sub(1),
-            Ok(Event::Eof) => {
+            Ok((Event::Start(_), _)) => depth += 1,
+            Ok((Event::End(_), _)) => depth = depth.saturating_sub(1),
+            Ok((Event::Eof, _)) => {
                 if depth == 0 {
                     return Ok(false);
                 }
@@ -451,7 +453,7 @@ impl WorkbookSheetsHandler {
         if e.local_name().as_ref() != "sheet" {
             return;
         }
-        let mut name = String::new();
+        let mut name = None;
         let mut rid = String::new();
         let mut state = String::new();
         for attr in e.attributes().flatten() {
@@ -461,13 +463,15 @@ impl WorkbookSheetsHandler {
                 .unwrap_or_default()
                 .to_string();
             match key.as_ref() {
-                "name" => name = val,
+                "name" => name = Some(val),
                 "id" => rid = val, // r:id → local name = "id"
                 "state" => state = val,
                 _ => {}
             }
         }
-        if !name.is_empty() {
+        // 名前が空のシートも中身を検索する（表示する名前は呼び出し側で付ける）。
+        // `name` 属性そのものが無い要素は、シートとして扱わない
+        if let Some(name) = name {
             self.sheets.push((name, rid, state));
         }
     }
@@ -486,7 +490,10 @@ pub fn col_str_to_num(cell_ref: &str) -> u32 {
     let mut num = 0u32;
     for c in cell_ref.chars() {
         if c.is_ascii_alphabetic() {
-            num = num * 26 + (c.to_ascii_uppercase() as u32 - b'A' as u32 + 1);
+            // 列の上限はファイルの内容で超えられるので、飽和させる
+            num = num
+                .saturating_mul(26)
+                .saturating_add(c.to_ascii_uppercase() as u32 - b'A' as u32 + 1);
         } else {
             break;
         }
@@ -494,10 +501,18 @@ pub fn col_str_to_num(cell_ref: &str) -> u32 {
     num
 }
 
+/// `r` の値が `B3` の形の番地か。
+fn is_cell_address(s: &str) -> bool {
+    let digits = s.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+    digits.len() < s.len() && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
 // 状態遷移:
 // <col>          → 非表示列の範囲を hidden_col_mins に記録
 // <row>          → current_row を更新、hidden=1 のとき hidden_rows に追加
+//                  r がない・数値でない行は、直前の行の次の番号
 // <c>            → cell_ref/cell_type/cell_style を記録、is_cell_in_hidden_col を更新
+//                  r がない・番地でないセルは、直前のセルの次の列
 //                  in_c=true, value_buf/is_buf をクリア、WmlRunState をリセット
 //   <v>          → in_v=true, value_buf.clear()
 //   text          → in_v のとき value_buf、run.in_t のとき run に蓄積
@@ -527,6 +542,8 @@ struct CellContext<'a> {
     hidden_rows: HashSet<u32>,
     hidden_col_mins: Vec<(u32, u32)>, // (min, max) for hidden cols
     current_row: u32,
+    /// 直前の `<c>` の列番号（行の先頭では 0）
+    current_col: u32,
     cell_ref: String,
     cell_type: String,
     cell_style: u32, // s 属性値（スタイルインデックス）
@@ -541,6 +558,7 @@ impl<'a> CellContext<'a> {
             hidden_rows: HashSet::new(),
             hidden_col_mins: Vec::new(),
             current_row: 0,
+            current_col: 0,
             cell_ref: String::new(),
             cell_type: String::new(),
             cell_style: u32::MAX,
@@ -580,11 +598,11 @@ impl<'a> CellContext<'a> {
                 true
             }
             "row" => {
-                let mut row_num = 0u32;
+                let mut row_num = None;
                 let mut hidden = false;
                 for attr in e.attributes().flatten() {
                     match attr.key.local_name().as_ref() {
-                        "r" => row_num = attr_str(&attr).parse().unwrap_or(0),
+                        "r" => row_num = attr_str(&attr).parse().ok(),
                         "hidden" => {
                             let v = attr_str(&attr);
                             hidden = v == "1" || v.eq_ignore_ascii_case("true");
@@ -592,7 +610,9 @@ impl<'a> CellContext<'a> {
                         _ => {}
                     }
                 }
+                let row_num = row_num.unwrap_or_else(|| self.current_row.saturating_add(1));
                 self.current_row = row_num;
+                self.current_col = 0;
                 if hidden {
                     self.hidden_rows.insert(row_num);
                 }
@@ -611,7 +631,18 @@ impl<'a> CellContext<'a> {
                     }
                 }
                 // 列番号を取得して非表示チェック
-                let col_num = col_str_to_num(&self.cell_ref);
+                let col_num = if is_cell_address(&self.cell_ref) {
+                    col_str_to_num(&self.cell_ref)
+                } else {
+                    let col = self.current_col.saturating_add(1);
+                    self.cell_ref = format!(
+                        "{}{}",
+                        col_num_to_letter(col as usize - 1),
+                        self.current_row.max(1)
+                    );
+                    col
+                };
+                self.current_col = col_num;
                 self.is_cell_in_hidden_col = self
                     .hidden_col_mins
                     .iter()
@@ -2783,7 +2814,7 @@ mod xml_loop_migration_characterization {
 
     #[test]
     fn date_xf_indices_counts_only_cellxfs_and_prefers_explicit_numfmt() {
-        let xml = "<styleSheet xmlns=\"s\">\n\
+        let xml = "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\n\
               <numFmts count=\"3\">\n\
                 <numFmt numFmtId=\"164\" formatCode=\"yyyy\\-mm\\-dd\"/>\n\
                 <numFmt numFmtId=\"165\" formatCode=\"0.00\"/>\n\
@@ -2809,7 +2840,7 @@ mod xml_loop_migration_characterization {
 
     #[test]
     fn workbook_sheets_collects_start_and_empty_with_attrs() {
-        let xml = "<workbook xmlns=\"w\" xmlns:r=\"r\">\n\
+        let xml = "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\n\
               <sheets>\n\
                 <sheet name=\"A\" sheetId=\"1\" r:id=\"rId1\"/>\n\
                 <sheet name=\"B &amp; C\" sheetId=\"2\" state=\"hidden\" r:id=\"rId2\"></sheet>\n\
@@ -2830,7 +2861,7 @@ mod xml_loop_migration_characterization {
 
     #[test]
     fn strike_xf_indices_maps_strike_fonts_through_cellxfs() {
-        let xml = "<styleSheet xmlns=\"s\">\n\
+        let xml = "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\n\
               <fonts count=\"4\">\n\
                 <font><sz val=\"11\"/></font>\n\
                 <font><strike/></font>\n\

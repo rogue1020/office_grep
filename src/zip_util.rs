@@ -832,7 +832,7 @@ mod xml_loop_migration_characterization {
 
     #[test]
     fn labeled_props_trims_text_and_skips_blank_and_unlabeled() {
-        let xml = "<cp:coreProperties xmlns:cp=\"x\" xmlns:dc=\"y\">\n\
+        let xml = "<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\n\
               <dc:title>  Hello   World  </dc:title>\n\
               <dc:creator>\n   Alice\n  </dc:creator>\n\
               <dc:subject>    </dc:subject>\n\
@@ -859,7 +859,7 @@ mod xml_loop_migration_characterization {
     fn labeled_props_empty_element_does_not_open_a_label() {
         // 空要素は開始タグと同じには扱わない（`on_empty` は何もしない）。空の `<dc:description/>` が
         // ラベルを開いたままにすると、直後の無関係な要素のテキスト `ja` が「説明」として拾われる。
-        let xml = "<cp:coreProperties xmlns:cp=\"x\" xmlns:dc=\"y\">\
+        let xml = "<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\">\
               <dc:description/><dc:language>ja</dc:language>\
             </cp:coreProperties>";
         let got = parse_labeled_props(xml, &[("description", "説明")]).unwrap();
@@ -891,7 +891,7 @@ mod xml_loop_migration_characterization {
 
     #[test]
     fn custom_props_collects_name_attr_and_child_text() {
-        let xml = "<Properties xmlns=\"p\" xmlns:vt=\"v\">\n\
+        let xml = "<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/custom-properties\" xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\">\n\
               <property fmtid=\"{X}\" pid=\"2\" name=\"Project\">\n\
                 <vt:lpwstr>  Alpha   Beta  </vt:lpwstr>\n\
               </property>\n\
@@ -1009,7 +1009,7 @@ mod xml_loop_migration_characterization {
 
     #[test]
     fn rels_collects_start_and_empty_relationships() {
-        let xml = "<Relationships xmlns=\"r\">\n\
+        let xml = "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n\
               <Relationship Id=\"rId1\" Type=\"t\" Target=\"a.xml\"/>\n\
               <Relationship Id=\"rId2\" Target=\"b&amp;c.xml\">text</Relationship>\n\
               <Relationship Target=\"noid.xml\"/>\n\
@@ -1124,16 +1124,13 @@ mod doc_props_truncation_tests {
     use std::io::Write;
     use zip::write::{SimpleFileOptions, ZipWriter};
 
-    const CORE: &str = r#"<cp:coreProperties xmlns:cp="c" xmlns:dc="d"><dc:title>TitleOK</dc:title><dc:creator>Alice</dc:creator></cp:coreProperties>"#;
+    const CORE: &str = r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>TitleOK</dc:title><dc:creator>Alice</dc:creator></cp:coreProperties>"#;
     /// `CORE` から終了タグを落とした、途中で切れた core.xml（`title` は閉じている）
-    const CORE_CUT: &str = r#"<cp:coreProperties xmlns:cp="c" xmlns:dc="d"><dc:title>TitleOK</dc:title><dc:creator>Alice</dc:creator>"#;
-    const APP: &str =
-        r#"<Properties xmlns="e"><Company>CompanyOK</Company><Manager>Bob</Manager></Properties>"#;
-    const APP_CUT: &str =
-        r#"<Properties xmlns="e"><Company>CompanyOK</Company><Manager>Bob</Manager>"#;
-    const CUSTOM: &str = r#"<Properties xmlns="p"><property name="Dept"><lpwstr>SalesOK</lpwstr></property></Properties>"#;
-    const CUSTOM_CUT: &str =
-        r#"<Properties xmlns="p"><property name="Dept"><lpwstr>SalesOK</lpwstr></property>"#;
+    const CORE_CUT: &str = r#"<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>TitleOK</dc:title><dc:creator>Alice</dc:creator>"#;
+    const APP: &str = r#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"><Company>CompanyOK</Company><Manager>Bob</Manager></Properties>"#;
+    const APP_CUT: &str = r#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"><Company>CompanyOK</Company><Manager>Bob</Manager>"#;
+    const CUSTOM: &str = r#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties"><property name="Dept"><lpwstr>SalesOK</lpwstr></property></Properties>"#;
+    const CUSTOM_CUT: &str = r#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties"><property name="Dept"><lpwstr>SalesOK</lpwstr></property>"#;
 
     fn run(parts: &[(&str, &str)]) -> (Vec<(String, String)>, Vec<String>) {
         let dir = tempfile::tempdir().unwrap();
@@ -1218,7 +1215,7 @@ mod doc_props_truncation_tests {
 
     #[test]
     fn parse_rels_well_formed_is_ok() {
-        let xml = r#"<Relationships xmlns="x"><Relationship Id="rId1" Target="a.xml"/><Relationship Id="rId2" Target="b.xml"/></Relationships>"#;
+        let xml = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="a.xml"/><Relationship Id="rId2" Target="b.xml"/></Relationships>"#;
         let map = parse_rels(xml).unwrap();
         assert_eq!(map.len(), 2);
         assert_eq!(map["rId1"], "a.xml");
@@ -1227,7 +1224,7 @@ mod doc_props_truncation_tests {
 
     #[test]
     fn parse_rels_truncated_keeps_the_entries_before_the_cut() {
-        let xml = r#"<Relationships xmlns="x"><Relationship Id="rId1" Target="a.xml"/><Relationship Id="rId2" Target="b.xml"/>"#;
+        let xml = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="a.xml"/><Relationship Id="rId2" Target="b.xml"/>"#;
         let t = parse_rels(xml).unwrap_err();
         assert_eq!(t.partial.len(), 2, "{:?}", t.partial);
         assert_eq!(t.partial["rId1"], "a.xml");

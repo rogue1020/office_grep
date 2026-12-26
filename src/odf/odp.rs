@@ -495,7 +495,7 @@ mod tests {
 
     #[test]
     fn odp_text_s_count_is_capped_in_slide_and_comment() {
-        let xml = r#"<office:document-content xmlns:office="o" xmlns:draw="d" xmlns:text="t"><office:body><office:presentation><draw:page><draw:text-box><text:p>head<text:s text:c="150"/>tail</text:p></draw:text-box><office:annotation><text:p>note<text:s text:c="150"/>end</text:p></office:annotation></draw:page></office:presentation></office:body></office:document-content>"#;
+        let xml = r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:presentation><draw:page><draw:text-box><text:p>head<text:s text:c="150"/>tail</text:p></draw:text-box><office:annotation><text:p>note<text:s text:c="150"/>end</text:p></office:annotation></draw:page></office:presentation></office:body></office:document-content>"#;
         let pattern = build_pattern("head|note", true, false, false).unwrap();
         let results = parse_odp_xml(xml, &make_criteria(), &pattern, &Default::default()).unwrap();
         let values: Vec<&str> = results.iter().map(|r| r.full_value.as_str()).collect();
@@ -508,7 +508,7 @@ mod tests {
 
     #[test]
     fn odp_text_s_count_is_capped_in_master() {
-        let xml = r#"<office:document-styles xmlns:office="o" xmlns:draw="d" xmlns:text="t"><office:master-styles><draw:master-page><draw:text-box><text:p>head<text:s text:c="150"/>tail</text:p></draw:text-box></draw:master-page></office:master-styles></office:document-styles>"#;
+        let xml = r#"<office:document-styles xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:master-styles><draw:master-page><draw:text-box><text:p>head<text:s text:c="150"/>tail</text:p></draw:text-box></draw:master-page></office:master-styles></office:document-styles>"#;
         let pattern = build_pattern("head", false, false, false).unwrap();
         let results =
             parse_odp_masters(xml, &make_criteria(), &pattern, &Default::default()).unwrap();

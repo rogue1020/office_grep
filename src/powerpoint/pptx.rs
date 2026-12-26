@@ -301,10 +301,11 @@ fn is_slide_hidden(xml: &str) -> Result<bool, Truncated<bool>> {
     use quick_xml::events::Event;
     let mut reader = quick_xml::Reader::from_str(xml);
     reader.config_mut().trim_text(true);
+    let mut reader = crate::xml_ns::FilteringReader::new(reader);
     loop {
         match reader.read_event() {
-            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
-                // 最初に現れる要素がルート。<p:sld> でなければ判定対象外
+            Ok((Event::Start(e), false)) | Ok((Event::Empty(e), false)) => {
+                // 最初に現れる、扱う名前空間の要素がルート。<p:sld> でなければ判定対象外
                 if e.local_name().as_ref() != "sld" {
                     return Ok(false);
                 }
@@ -315,7 +316,7 @@ fn is_slide_hidden(xml: &str) -> Result<bool, Truncated<bool>> {
                     .map(|a| matches!(a.value.as_ref(), "0" | "false"))
                     .unwrap_or(false));
             }
-            Ok(Event::Eof) => return Ok(false),
+            Ok((Event::Eof, _)) => return Ok(false),
             Err(e) => {
                 return Err(Truncated {
                     partial: false,
@@ -1166,8 +1167,8 @@ mod truncation_tests {
 
     #[test]
     fn truncated_slide_rels_warn_with_the_rels_path_and_keep_the_partial_targets() {
-        let rels = r#"<Relationships xmlns="x"><Relationship Id="rId1" Type="x/chart" Target="../charts/chart1.xml"/>"#;
-        let chart = r#"<c:chartSpace xmlns:c="c" xmlns:a="a"><a:t>zzchart</a:t></c:chartSpace>"#;
+        let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="x/chart" Target="../charts/chart1.xml"/>"#;
+        let chart = r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:t>zzchart</a:t></c:chartSpace>"#;
         let (results, warnings) = run(
             &[
                 (SLIDE, slide(false)),
@@ -1190,7 +1191,7 @@ mod truncation_tests {
 
     #[test]
     fn truncated_notes_rels_warn_with_the_rels_path() {
-        let rels = r#"<Relationships xmlns="x"><Relationship Id="rId1" Type="x/slide" Target="../slides/slide1.xml"/>"#;
+        let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="x/slide" Target="../slides/slide1.xml"/>"#;
         let (_results, warnings) = run(
             &[
                 (SLIDE, slide(false)),

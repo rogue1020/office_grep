@@ -509,7 +509,7 @@ mod tests {
 
     #[test]
     fn odt_text_s_count_is_capped() {
-        let xml = r#"<office:document-content xmlns:office="o" xmlns:text="t"><office:body><office:text><text:p>head<text:s text:c="150"/>tail</text:p></office:text></office:body></office:document-content>"#;
+        let xml = r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:text><text:p>head<text:s text:c="150"/>tail</text:p></office:text></office:body></office:document-content>"#;
         let pattern = build_pattern("head", false, false, false).unwrap();
         let results = parse_odt_xml(xml, &make_criteria(), &pattern, &Default::default()).unwrap();
         assert_eq!(results.len(), 1, "{results:?}");
@@ -898,7 +898,7 @@ mod tests {
     /// ヒットを (セクション名, 場所, 本文) で返す
     fn hits(body: &str, criteria: &SearchCriteria) -> Vec<(String, String, String)> {
         let xml = format!(
-            r#"<office:document-content xmlns:office="o" xmlns:table="tb" xmlns:text="t"><office:body><office:text>{body}</office:text></office:body></office:document-content>"#
+            r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:text>{body}</office:text></office:body></office:document-content>"#
         );
         let pattern = build_pattern("KEY", false, false, false).unwrap();
         let strike = HashSet::from(["Del".to_string()]);

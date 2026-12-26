@@ -198,6 +198,18 @@ fn search_xlsx_with_shared_hit_limit(
         }
     };
     let sheets = require("xl/workbook.xml", parse_workbook_sheets(&workbook_xml))?;
+    // 名前が空のシートは、workbook.xml での順番を表示する名前にする
+    let sheet_labels: Vec<String> = sheets
+        .iter()
+        .enumerate()
+        .map(|(i, (name, _, _))| {
+            if name.is_empty() {
+                format!("シート{}", i + 1)
+            } else {
+                name.clone()
+            }
+        })
+        .collect();
 
     // --- 名前付き範囲（include_formulas=true のとき）---
     if criteria.include_formulas {
@@ -208,8 +220,8 @@ fn search_xlsx_with_shared_hit_limit(
                 highlight_match(&name, pattern, criteria.ignore_width(), MATCH_CONTEXT_CHARS)
             {
                 let sheet_label = local_sheet_id
-                    .and_then(|id| sheets.get(id as usize))
-                    .map(|(sn, _, _)| sn.as_str())
+                    .and_then(|id| sheet_labels.get(id as usize))
+                    .map(String::as_str)
                     .unwrap_or("(ブック全体)");
                 add(
                     &mut results,
@@ -243,19 +255,17 @@ fn search_xlsx_with_shared_hit_limit(
         remaining: shared_hit_limit,
         exhausted: false,
     };
-    for (sheet_name, rid, state) in &sheets {
+    for ((name, rid, state), sheet_name) in sheets.iter().zip(&sheet_labels) {
         let is_hidden = state == "hidden" || state == "veryHidden";
         if is_hidden && criteria.exclude_hidden {
             continue;
         }
 
-        // シート名検索
-        if let Some(h) = highlight_match(
-            sheet_name,
-            pattern,
-            criteria.ignore_width(),
-            MATCH_CONTEXT_CHARS,
-        ) {
+        // シート名検索（代わりに付けた名前は対象にしない）
+        if !name.is_empty()
+            && let Some(h) =
+                highlight_match(name, pattern, criteria.ignore_width(), MATCH_CONTEXT_CHARS)
+        {
             add(
                 &mut results,
                 sheet_name,
@@ -689,7 +699,7 @@ mod shared_hit_limit_tests {
     use std::io::Write;
     use zip::write::{SimpleFileOptions, ZipWriter};
 
-    const WORKBOOK: &str = r#"<workbook xmlns:r="r"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/><sheet name="S2" sheetId="2" r:id="rId2"/></sheets></workbook>"#;
+    const WORKBOOK: &str = r#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/><sheet name="S2" sheetId="2" r:id="rId2"/></sheets></workbook>"#;
     const RELS: &str = r#"<Relationships><Relationship Id="rId1" Type="x/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="x/worksheet" Target="worksheets/sheet2.xml"/></Relationships>"#;
     /// 10 バイトの共有文字列 1 つ
     const SHARED: &str = r#"<sst><si><t>hit-shared</t></si></sst>"#;
@@ -803,8 +813,8 @@ mod truncation_tests {
     const SHEET_RELS: &str = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="x/comments" Target="../comments1.xml"/><Relationship Id="rId2" Type="x/drawing" Target="../drawings/drawing1.xml"/></Relationships>"#;
     const COMMENTS: &str = r#"<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><authors><author>a</author></authors><commentList><comment ref="A1"><text><r><t>notetext</t></r></text></comment></commentList></comments>"#;
     const COMMENTS_CUT: &str = r#"<comments xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><authors><author>a</author></authors><commentList><comment ref="A1"><text><r><t>notetext</t></r></text></comment>"#;
-    const DRAWING: &str = r#"<xdr:wsDr xmlns:xdr="x" xmlns:a="y"><xdr:twoCellAnchor><xdr:sp><xdr:nvSpPr><xdr:cNvPr id="2" name="MyShape"/></xdr:nvSpPr><xdr:txBody><a:p><a:r><a:t>boxtext</a:t></a:r></a:p></xdr:txBody></xdr:sp></xdr:twoCellAnchor></xdr:wsDr>"#;
-    const DRAWING_CUT: &str = r#"<xdr:wsDr xmlns:xdr="x" xmlns:a="y"><xdr:twoCellAnchor><xdr:sp><xdr:nvSpPr><xdr:cNvPr id="2" name="MyShape"/></xdr:nvSpPr><xdr:txBody><a:p><a:r><a:t>boxtext</a:t></a:r></a:p></xdr:txBody></xdr:sp>"#;
+    const DRAWING: &str = r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><xdr:twoCellAnchor><xdr:sp><xdr:nvSpPr><xdr:cNvPr id="2" name="MyShape"/></xdr:nvSpPr><xdr:txBody><a:p><a:r><a:t>boxtext</a:t></a:r></a:p></xdr:txBody></xdr:sp></xdr:twoCellAnchor></xdr:wsDr>"#;
+    const DRAWING_CUT: &str = r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><xdr:twoCellAnchor><xdr:sp><xdr:nvSpPr><xdr:cNvPr id="2" name="MyShape"/></xdr:nvSpPr><xdr:txBody><a:p><a:r><a:t>boxtext</a:t></a:r></a:p></xdr:txBody></xdr:sp>"#;
 
     /// 既定は整形式のブック。`overrides` で同名パートを差し替える（追加もできる）。
     fn run(
@@ -874,25 +884,25 @@ mod truncation_tests {
         let cases: Vec<(&str, &str, &str, &SearchCriteria)> = vec![
             (
                 "xl/sharedStrings.xml",
-                r#"<sst xmlns="x"><si><t>shared</t></si>"#,
+                r#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>shared</t></si>"#,
                 "sharedStrings",
                 &plain,
             ),
             (
                 "xl/styles.xml",
-                r#"<styleSheet xmlns="x"><cellXfs count="1"><xf numFmtId="0"/>"#,
+                r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cellXfs count="1"><xf numFmtId="0"/>"#,
                 "styles(日付判定)",
                 &plain,
             ),
             (
                 "xl/styles.xml",
-                r#"<styleSheet xmlns="x"><cellXfs count="1"><xf numFmtId="0"/>"#,
+                r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><cellXfs count="1"><xf numFmtId="0"/>"#,
                 "styles(取り消し線)",
                 &strike,
             ),
             (
                 "xl/workbook.xml",
-                r#"<workbook xmlns="x"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/>"#,
+                r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/>"#,
                 "workbook",
                 &plain,
             ),
@@ -900,13 +910,13 @@ mod truncation_tests {
                 // 実際の Excel は workbookPr を sheets の前に書く。date1904 の require が
                 // 先に返らないので、シート一覧の require だけを固定できる
                 "xl/workbook.xml",
-                r#"<workbook xmlns="x"><workbookPr/><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/>"#,
+                r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><workbookPr/><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/>"#,
                 "workbook(workbookPr あり)",
                 &plain,
             ),
             (
                 "xl/_rels/workbook.xml.rels",
-                r#"<Relationships xmlns="x"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/>"#,
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/>"#,
                 "workbook rels",
                 &plain,
             ),
@@ -924,7 +934,7 @@ mod truncation_tests {
         }
         // include_formulas のとき workbook.xml は定義名も読む。同じパートなので結果は変わらない
         let err = run(
-            &[("xl/workbook.xml", r#"<workbook xmlns="x"><sheets>"#)],
+            &[("xl/workbook.xml", r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets>"#)],
             &formulas,
             "alpha",
         )
@@ -964,7 +974,7 @@ mod truncation_tests {
             &[
                 (
                     "xl/worksheets/_rels/sheet1.xml.rels",
-                    r#"<Relationships xmlns="x"><Relationship Id="rId1" Type="x/comments" Target="../comments1.xml"/>"#,
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="x/comments" Target="../comments1.xml"/>"#,
                 ),
                 ("xl/comments1.xml", COMMENTS),
             ],
@@ -990,16 +1000,16 @@ mod truncation_tests {
             &[
                 (
                     "xl/worksheets/_rels/sheet1.xml.rels",
-                    r#"<Relationships xmlns="x"><Relationship Id="rId2" Type="x/drawing" Target="../drawings/drawing1.xml"/></Relationships>"#,
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId2" Type="x/drawing" Target="../drawings/drawing1.xml"/></Relationships>"#,
                 ),
                 ("xl/drawings/drawing1.xml", DRAWING),
                 (
                     "xl/drawings/_rels/drawing1.xml.rels",
-                    r#"<Relationships xmlns="x"><Relationship Id="rId1" Type="x/chart" Target="../charts/chart1.xml"/>"#,
+                    r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="x/chart" Target="../charts/chart1.xml"/>"#,
                 ),
                 (
                     "xl/charts/chart1.xml",
-                    r#"<c:chartSpace xmlns:c="c" xmlns:a="a"><a:t>charttitle</a:t></c:chartSpace>"#,
+                    r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:t>charttitle</a:t></c:chartSpace>"#,
                 ),
             ],
             &SearchCriteria::default(),
@@ -1017,7 +1027,7 @@ mod truncation_tests {
 
     /// `mc:Choice` と `mc:Fallback` に同じ図形がある図形シートと、非表示の図形 1 つ
     const DRAWING_SHAPES: &str = concat!(
-        r#"<xdr:wsDr xmlns:xdr="x" xmlns:a="y" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">"#,
+        r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006">"#,
         r#"<mc:AlternateContent>"#,
         r#"<mc:Choice><xdr:twoCellAnchor><xdr:sp><xdr:nvSpPr><xdr:cNvPr id="2" name="zzdup" descr="zzdupalt"/></xdr:nvSpPr></xdr:sp></xdr:twoCellAnchor></mc:Choice>"#,
         r#"<mc:Fallback><xdr:twoCellAnchor><xdr:sp><xdr:nvSpPr><xdr:cNvPr id="3" name="zzdup" descr="zzdupalt"/></xdr:nvSpPr></xdr:sp></xdr:twoCellAnchor></mc:Fallback>"#,

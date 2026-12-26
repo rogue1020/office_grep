@@ -20,5 +20,6 @@ pub mod shell_open;
 mod test_links;
 pub mod text;
 pub mod word;
+mod xml_ns;
 pub mod xml_util;
 pub mod zip_util;

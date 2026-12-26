@@ -422,7 +422,7 @@ mod tests {
 
     #[test]
     fn ods_text_s_count_is_capped_in_cell_and_comment() {
-        let xml = r#"<office:document-content xmlns:office="o" xmlns:table="tb" xmlns:text="t"><office:body><office:spreadsheet><table:table table:name="S"><table:table-row><table:table-cell><text:p>head<text:s text:c="150"/>tail</text:p><office:annotation><text:p>note<text:s text:c="150"/>end</text:p></office:annotation></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"#;
+        let xml = r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:spreadsheet><table:table table:name="S"><table:table-row><table:table-cell><text:p>head<text:s text:c="150"/>tail</text:p><office:annotation><text:p>note<text:s text:c="150"/>end</text:p></office:annotation></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"#;
         let pattern = build_pattern("head|note", true, false, false).unwrap();
         let results = parse_ods_xml(xml, &make_criteria(), &pattern, &Default::default()).unwrap();
         let values: Vec<&str> = results.iter().map(|r| r.full_value.as_str()).collect();
@@ -435,7 +435,7 @@ mod tests {
 
     #[test]
     fn ods_text_s_in_struck_span_is_skipped() {
-        let xml = r#"<office:document-content xmlns:office="o" xmlns:table="tb" xmlns:text="t"><office:body><office:spreadsheet><table:table table:name="S"><table:table-row><table:table-cell><text:p>head<text:span text:style-name="T1">x<text:s text:c="3"/></text:span>tail</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"#;
+        let xml = r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:spreadsheet><table:table table:name="S"><table:table-row><table:table-cell><text:p>head<text:span text:style-name="T1">x<text:s text:c="3"/></text:span>tail</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"#;
         let criteria = SearchCriteria {
             skip_strikethrough: true,
             ..make_criteria()
@@ -514,7 +514,7 @@ mod tests {
     /// ヒットを (シート名, セル番地, 本文) で返す
     fn cells(body: &str, criteria: &SearchCriteria) -> Vec<(String, String, String)> {
         let xml = format!(
-            r#"<office:document-content xmlns:office="o" xmlns:table="tb" xmlns:text="t" xmlns:draw="d"><office:body><office:spreadsheet>{body}</office:spreadsheet></office:body></office:document-content>"#
+            r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"><office:body><office:spreadsheet>{body}</office:spreadsheet></office:body></office:document-content>"#
         );
         let pattern = build_pattern("KEY", false, false, false).unwrap();
         parse_ods_xml(&xml, criteria, &pattern, &Default::default())

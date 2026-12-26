@@ -133,6 +133,7 @@ main.rs
        │         ├─ matcher.rs [build_pattern(), highlight()]
        │         ├─ result.rs [MatchResult, save_targets(), existing_conflicts(), reject_link_targets(), save_results()]
        │         ├─ zip_util.rs [PartFailures, read_zip_entry_result(), zip_names(), read_doc_props(), parse_rels(), make_rels_path(), normalize_zip_path()]
+       │         ├─ xml_ns.rs [FilteringReader]                 ← xml_util.rs・xlsx_xml.rs・pptx.rs が XML を読むのに使う（DP-XML-14）
        │         ├─ xml_util.rs [wml_is_on, dml_is_strike, RunFilter, WmlRunState, DmlRunState, make_xml_reader, TextBuffer, XmlParseHandler, Truncated, XmlTruncated, run_xml_loop, run_xml_loop_with, collect_tag_texts, extract_chart_texts, extract_diagram_texts]
        │         ├─ parser_registry.rs [FileSearcher trait, all_parsers(), dispatch_with_warnings(), dispatch()]
        │         ├─ excel/ [xlsx.rs → xlsx_xml.rs, xls.rs, date_text.rs（xlsx.rs・xls.rs 共通。DP-PARSER-14）]
@@ -1279,7 +1280,7 @@ ods は `<text:p>` の表示文字列を読むため、この項目の対象外�
 **結論**: XML 処理の共通部品は `xml_util.rs` に集約する。**OOXML 共通のものを `excel/xlsx_xml.rs` に置かない**。
 **壊れ方**: OOXML 共通のヘルパーを `excel/xlsx_xml.rs` に置くと、`word/ → excel/` と `powerpoint/ → excel/` という依存グラフに無い辺が実装側にだけ生まれる（実際に発生していた）。
 
-ST_OnOff 属性判定（`wml_is_on()` — `<w:strike>` / `<w:vanish>` 共通の ON/OFF 判定）/ DrawingML 取り消し線判定（`dml_is_strike()`）/ run-level テキスト収集（`WmlRunState` / `DmlRunState`）/ XML 初期化共通化（`make_xml_reader()`: `trim_text=false` を設定）/ テキストバッファ抽象化（`TextBuffer`: push/take/clear）/ 属性値デコード（`attr_str(value: &str)`。参照の解決規則は DP-XML-10）/ イベントループ共通化（`XmlParseHandler` trait + `run_xml_loop()` / `run_xml_loop_with()`（`trim_text` を指定する版）。既定実装の扱いは DP-XML-6、打ち切りの検知と戻り値は DP-XML-9 参照）/ 属性値収集（`collect_attr_values(xml, tag_names: &[&str], attr_name: &str)`: 指定したローカルタグ名のいずれかを持つ要素から属性値を集める汎用ヘルパー。xlsx テーブル名・スライサー名、pptx セクション名の実装で共用）/ 図形メタデータの収集（`collect_shape_attr_values(xml, tag_names, attr_name, exclude_hidden)`: 図形の名前・代替テキスト（`cNvPr` / `docPr`）専用。`mc:Fallback` の中を読まず、`exclude_hidden` のとき `hidden` の図形を除く。DP-XML-11）/ タグテキスト収集（`collect_tag_texts(xml, local_name)`）/ グラフテキスト抽出（`extract_chart_texts()`: DrawingML `a:t` + 数値以外の `c:v`）/ SmartArt テキスト抽出（`extract_diagram_texts()`）を定義。後者3つは OOXML 共通で、xlsx / docx / pptx が使う（**Excel 固有ではないので `excel/xlsx_xml.rs` には置かない**。以前ここにあったため `word/ → excel/` と `powerpoint/ → excel/` という、上の依存グラフに無い辺が実装側にだけ存在していた）。PowerPoint 専用の `extract_pptx_comment_texts()` は `powerpoint/pptx.rs` が持つ。全フォーマット（docx/pptx/xlsx/odf）が `run_xml_loop` 経由でイベントループを共通化。ODF 固有の取り消し線スタイル収集は `odf/mod.rs::collect_strike_styles()` が別途担当。`trim_text(true)` に依存するパース（rels・`parse_workbook_sheets` / `parse_strike_xf_indices` / `parse_date_xf_indices`・ODF の `collect_strike_styles`）は `run_xml_loop_with(xml, handler, true)` を使う。docProps の 2 ハンドラー（`LabeledPropsHandler`・`CustomPropsHandler`）は実体参照を扱うため `run_xml_loop` で読み、トリムをハンドラー側で行う（DP-XML-8）。例外: `parse_date1904`（xlsx_xml.rs）は最初の `workbookPr` で、`is_slide_hidden`（pptx.rs）は最初に現れる要素で、それぞれ判定して打ち切るため、直接ループを維持。
+ST_OnOff 属性判定（`wml_is_on()` — `<w:strike>` / `<w:vanish>` 共通の ON/OFF 判定）/ DrawingML 取り消し線判定（`dml_is_strike()`）/ run-level テキスト収集（`WmlRunState` / `DmlRunState`）/ XML 初期化共通化（`make_xml_reader()`: `trim_text=false` を設定）/ テキストバッファ抽象化（`TextBuffer`: push/take/clear）/ 属性値デコード（`attr_str(value: &str)`。参照の解決規則は DP-XML-10）/ イベントループ共通化（`XmlParseHandler` trait + `run_xml_loop()` / `run_xml_loop_with()`（`trim_text` を指定する版）。既定実装の扱いは DP-XML-6、打ち切りの検知と戻り値は DP-XML-9、名前空間による選り分けは DP-XML-14 参照）/ 属性値収集（`collect_attr_values(xml, tag_names: &[&str], attr_name: &str)`: 指定したローカルタグ名のいずれかを持つ要素から属性値を集める汎用ヘルパー。xlsx テーブル名・スライサー名、pptx セクション名の実装で共用）/ 図形メタデータの収集（`collect_shape_attr_values(xml, tag_names, attr_name, exclude_hidden)`: 図形の名前・代替テキスト（`cNvPr` / `docPr`）専用。`mc:Fallback` の中を読まず、`exclude_hidden` のとき `hidden` の図形を除く。DP-XML-11）/ タグテキスト収集（`collect_tag_texts(xml, local_name)`）/ グラフテキスト抽出（`extract_chart_texts()`: DrawingML `a:t` + 数値以外の `c:v`）/ SmartArt テキスト抽出（`extract_diagram_texts()`）を定義。後者3つは OOXML 共通で、xlsx / docx / pptx が使う（**Excel 固有ではないので `excel/xlsx_xml.rs` には置かない**。以前ここにあったため `word/ → excel/` と `powerpoint/ → excel/` という、上の依存グラフに無い辺が実装側にだけ存在していた）。PowerPoint 専用の `extract_pptx_comment_texts()` は `powerpoint/pptx.rs` が持つ。全フォーマット（docx/pptx/xlsx/odf）が `run_xml_loop` 経由でイベントループを共通化。ODF 固有の取り消し線スタイル収集は `odf/mod.rs::collect_strike_styles()` が別途担当。`trim_text(true)` に依存するパース（rels・`parse_workbook_sheets` / `parse_strike_xf_indices` / `parse_date_xf_indices`・ODF の `collect_strike_styles`）は `run_xml_loop_with(xml, handler, true)` を使う。docProps の 2 ハンドラー（`LabeledPropsHandler`・`CustomPropsHandler`）は実体参照を扱うため `run_xml_loop` で読み、トリムをハンドラー側で行う（DP-XML-8）。例外: `parse_date1904`（xlsx_xml.rs）は最初の `workbookPr` で、`is_slide_hidden`（pptx.rs）は最初に現れる要素で、それぞれ判定して打ち切るため、直接ループを維持。
 
 #### DP-XML-2: **`RunFilter`（xml_util.rs）は run 単位のテキスト除外条件を集約する構造体**
 
@@ -1348,13 +1349,35 @@ ODF 3パーサー共通の「trim → `highlight_match` → `results.push`」ヘ
 
 #### DP-XML-13: **空要素は「開始 + 終了」として扱い、入れ子では外側の状態を退避する**（`xml_util.rs::XmlParseHandler::on_empty`・`MAX_XML_DEPTH`）
 
-**結論**: (1) `on_empty` の既定実装は `on_start` と `on_end` を続けて呼び、`<x/>` と `<x></x>` の結果を一致させる。上書きは、結果を変える理由があるハンドラーだけがする。(2) 段落・run・スライド・脚注のように入れ子になりうる要素は、開始で外側の状態をスタックに積み、終了で戻す（`docx.rs::ParagraphHandler`、`WmlRunState`、`odp.rs::PageState`、`odt.rs::NoteFrame`）。`WmlRunState` は `<w:txbxContent>` と `<w:rPrChange>` でも退避し、テキストボックスの中の書式（段落記号・コンテンツコントロール・数式など、run 以外が持つものを含む）と変更前の書式を、外側の run の書式として読まない。ods・odt のセルの中の表は退避せず、行とセルを数えないで、文字を外側のセルのものとする。(3) 要素の深さが `MAX_XML_DEPTH`（10,000 段）を超えたら `XmlTruncated::TooDeep` で打ち切る。
+**結論**: (1) `on_empty` の既定実装は `on_start` と `on_end` を続けて呼び、`<x/>` と `<x></x>` の結果を一致させる。上書きは、結果を変える理由があるハンドラーだけがする。(2) 段落・run・スライド・脚注のように入れ子になりうる要素は、開始で外側の状態をスタックに積み、終了で戻す（`docx.rs::ParagraphHandler`、`WmlRunState`、`odp.rs::PageState`、`odt.rs::NoteFrame`）。`WmlRunState` は `<w:txbxContent>`・`<w:rPrChange>`・`<m:ctrlPr>` でも退避し、テキストボックスの中の書式（段落記号・コンテンツコントロール・数式など、run 以外が持つものを含む）、変更前の書式、数式の制御文字の書式を、外側の run の書式として読まない。ods・odt のセルの中の表は退避せず、行とセルを数えないで、文字を外側のセルのものとする。(3) 要素の深さが `MAX_XML_DEPTH`（10,000 段）を超えたら `XmlTruncated::TooDeep` で打ち切る。
 **壊れ方**: (1) 以前は `on_empty` から開始の処理だけに転送していたので、空要素で立てた状態が戻らず、後ろの内容が通知なしに検索から漏れた（`<v/>` の後のインライン文字列、`<w:tbl/>` の後の本文）。`<si/>`・`<font/>` は番号に数えられず、共有文字列と取り消し線の判定が 1 つずれた。(2) 以前は中の段落が外側の段落の状態を上書きし、docx でテキストボックスを含む段落の本文が丸ごと漏れた。(3) スタックの深さに上限がないと、`<p><p><p>…` のような細工で入力の何十倍ものメモリを使う。
 **上書きしているもの**: `docx.rs::TrackedDeletionHandler` は空要素を無視する（段落記号の削除を表す `<w:del/>` が削除範囲の中にあると、範囲がそこで終わるため）。ODF の本文ハンドラーは `<text:p/>`・`<text:h/>`・`<text:span/>`・`<text:hidden-text/>` を無視する（`odf/mod.rs::ignores_empty_element`。前の 2 つは「段落 N」の番号を変えないため。後の 2 つは終了がどの要素のものかを見ないので、取り消し線や隠しテキストの除外が途中で解けるため）。docProps の 2 ハンドラーは DP-XML-8。
-**残る限界**: (1) docx の段落はテキストボックスの段落を先に数えるので、テキストボックスを含む段落の番号は、中の段落より後になる。(2) 要素はローカル名だけで見分けるので、別の名前空間にある同名の要素（`<w:tc>` の中の `<x:tc/>` など）が中にあると、外側の要素が閉じたとみなし、後ろの内容が通知なしに漏れる。空要素を開始 + 終了にしたので、`<x:tc></x:tc>` と同じ動作になった。スキーマに沿ったファイルでは起きない。(3) ODF の取り消し線のスパンの中に通常のスパンがあると、内側の終了で除外が解ける。
+**残る限界**: (1) docx の段落はテキストボックスの段落を先に数えるので、テキストボックスを含む段落の番号は、中の段落より後になる。(2) スキーマにない位置の同名の要素（セルの中のセルなど）は、ハンドラーの手前で落とす（DP-XML-14）。落とす組み合わせの表にない要素の入れ子は、外側の要素が閉じたとみなし、後ろの内容が通知なしに漏れる。(3) ODF の取り消し線のスパンの中に通常のスパンがあると、内側の終了で除外が解ける。
 **回帰テスト**: `tests/integration/nesting_and_empty_elements.rs`、`xml_util.rs` の `run_xml_loop_stops_beyond_max_depth`・`wml_run_state_restores_outer_run_after_nested_run`。
 
-### Excel 固有
+#### DP-XML-14: **扱わない名前空間のものと、親子関係のおかしい要素は、ハンドラーに渡す前に落とす**（`xml_ns.rs::FilteringReader`）
+
+**結論**: ハンドラーはローカル名（`local_name()`）で要素と属性を見分けるので、その手前の `xml_ns.rs` が次の 3 つを落とす。
+- 要素の名前空間が宣言されていて、そのパートで扱わないもの: 開始と終了（空要素も）と、直下の文字・CDATA・実体参照。子要素は渡す（`wpc` のように、中に本文があるため）。
+- 属性: ローカル名がパーサーの読む属性（`is_read_attribute`）と重なり、かつ `xmlns:*` の宣言か、接頭辞の名前空間とローカル名の組が扱うものでないもの。扱う組は、WordprocessingML の `val`、relationships の `id`、ODF の 4 つの名前空間の属性（根が ODF か分からないパートに限る）。落とすものがあるときだけ要素を作り直す。
+- 親子関係のおかしい要素: 開始から終了まで、中身ごと。
+
+宣言のない接頭辞と、名前空間のないものは渡す。`run_xml_loop_with` のほか、直接ループを持つ `parse_date1904` と `is_slide_hidden` も同じ `FilteringReader` を使う。深さ（DP-XML-13）と名前空間の解決のエラーは、落とす範囲でも検出する。名前空間の解決の失敗（束縛が同時に 128 を超える、予約された接頭辞の宣言など）は、XML の構文エラーと同じ打ち切りにする（DP-XML-9）。落としたことは通知しない。
+**形式の決め方**: 名前空間の一覧は Word（WordprocessingML、wps、wpg、wordprocessingDrawing）、Excel（SpreadsheetML、x14、xm、threadedcomments）、PowerPoint（PresentationML、p14）、ODF、パッケージ（rels、content types、docProps、秘密度ラベル）、共通（その他）に分ける。パートの根の要素の名前空間で形式を決め、共通以外の名前空間は、根の形式と一致するときだけ扱う（属性も同じ）。根が共通の名前空間（図形・グラフなど）なら、どの形式の名前空間も扱わない。根が一覧にない名前空間のときは全部を扱う。
+**構造の規則**（表は `xml_ns.rs::rule` が正）: Word・Excel・その他（PowerPoint、根が共通か一覧にない名前空間）の 3 組を持つ。根が ODF のパートと、根に名前空間がないパート（Office の文書ではない）には使わず、直下の文字も落とさない。
+- 表にある要素と「壁」（扱わない名前空間の要素と、ローカル名が `ext` の要素）だけをスタックに積み、要素の開始で、一番近い祖先が条件に当てはまれば落とす。表にない要素は無いものとして扱うので、知らない親の下にあるだけでは落とさない。
+- 壁を条件に持つ規則（Excel の多くの要素、`rPr`、Word の取り消し線と非表示）は、壁も含めて一番近い祖先を見る。扱わない名前空間の要素の中の行・セル・書式を、外側のものにしないため。列の非表示（`col`）と日付の基準（`workbookPr`）のように、内容を持たず指定だけで結果を変える要素もここに入る。
+- 壁を条件に持たない規則（Word の文字・表、段落、コメント、`ext` の中に正規に現れる x14 の要素など）は、壁を飛ばして見る。壁で止めると、`<a:p><x:z><a:p/></x:z>` のように包むだけで規則をすり抜けるため。スタックの各要素が「壁でない一番近い種類」を持つので、さかのぼらず一定の時間で判定する。
+- 文字だけを持つ要素（`kind::TEXT_ONLY`。`t`・`v`・`f` など）の中では、表にない要素も、名前空間を問わず中身ごと落とす。渡すと、中の文字が外側の文字に混ざり、語が分断されるため。
+- `f` は壁を飛ばすが、一番近い祖先がセルのときだけは、壁を挟んでいれば落とす（x14 の `xm:f` は条件付き書式と入力規則の中にあり、セルの中にはない）。
+- `dgm:t`（SmartArt）は `a:p` を持つので、`t` の条件は適用するが、祖先としては積まない。
+
+**表に要素を足すときの注意**: (1) 正規の親を確かめ、実ファイルで落ちないことを確かめる。(2) 足した種類を、ほかの要素の条件にも足すかを確かめる（足さないと、間に挟むだけで規則をすり抜ける）。Excel の条件は「正規の親以外はすべて落とす」と書いているので、自動で足される。(3) x14 のように `ext` の中に正規に現れる要素は、壁を数えない。
+**壊れ方**: ローカル名だけで見分けていたときは、画面に見えている内容を、同じ名前の属性（`<c … xmlns:t="urn:x">` でセルの型が変わる）や要素（段落の中の `<x:p/>`、セルの中の `<c/>` で段落やセルが終わる）で検索から漏らせた。
+**理由**: (1) 一覧は URI の完全一致で比べる。前方一致にすると、似た URI を作れば通る。宣言の値は原文のまま得られるので、`&` を含むときは参照を解決してから比べる（正規の URI を `m&#97;in` のように書いて読み飛ばさせないため）。(2) 宣言のない接頭辞は、名前空間を解決する XML としては不正だが、今まで読めていたので落とさない。(3) `mc:Ignorable` は結果に使わない。指定されていても Office が表示する要素（`wpc`・`a14`・`p188`）があるので中身を捨てられず、指定がなくても同じ漏れが起きるため。(4) 一覧が全形式で共通だと、xlsx の中で WordprocessingML を `x` に割り当てた `<x:c/>` や `x:hidden="1"` が落とされない。
+**新しい要素・接頭辞付きの属性を読むとき**: その名前空間が、読むパートの形式の一覧か共通の一覧にあるかを確かめる。なければ、実ファイルでも黙って読み飛ばされる。属性は、名前を `is_read_attribute` にも、名前空間と名前の組を `keeps_attribute` にも足す（`is_read_attribute` に足し忘れると、同じ名前の別の名前空間の属性を区別しない）。テストの入力に架空の URI（`xmlns:w="w"` など）を書いても同じになる。
+**性能**: `quick_xml::NsReader` は全要素で属性を走査するので使わず、宣言のある要素でだけ束縛を積み下ろしする。`NamespaceResolver` は束縛の数の上限などのエラーの検出に使う。一覧との照合は宣言を読んだときに 1 回だけ行い、結果を接頭辞と一緒に持つ。要素を読むたびに URI を照合すると、長い URI を宣言しておくだけで、処理時間が URI の長さと要素の数の積になるため。読まない名前の属性を落とさないのは、`xml:space`・`w14:paraId` のように多くの要素に付く属性のたびに要素を作り直すと、docx の検索時間が 2 倍を超えたため。
+**残る限界**: (1) `mc:AlternateContent` は、選ばれない `mc:Choice` の中身も読む。正規の位置の要素（`rPr` の中の `w:strike` など）を `Choice` に置くと、表示されない指定が効く。(2) 表にない要素の入れ子は防げない（docx の削除範囲 `w:del` の中の `w:del`、テキストボックスの中の `wps:txbx`、図形 `p:sp` の中の `p:sp`、グラフの `c:v` の中の `c:v`）。(3) 扱わない名前空間の要素の中の子要素は、壁を条件に持たない規則の要素（Word と PowerPoint の本文など）なら読むので、Office が無視する要素の中の文字も検索にかかる。逆に、xlsx の行・セル・共有文字列は読まない。`mc:ProcessContent` に挙げた要素で行やセルを包むと、仕様では中身が表示されるはずだが、検索から漏れる（`ProcessContent` を読まずに中身を渡すと、包むだけでセルを終わらせる細工が通るため）。(4) 新しい版の Office が、新しい名前空間の要素の直下に書いた文字は検索しない。
 
 #### DP-XLSX-1: **`CellContext`（excel/xlsx_xml.rs）はセル単位のスキップ判定を集約する構造体**
 
@@ -1414,6 +1437,13 @@ sharedStrings が `</si>` で run を連結するのと粒度を揃えないと�
 **トレードオフ**: `full_value` も共有すれば上限は要らないが、`MatchResult` を使う GUI・CSV・後判定まで型の変更が及ぶので見送った。
 **残る限界**: (1) 照合の一時メモリと時間は抑えていない。長い共有文字列を多数のセルが参照すると、セルごとに文字列全体を照合する。`highlighted`（抜粋）の大きさも合計に数えない。(2) 上限の対象は、共有文字列のセルの `full_value` だけ。S-2 の上限はパートごとなので、それ以外の文字列の複製の合計は抑えない。
 **回帰テスト**: `xlsx.rs` の `shared_hit_limit_tests`、`xlsx_xml.rs` の `cells_referring_to_the_same_shared_string_share_one_allocation`。
+
+#### DP-XLSX-9: **番号や名前を省いた行・セル・シートも検索する**（`excel/xlsx_xml.rs::CellContext` / `excel/xlsx.rs`）
+
+**結論**: (1) `r` がない、または数値でない `<row>` は、直前の行番号 + 1（最初は 1）とする。`r` がない、または `B3` の形でない `<c>` は、直前のセルの次の列（行の最初は A）とし、場所の表示にもその番地を使う。非表示の行・列の判定も、この番号で行う。番号の加算は飽和させる。(2) シート名が空のシートは、workbook.xml での順番（1 始まり）を使って `シートN` と表示する。この名前はシート名の検索の対象にしない。
+**壊れ方**: 番号のない行はすべて 0 行目とされ、非表示の行が 1 つあると、他の番号のない行も「非表示を除く」で漏れた。番号のないセルは場所が空になった。名前が空のシートは、中身が丸ごと検索されなかった。
+**残る限界**: `name` 属性そのものがない `<sheet>` は、今までどおりシートとして扱わない。
+**回帰テスト**: `tests/integration/attributes_and_namespaces.rs` の `xlsx_*`。
 
 ### 結果テーブルの並べ替え・絞り込み
 
