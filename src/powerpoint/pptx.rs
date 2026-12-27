@@ -67,6 +67,18 @@ struct HfPlaceholderHandler {
     sp_buf: TextBuffer,
 }
 
+impl HfPlaceholderHandler {
+    /// 開いている図形を閉じ、フッター・ヘッダーで空でなければ結果に加える
+    fn end_shape(&mut self) {
+        self.in_sp = false;
+        if let Some(label) = self.hf_label.take()
+            && let Some(s) = self.sp_buf.take()
+        {
+            self.results.push((label, s));
+        }
+    }
+}
+
 impl XmlParseHandler for HfPlaceholderHandler {
     fn on_start(&mut self, e: &BytesStart<'_>) {
         match e.local_name().as_ref() {
@@ -94,14 +106,7 @@ impl XmlParseHandler for HfPlaceholderHandler {
     }
     fn on_end(&mut self, e: &BytesEnd<'_>) {
         match e.local_name().as_ref() {
-            "sp" => {
-                self.in_sp = false;
-                if let Some(label) = self.hf_label.take()
-                    && let Some(s) = self.sp_buf.take()
-                {
-                    self.results.push((label, s));
-                }
-            }
+            "sp" => self.end_shape(),
             _ => {
                 if let Some(t) = self.run.on_end(e, self.skip_strikethrough) {
                     self.sp_buf.push(&t);
@@ -126,7 +131,11 @@ pub fn extract_hf_placeholders(
         run: DmlRunState::default(),
         sp_buf: TextBuffer::default(),
     };
-    finish(run_xml_loop(xml, &mut handler), handler.results)
+    let r = run_xml_loop(xml, &mut handler);
+    if r.is_err() {
+        handler.end_shape();
+    }
+    finish(r, handler.results)
 }
 
 // ─── extract_non_hf_paragraphs ────────────────────────────────────────────
@@ -148,6 +157,16 @@ struct NonHfParagraphHandler {
     in_para: bool,
     run: DmlRunState,
     para_buf: TextBuffer,
+}
+
+impl NonHfParagraphHandler {
+    /// 開いている段落を閉じ、空でなければ結果に加える
+    fn end_paragraph(&mut self) {
+        self.in_para = false;
+        if let Some(s) = self.para_buf.take() {
+            self.results.push(s);
+        }
+    }
 }
 
 impl XmlParseHandler for NonHfParagraphHandler {
@@ -178,12 +197,7 @@ impl XmlParseHandler for NonHfParagraphHandler {
     }
     fn on_end(&mut self, e: &BytesEnd<'_>) {
         match e.local_name().as_ref() {
-            "p" if self.in_para => {
-                self.in_para = false;
-                if let Some(s) = self.para_buf.take() {
-                    self.results.push(s);
-                }
-            }
+            "p" if self.in_para => self.end_paragraph(),
             "sp" => {
                 self.in_sp = false;
             }
@@ -210,7 +224,11 @@ pub fn extract_non_hf_paragraphs(
         run: DmlRunState::default(),
         para_buf: TextBuffer::default(),
     };
-    finish(run_xml_loop(xml, &mut handler), handler.results)
+    let r = run_xml_loop(xml, &mut handler);
+    if r.is_err() {
+        handler.end_paragraph();
+    }
+    finish(r, handler.results)
 }
 
 /// スライド・ノートファイル名からスライド番号を取得する
@@ -1078,6 +1096,33 @@ mod tests {
         </p:cmLst>"#;
         let texts = extract_pptx_comment_texts(xml).unwrap();
         assert!(texts.is_empty());
+    }
+
+    fn master_xml(ph: &str) -> String {
+        use crate::xml_util::dml_test_xml::CUT;
+        format!(
+            r#"<p:sldMaster xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:sp>{ph}<p:txBody>{CUT}"#
+        )
+    }
+
+    #[test]
+    fn master_paragraphs_keep_unclosed_paragraph_on_truncation() {
+        use crate::xml_util::dml_test_xml::CUT_EXPECTED;
+        let t = extract_non_hf_paragraphs(&master_xml(""), false).unwrap_err();
+        assert_eq!(t.partial, CUT_EXPECTED);
+        let t = extract_non_hf_paragraphs(&master_xml(r#"<p:ph type="ftr"/>"#), false);
+        assert!(
+            t.unwrap_err().partial.is_empty(),
+            "フッターは段落として返さない"
+        );
+    }
+
+    #[test]
+    fn footer_placeholder_keeps_unclosed_shape_on_truncation() {
+        let t = extract_hf_placeholders(&master_xml(r#"<p:ph type="ftr"/>"#), false).unwrap_err();
+        assert_eq!(t.partial, [(ItemType::Footer, "doneABCD".to_string())]);
+        let t = extract_hf_placeholders(&master_xml(""), false).unwrap_err();
+        assert!(t.partial.is_empty());
     }
 
     fn modern_comment_xml(body: &str) -> String {

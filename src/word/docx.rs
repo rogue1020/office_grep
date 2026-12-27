@@ -9,9 +9,8 @@ use crate::matcher::{MATCH_CONTEXT_CHARS, highlight_match};
 use crate::opc::{Package, kind};
 use crate::result::{ItemType, MatchResult};
 use crate::xml_util::{
-    RunFilter, TextBuffer, Truncated, WmlRunState, XmlParseHandler, collect_shape_attr_values,
-    collect_tag_texts, extract_chart_texts, extract_diagram_texts, finish, map_partial,
-    run_xml_loop,
+    RunFilter, TextBuffer, Truncated, WmlRunState, XmlParseHandler, attr_str,
+    collect_shape_attr_values, extract_chart_texts, extract_diagram_texts, finish, run_xml_loop,
 };
 use crate::zip_util::{PartFailures, read_package_doc_props};
 
@@ -444,26 +443,117 @@ fn extract_tracked_deletions(xml: &str) -> Result<Vec<String>, Truncated<Vec<Str
     finish(run_xml_loop(xml, &mut handler), handler.results)
 }
 
+/// 開始から終了までの、フィールド 1 つ分の状態
+struct Field {
+    code: String,
+    /// `separate` より前（コードの部分）か
+    in_code: bool,
+}
+
+// 状態遷移:
+// <w:fldChar>    → begin: fields に積む（フィールドは入れ子になる）
+//                  separate: コードを確定する
+//                  end: コードが未確定なら確定して、fields から下ろす
+// <w:instrText>  → in_instr=true, instr.clear()
+//   text          → in_instr のとき instr に蓄積
+// </w:instrText> → 一番内側のフィールドがコードの部分なら、そのコードに連結する。
+//                  フィールドの外と結果の部分では、1 要素を 1 つのコードとして読む
+// 最後まで end のないフィールドのコードは、extract_field_code_texts が最後に確定する
+#[derive(Default)]
+struct FieldCodeHandler {
+    results: Vec<String>,
+    fields: Vec<Field>,
+    in_instr: bool,
+    instr: String,
+}
+
+impl FieldCodeHandler {
+    /// 一番内側のフィールドのコードを確定する
+    fn end_code(&mut self) {
+        if let Some(field) = self.fields.last_mut()
+            && std::mem::take(&mut field.in_code)
+        {
+            self.results.extend(field_argument(&field.code));
+        }
+    }
+}
+
+impl XmlParseHandler for FieldCodeHandler {
+    fn on_start(&mut self, e: &BytesStart<'_>) {
+        match e.local_name().as_ref() {
+            "fldChar" => {
+                let kind = e
+                    .attributes()
+                    .flatten()
+                    .find(|a| a.key.local_name().as_ref() == "fldCharType")
+                    .map(|a| attr_str(&a.value));
+                match kind.as_deref() {
+                    Some("begin") => self.fields.push(Field {
+                        code: String::new(),
+                        in_code: true,
+                    }),
+                    Some("separate") => self.end_code(),
+                    Some("end") => {
+                        self.end_code();
+                        self.fields.pop();
+                    }
+                    _ => {}
+                }
+            }
+            "instrText" => {
+                self.in_instr = true;
+                self.instr.clear();
+            }
+            _ => {}
+        }
+    }
+    fn on_text(&mut self, text: &str) {
+        if self.in_instr {
+            self.instr.push_str(text);
+        }
+    }
+    fn on_end(&mut self, e: &BytesEnd<'_>) {
+        // 対応する開始を受け付けたときだけ確定する。終了のたびに積むと、入れ子の `instrText` で
+        // 出力が入力より桁違いに大きくなる（DP-XML-12）
+        if e.local_name().as_ref() == "instrText" && std::mem::take(&mut self.in_instr) {
+            let instr = std::mem::take(&mut self.instr);
+            match self.fields.last_mut() {
+                Some(field) if field.in_code => field.code.push_str(&instr),
+                _ => self.results.extend(field_argument(&instr)),
+            }
+        }
+    }
+}
+
+/// HYPERLINK/XE フィールドコードの、最初の引用符の中（URL・索引語）を返す
+fn field_argument(code: &str) -> Option<String> {
+    let code = code.trim_start();
+    let rest = code
+        .strip_prefix("HYPERLINK")
+        .or_else(|| code.strip_prefix("XE"))?;
+    let start = rest.find('"')? + 1;
+    let end = start + rest[start..].find('"')?;
+    Some(rest[start..end].to_string())
+}
+
 /// `w:instrText` のうち HYPERLINK/XE フィールドコードから引数
-/// （URL・索引語）のみを抽出する。
+/// （URL・索引語）のみを抽出する。複数の run に分かれたコードは連結する。
 /// TOC/PAGEREF/SEQ/REF 等の構造用フィールドコードは対象外
 /// （実データ調査で無価値なノイズと確認済み。詳細は
 /// `tests/integration/gif_realworld.rs::gif_smoke_docx_pagerefs_are_not_indexed_as_field_code` 参照）。
+///
+/// 打ち切られた場合の `partial` には、閉じていないフィールドの、読めたコードの分も含める。
 fn extract_field_code_texts(xml: &str) -> Result<Vec<String>, Truncated<Vec<String>>> {
-    map_partial(collect_tag_texts(xml, "instrText"), |instrs| {
-        instrs
-            .iter()
-            .filter_map(|instr| {
-                let trimmed = instr.trim_start();
-                let rest = trimmed
-                    .strip_prefix("HYPERLINK")
-                    .or_else(|| trimmed.strip_prefix("XE"))?;
-                let start = rest.find('"')? + 1;
-                let end = start + rest[start..].find('"')?;
-                Some(rest[start..end].to_string())
-            })
-            .collect()
-    })
+    let mut handler = FieldCodeHandler::default();
+    let r = run_xml_loop(xml, &mut handler);
+    // `end` のないフィールドの、確定していないコード（正常に終わった XML でも起きる）
+    let open = std::mem::take(&mut handler.fields);
+    handler.results.extend(
+        open.iter()
+            .filter(|field| field.in_code)
+            .filter_map(|field| field_argument(&field.code)),
+    );
+    finish(r, handler.results)
 }
 
 /// .docx / .docm / .dotx / .dotm ファイルを検索する
@@ -974,6 +1064,93 @@ mod tests {
             results.is_empty(),
             "閉じ引用符が無い場合は panic せず除外する"
         );
+    }
+
+    const BEGIN: &str = r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r>"#;
+    const SEPARATE: &str = r#"<w:r><w:fldChar w:fldCharType="separate"/></w:r>"#;
+    const END: &str = r#"<w:r><w:fldChar w:fldCharType="end"/></w:r>"#;
+
+    fn code(text: &str) -> String {
+        format!("<w:r><w:instrText>{text}</w:instrText></w:r>")
+    }
+
+    /// 閉じタグのない本文を作る
+    fn open_body(parts: &[&str]) -> String {
+        format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p>{}"#,
+            parts.concat()
+        )
+    }
+
+    fn field_codes(parts: &[&str]) -> Vec<String> {
+        extract_field_code_texts(&(open_body(parts) + "</w:p></w:body></w:document>")).unwrap()
+    }
+
+    #[test]
+    fn field_code_split_into_runs_is_joined() {
+        let (a, b, c) = (
+            code(" HYPER"),
+            code("LINK \"https://exam"),
+            code("ple.com\" "),
+        );
+        // 結果の部分（`separate` から後ろ）がないフィールドは、`end` までがコード
+        for tail in [[SEPARATE, "<w:r><w:t>x</w:t></w:r>", END], [END, "", ""]] {
+            let parts = [&[BEGIN, &a, &b, &c], &tail[..]].concat();
+            assert_eq!(field_codes(&parts), ["https://example.com"]);
+        }
+    }
+
+    #[test]
+    fn field_codes_of_adjacent_fields_are_not_joined() {
+        let (a, b) = (code("XE \"一"), code("二\""));
+        let parts = [BEGIN, &a, END, BEGIN, &b, END];
+        assert_eq!(field_codes(&parts), Vec::<String>::new());
+    }
+
+    #[test]
+    fn nested_field_code_does_not_break_outer_field_code() {
+        // コードの中と結果の中のどちらのフィールドも、外側とは別に読む
+        let (a, xe, b) = (code("HYPERLINK \"left"), code("XE \"語\""), code("right\""));
+        let parts = [
+            BEGIN, &a, BEGIN, &xe, SEPARATE, END, &b, SEPARATE, BEGIN, &xe, END, END,
+        ];
+        assert_eq!(field_codes(&parts), ["語", "leftright", "語"]);
+    }
+
+    #[test]
+    fn field_code_after_separator_or_end_is_read_by_element() {
+        let xe = code("XE \"語\"");
+        let link = code("HYPERLINK \"url\"");
+        let parts = [BEGIN, &link, SEPARATE, &xe, END, &xe, END, SEPARATE, &xe];
+        assert_eq!(field_codes(&parts), ["url", "語", "語", "語"]);
+    }
+
+    /// 根に名前空間がないパートでは入れ子の `instrText` も渡るので、終了タグの数だけ
+    /// 同じ文字列を積まないこと（DP-XML-12）
+    #[test]
+    fn nested_instr_text_does_not_repeat_field_code() {
+        let nested = format!(
+            "{}XE \"KEY\"{}",
+            "<instrText>".repeat(3),
+            "</instrText>".repeat(3)
+        );
+        let xml = format!("<d>{nested}</d>");
+        assert_eq!(extract_field_code_texts(&xml).unwrap(), ["KEY"]);
+
+        let mut handler = FieldCodeHandler::default();
+        let xml = format!(r#"<d><fldChar fldCharType="begin"/>{nested}</d>"#);
+        run_xml_loop(&xml, &mut handler).unwrap();
+        assert_eq!(handler.fields[0].code, "XE \"KEY\"");
+        assert!(handler.instr.is_empty(), "取り出した後は空にする");
+    }
+
+    #[test]
+    fn field_code_read_before_truncation_is_kept() {
+        let (xe, a, b) = (code("XE \"語\""), code("HYPERLINK \"u"), code("rl\""));
+        // 閉じていないフィールドが 2 段ある
+        let xml = open_body(&[BEGIN, &xe, BEGIN, &a, &b]);
+        let t = extract_field_code_texts(&xml).unwrap_err();
+        assert_eq!(t.partial, ["語", "url"]);
     }
 
     // ─── extract_comments ───────────────────────────────────

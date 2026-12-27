@@ -426,8 +426,10 @@ search_docx(path)
       tests/integration/gif_realworld.rs::gif_smoke_docx_pagerefs_are_not_indexed_as_field_code で実fixture回帰検知）
       ※ word/document.xml の本文のみ走査（ヘッダー/フッターは対象外。コスト抑制のための意図的な非対応）
       ※ RunFilter（隠し文字/取り消し線スキップ）は適用されない。extract_tracked_deletions と同じ既存パターン
-      ※ Word の編集履歴により複数 run に分割された instrText（例: URL が run 途中で分割）は、
-        各 run を独立に解析するため閉じ引用符が同一 run 内に無いと抽出漏れになる（既知の制限。クラッシュはしない）
+      ※ 複数の run に分かれた instrText は、fldChar の begin から separate（なければ end）までを連結して読む。
+        入れ子のフィールドは外側と別に読む。フィールドの外と結果の部分にある instrText は、1 要素ずつ読む。
+        separate も end もないフィールドには、後ろにある、自分の begin を持たない instrText もつながる
+      ※ `<w:fldSimple w:instr="…">` の形で書かれたフィールドは読まない（tests/fixtures の docx には無い）
   → 本体の rels（通常 word/_rels/document.xml.rels）を走査:
       種類が chart・chartEx（または Target に "chart"）→ word/charts/chartN.xml → extract_chart_texts() → ItemType::Chart（location: "グラフ"）
       種類が diagramData（または Target に "diagrams/data"）→ word/diagrams/dataN.xml → extract_diagram_texts() → ItemType::Diagram（location: "図表"、SmartArt）
@@ -1370,7 +1372,7 @@ ODF 3パーサー共通の「trim → `highlight_match` → `results.push`」ヘ
 **結論**: (1) 終了タグで文字列を確定する処理は、対応する開始タグを受け付けたとき（`in_t` などのフラグが立っているとき）だけ行い、バッファは複製せずに取り出して空にする。(2) ODF の `<text:s text:c="N"/>` は、1 要素あたり `MAX_SPACES_PER_ELEMENT`（100 個）で切り詰める。
 **壊れ方**: 展開サイズの上限（S-2）は入力の大きさしか抑えない。(1) 以前は `</t>` のたびにバッファの複製を返していたので、段落の外に `<t></t>` を並べると、直前の長い文字列がその数だけ追加された。(2) 以前は `text:c` の値をそのまま使っていたので、1KB 未満の .odt でメモリの確保に失敗した。確保の失敗はプロセスの異常終了になり、ファイルごとのスレッド分離やタイムアウトでは止められない。
 **トレードオフ**: ODF で 100 個を超える空白を 1 要素で表している箇所は、100 個として照合・表示する。上限を 100 個にしたのは、要素は接頭辞を省いても（`<s c="100"/>`）12 バイト要り、`content.xml` の上限 50MB いっぱいに並べても展開後が約 440MB に収まるため（計算値）。
-**回帰テスト**: `xml_util.rs` の `*_run_state_ignores_end_tag_without_accepted_start`・`stray_*`、`docx.rs`・`xlsx_xml.rs` の `stray_*`・`nested_*`、`odf/` の `push_spaces_follows_text_c_up_to_limit`・`*_text_s_count_is_capped*`。
+**回帰テスト**: `xml_util.rs` の `*_run_state_ignores_end_tag_without_accepted_start`・`stray_*`、`docx.rs`・`xlsx_xml.rs` の `stray_*`・`nested_*`（フィールドコードは `nested_instr_text_does_not_repeat_field_code`）、`odf/` の `push_spaces_follows_text_c_up_to_limit`・`*_text_s_count_is_capped*`。
 
 #### DP-XML-13: **空要素は「開始 + 終了」として扱い、入れ子では外側の状態を退避する**（`xml_util.rs::XmlParseHandler::on_empty`・`MAX_XML_DEPTH`）
 
@@ -1384,7 +1386,7 @@ ODF 3パーサー共通の「trim → `highlight_match` → `results.push`」ヘ
 
 **結論**: ハンドラーはローカル名（`local_name()`）で要素と属性を見分けるので、その手前の `xml_ns.rs` が次の 3 つを落とす。
 - 要素の名前空間が宣言されていて、そのパートで扱わないものと、その名前空間が定義していない名前のもの（`<a:si/>`・`<wps:p>` など）: 開始と終了（空要素も）と、直下の文字・CDATA・実体参照。子要素は渡す（`wpc` のように、中に本文があるため）。
-- 属性: ローカル名がパーサーの読む属性（`is_read_attribute`）と重なり、かつ `xmlns:*` の宣言か、接頭辞の名前空間とローカル名の組が扱うものでないもの。扱う組は、WordprocessingML の `val`、relationships の `id`、ODF の属性（根が ODF か分からないパートに限る）。ODF の要素では、要素と同じ名前空間の属性だけを扱う。例外は `style:drawing-page-properties` の `presentation:visibility` と、`style:table-properties` の `table:display` の 2 つ（どちらも ODF 1.3 のスキーマが、要素と違う名前空間の属性を定めている）。参照の `draw:style-name` を読むので、drawing の名前空間も ODF の属性の名前空間に含める。正規のものが接頭辞を持つ属性は、接頭辞のないものも落とす（WordprocessingML の `strike`・`dstrike`・`vanish` の `val`、SpreadsheetML の `sheet` の `id`、ODF の属性すべて）。落とすものがあるときだけ要素を作り直す。
+- 属性: ローカル名がパーサーの読む属性（`is_read_attribute`）と重なり、かつ `xmlns:*` の宣言か、接頭辞の名前空間とローカル名の組が扱うものでないもの。扱う組は、WordprocessingML の `val`・`fldCharType`、relationships の `id`、ODF の属性（根が ODF か分からないパートに限る）。ODF の要素では、要素と同じ名前空間の属性だけを扱う。例外は `style:drawing-page-properties` の `presentation:visibility` と、`style:table-properties` の `table:display` の 2 つ（どちらも ODF 1.3 のスキーマが、要素と違う名前空間の属性を定めている）。参照の `draw:style-name` を読むので、drawing の名前空間も ODF の属性の名前空間に含める。正規のものが接頭辞を持つ属性は、接頭辞のないものも落とす（WordprocessingML の `strike`・`dstrike`・`vanish` の `val` と `fldChar` の `fldCharType`、SpreadsheetML の `sheet` の `id`、ODF の属性すべて）。落とすものがあるときだけ要素を作り直す。
 - 親子関係のおかしい要素: 開始から終了まで、中身ごと。
 
 宣言のない接頭辞の要素と属性は渡す。名前空間のない要素（既定の名前空間の宣言がないか、`xmlns=""` で取り消したもの）は、根の形式が決まるパートで、パーサーが読む名前のときだけ、扱わない名前空間の要素と同じように落とす。`run_xml_loop_with` のほか、直接ループを持つ `parse_date1904` と `is_slide_hidden` も同じ `FilteringReader` を使う。深さ（DP-XML-13）と名前空間の解決のエラーは、落とす範囲でも検出する。名前空間の解決の失敗（束縛が同時に 128 を超える、予約された接頭辞の宣言など）は、XML の構文エラーと同じ打ち切りにする（DP-XML-9）。落としたことは通知しない。
@@ -1395,7 +1397,7 @@ ODF 3パーサー共通の「trim → `highlight_match` → `results.push`」ヘ
 
 **構造の規則**（表は `xml_ns.rs::rule` が正）: Word・Excel・その他（PowerPoint、根が共通か一覧にない名前空間）の 3 組を持つ。根が ODF のパートと、根に名前空間がないパート（Office の文書ではない）には使わず、直下の文字も落とさない。
 - 表にある要素と「壁」（扱わない名前空間の要素と、ローカル名が `ext` の要素）だけをスタックに積み、要素の開始で、一番近い祖先が条件に当てはまれば落とす。表にない要素は無いものとして扱うので、知らない親の下にあるだけでは落とさない。
-- 壁を条件に持つ規則（Excel の多くの要素、`rPr`、Word の取り消し線と非表示）は、壁も含めて一番近い祖先を見る。扱わない名前空間の要素の中の行・セル・書式を、外側のものにしないため。列の非表示（`col`）と日付の基準（`workbookPr`）のように、内容を持たず指定だけで結果を変える要素もここに入る。
+- 壁を条件に持つ規則（Excel の多くの要素、`rPr`、Word の取り消し線と非表示とフィールドの区切り）は、壁も含めて一番近い祖先を見る。扱わない名前空間の要素の中の行・セル・書式を、外側のものにしないため。列の非表示（`col`）と日付の基準（`workbookPr`）のように、内容を持たず指定だけで結果を変える要素もここに入る。
 - 壁を条件に持たない規則（Word の文字・表、段落、コメント、`ext` の中に正規に現れる x14 の要素など）は、壁を飛ばして見る。壁で止めると、`<a:p><x:z><a:p/></x:z>` のように包むだけで規則をすり抜けるため。スタックの各要素が「壁でない一番近い種類」を持つので、さかのぼらず一定の時間で判定する。
 - 文字だけを持つ要素（`kind::TEXT_ONLY`。`t`・`v`・`f` など）の中では、表にない要素も、名前空間を問わず中身ごと落とす。渡すと、中の文字が外側の文字に混ざり、語が分断されるため。
 - `f` は壁を飛ばすが、一番近い祖先がセルのときだけは、壁を挟んでいれば落とす（x14 の `xm:f` は条件付き書式と入力規則の中にあり、セルの中にはない）。
@@ -1507,8 +1509,9 @@ sharedStrings が `</si>` で run を連結するのと粒度を揃えないと�
 **結論**: スライド本文、xlsx の図形、グラフのタイトル類、SmartArt、pptx のモダンコメントは、どれも `extract_dml_paragraphs` で読む。`a:br` は改行にし、空の段落は返さない。XML が途中で切れたときは、閉じていない最後の段落も、閉じた `a:t` の分まで部分結果に含める（DP-XML-9）。`a:fld`（日付・スライド番号などのフィールド）は `a:r` と同じ run として扱う。
 **壊れ方**: 以前は、スライド本文のほかは `a:t` 1 つずつを照合していた。Office は 1 つの語を複数の run に分けて書くことがあり、境目をまたぐ語が通知なしに検索から漏れた（`tests/fixtures/` の pptx の SmartArt は、文字のある 29 段落のうち 19 段落が 2 つ以上の run に分かれている）。`a:fld` は、直前の run の取り消し線を引き継いで除外され、自分の取り消し線は無視されていた。
 **連結しないもの**: グラフの `c:v` と従来形式のコメントの `p:text` は run に分かれないので、`collect_tag_texts` で読む。
-**残る限界**: (1) 「取り消し線を除く」は、グラフ、SmartArt、モダンコメントには効かない。(2) `a:p` の外にある `a:t` は読まない（DrawingML のスキーマでは現れない）。(3) スライドマスターとレイアウトは別のハンドラー（`extract_hf_placeholders`・`extract_non_hf_paragraphs`）で読み、途中で切れたときに、閉じていない段落と図形を返さない。
-**回帰テスト**: `*_join_runs_by_paragraph`・`*_joins_runs_by_paragraph`・`*_unclosed_paragraph_on_truncation`・`dml_fld_*`（`xml_util.rs`・`xlsx_xml.rs`・`pptx.rs`）、`tests/integration/office_integration.rs` の `*_words_split_into_runs_are_found`。
+**残る限界**: (1) 「取り消し線を除く」は、グラフ、SmartArt、モダンコメントには効かない。(2) `a:p` の外にある `a:t` は読まない（DrawingML のスキーマでは現れない）。
+**マスターとレイアウト**: フッター・ヘッダーとそれ以外を分けるため、別のハンドラー（`extract_hf_placeholders`・`extract_non_hf_paragraphs`）で読む。途中で切れたときに、閉じていない図形と段落を部分結果に含めるのは同じ。
+**回帰テスト**: `*_join_runs_by_paragraph`・`*_joins_runs_by_paragraph`・`*_unclosed_paragraph_on_truncation`・`footer_placeholder_keeps_unclosed_shape_on_truncation`・`dml_fld_*`（`xml_util.rs`・`xlsx_xml.rs`・`pptx.rs`）、`tests/integration/office_integration.rs` の `*_words_split_into_runs_are_found`。
 
 ### 結果テーブルの並べ替え・絞り込み
 

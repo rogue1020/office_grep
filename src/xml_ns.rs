@@ -91,7 +91,7 @@ const ODF_NAMESPACES: &[&str] = &[
     "urn:oasis:names:tc:opendocument:xmlns:presentation:1.0",
 ];
 
-/// 属性 `val` を接頭辞付きで読む名前空間（`w:val`）
+/// 属性 `val`・`fldCharType` を接頭辞付きで読む名前空間（`w:val`）
 const WML_ATTRIBUTE_NAMESPACES: &[&str] = &[
     "http://schemas.openxmlformats.org/wordprocessingml/2006/main",
     "http://purl.oclc.org/ooxml/wordprocessingml/main",
@@ -140,6 +140,7 @@ fn is_read_attribute(local_name: &str) -> bool {
             | "descr"
             | "display"
             | "family"
+            | "fldCharType"
             | "fontId"
             | "formatCode"
             | "hidden"
@@ -209,6 +210,7 @@ fn is_read_element(local_name: &str) -> bool {
             | "firstFooter"
             | "firstHeader"
             | "fld"
+            | "fldChar"
             | "font"
             | "fonts"
             | "formula"
@@ -545,6 +547,9 @@ impl<'a> Owner<'a> {
             Vocabulary::Odf(odf) => (Some(odf), Bare::AllRead),
             Vocabulary::Wordprocessing if matches!(local_name, "strike" | "dstrike" | "vanish") => {
                 (None, Bare::Named("val"))
+            }
+            Vocabulary::Wordprocessing if local_name == "fldChar" => {
+                (None, Bare::Named("fldCharType"))
             }
             Vocabulary::Spreadsheet if local_name == "sheet" => (None, Bare::Named("id")),
             _ => (None, Bare::None),
@@ -949,7 +954,8 @@ impl Scopes {
                     })
             }
             AttributeClass::Wordprocessing => {
-                key.local_name().as_ref() == "val" && self.handles(ElementClass::Only(Format::Word))
+                matches!(local_name, "val" | "fldCharType")
+                    && self.handles(ElementClass::Only(Format::Word))
             }
             AttributeClass::Relationships => key.local_name().as_ref() == "id",
             AttributeClass::Foreign => false,
@@ -1169,9 +1175,9 @@ fn rule(rules: Rules, local_name: &str) -> Option<Rule> {
         // 段落と run の入れ子はハンドラーが退避する
         (Rules::Word, "t" | "instrText" | "delText") => rule(T, T | RPR),
         (Rules::Word, "r") => rule(R, T | RPR),
-        // 壁のすぐ下の `rPr` と書式は、扱わない名前空間の要素の中の指定
+        // 壁のすぐ下の `rPr`・書式・フィールドの区切りは、扱わない名前空間の要素の中の指定
         (Rules::Word, "rPr") => rule(RPR, WALL | T),
-        (Rules::Word, "strike" | "dstrike" | "vanish") => rule(0, WALL | T),
+        (Rules::Word, "strike" | "dstrike" | "vanish" | "fldChar") => rule(0, WALL | T),
         (Rules::Word, "tbl") => rule(TBL, T | RPR | TBL | TR),
         (Rules::Word, "tr") => child_of_across_walls(TR, TBL),
         (Rules::Word, "tc") => child_of_across_walls(TC, TR),
@@ -1543,6 +1549,7 @@ mod tests {
                 ("strike", Err(FORMAT), true),
                 ("dstrike", Err(FORMAT), true),
                 ("vanish", Err(FORMAT), true),
+                ("fldChar", Err(FORMAT), true),
                 (
                     "tbl",
                     Err(&["t", "instrText", "delText", "rPr", "tbl", "tr"]),
@@ -1985,6 +1992,11 @@ mod tests {
             (r#"<w:dstrike val="1"/>"#, ""),
             (r#"<w:vanish val="1"/>"#, ""),
             (r#"<w:sz val="1"/>"#, r#"val="1""#),
+            (r#"<w:fldChar fldCharType="end"/>"#, ""),
+            (
+                r#"<w:fldChar w:fldCharType="end"/>"#,
+                r#"w:fldCharType="end""#,
+            ),
             (r#"<s:strike val="0"/>"#, r#"val="0""#),
             (r#"<s:sheet id="a" sheetId="1"/>"#, r#"sheetId="1""#),
             (r#"<s:c t="s" r="A1"/>"#, r#"t="s" r="A1""#),

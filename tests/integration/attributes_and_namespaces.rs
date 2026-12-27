@@ -2146,3 +2146,32 @@ fn pptx_fld_of_other_namespace_is_not_treated_as_run() {
         );
     }
 }
+
+/// 別の名前空間の `fldChar` や属性で、フィールドコードの途中を区切らせない
+#[test]
+fn docx_field_code_is_not_split_by_other_namespaces() {
+    let field = |inner: &str, attribute: &str| {
+        format!(
+            r#"<w:p><w:r><w:fldChar w:fldCharType="begin"{attribute}/></w:r><w:r><w:instrText>XE "K</w:instrText></w:r>{inner}<w:r><w:instrText>EY"</w:instrText></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p>"#
+        )
+    };
+    let cases = [
+        field("", ""),
+        field(r#"<x:fldChar w:fldCharType="end"/>"#, ""),
+        field(r#"<a:fldChar w:fldCharType="end"/>"#, ""),
+        field(r#"<x:z><w:fldChar w:fldCharType="end"/></x:z>"#, ""),
+        field("", r#" x:fldCharType="end""#),
+    ];
+    for body in cases {
+        // 同じ属性が 2 つあるとき、扱わない名前空間のものが先でも結果は同じ
+        let swapped = body.replace(
+            r#"w:fldCharType="begin" x:fldCharType="end""#,
+            r#"x:fldCharType="end" w:fldCharType="begin""#,
+        );
+        for body in [&body, &swapped] {
+            let parts = with_root_attrs(docx(body), &format!(r#"xmlns:x="urn:x" xmlns:a="{DML}""#));
+            let hits = search("docx", &parts, "KEY", &plain());
+            assert_eq!(hits.len(), 1, "{body}: {hits:?}");
+        }
+    }
+}

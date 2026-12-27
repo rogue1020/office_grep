@@ -45,7 +45,7 @@
 - xlsx の図形、グラフのタイトル、SmartArt、pptx のコメントは、段落ごとに照合する。取り消し線スキップは、グラフ、SmartArt、pptx のコメントには効かない（仕組みと限界: `ARCHITECTURE.md` DP-XML-16）。
 - xlsx の H&F は書式コードを除き、左・中央・右の区画ごとに照合する（仕組みと未検証の限界: `ARCHITECTURE.md` DP-XLSX-5）。
 - xlsx の数式・条件付き書式・名前付き範囲・入力規則検索は `include_formulas` オプションが ON のときのみ有効。`.xls` は非対応（calamine の制約）。条件付き書式・入力規則の場所列は `sqref` 形式（例: `A1:A10`）で表示される。
-- docx のフィールドコード検索は HYPERLINK/XE のみ対象（TOC/PAGEREF/SEQ/REF 等は対象外）。詳細: `ARCHITECTURE.md`「DOCX（docx.rs）」。
+- docx のフィールドコード検索は HYPERLINK/XE のみ対象（TOC/PAGEREF/SEQ/REF 等と、`w:fldSimple` の形で書かれたものは対象外）。詳細: `ARCHITECTURE.md`「DOCX（docx.rs）」。
 - pptx のコメント検索（レガシー/モダン2形式）は実 Office ファイルでのパート名検証が未実施（理由: `docs/KNOWN_LIMITATIONS.md`）。
 - `.xlsb`（Excel バイナリブック）は中身が BIFF12 バイナリのため非対応（理由: `docs/KNOWN_LIMITATIONS.md`）。
 - xlsx のスライサー名・odt の隠しセクション/隠し段落/隠しテキストフィールド・図形代替テキスト（xlsx/docx/pptx 共通）は実 Office/LibreOffice ファイルでの検証が未実施（理由・詳細: `docs/KNOWN_LIMITATIONS.md`）。xlsx のテーブル名・pptx のセクション名・docx の `word/glossary/` は実ファイル検証済み（詳細: `docs/KNOWN_LIMITATIONS.md`）。
