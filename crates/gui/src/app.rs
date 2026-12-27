@@ -1,14 +1,15 @@
 use egui::Ui;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use office_grep::app_logic::{
     FilterOrderKey, GroupOrder, ResultColumn, ResultRow, SortOrderKey, build_criteria,
     bundle_grouped_rows, cancel_message, compute_folder_order, compute_sorted_order,
     drilldown_files, filter_sorted_order,
 };
-use office_grep::result::MatchResult;
-use office_grep::search_controller::SearchController;
+use office_grep::result::SharedResults;
+use office_grep::search_controller::{SearchController, SearchSummary};
 
 /// 起動時のウィンドウ内寸（`main.rs` の `with_inner_size` に渡す）。
 ///
@@ -153,7 +154,10 @@ pub(crate) type CsvSender = egui_inbox::UiInboxSender<CsvResult>;
 
 /// 「結果を保存」で書き出す値。保存ダイアログを別スレッドで開く前に複製する。
 struct SaveData {
-    results: Vec<MatchResult>,
+    /// 開いた時点の結果（中身は共有し、複製しない）
+    results: SharedResults,
+    /// 保存する行の `results` での番号（保存する順）
+    rows: Vec<usize>,
     skipped: Vec<(String, String)>,
     /// 結果を出した検索のフォルダと条件（フォーム欄の今の値ではない）
     search_folder: PathBuf,
@@ -180,7 +184,7 @@ impl SaveData {
         }
         if let Err(e) = save_results(
             &targets,
-            &self.results,
+            self.rows.iter().map(|&i| &self.results[i]),
             &self.skipped,
             &self.search_folder,
             &self.criteria,
@@ -189,11 +193,11 @@ impl SaveData {
         }
         let path = targets.results_csv.display();
         let msg = if self.skipped.is_empty() {
-            format!("保存完了 — {}件\n保存先: {}", self.results.len(), path)
+            format!("保存完了 — {}件\n保存先: {}", self.rows.len(), path)
         } else {
             format!(
                 "保存完了 — 結果 {}件、スキップ {}件\n保存先: {}",
-                self.results.len(),
+                self.rows.len(),
                 self.skipped.len(),
                 path
             )
@@ -410,6 +414,12 @@ pub struct AppState {
     /// 更新は `refresh_view_order` の中でだけ行う（Task 5 の panic 修正と同じ原則）。
     pub(crate) cached_rows: Vec<ResultRow>,
 
+    // ─── 集計・詳細ペインのキャッシュ（ランタイムのみ。新しい検索で消す）───
+    /// 集計と、作った時点の（結果の件数, スキップの件数）。
+    pub(crate) cached_summary: Option<((usize, usize), Arc<SearchSummary>)>,
+    /// 詳細ペインの全文（選択行の番号ごと）。
+    pub(crate) cached_full_text: Option<crate::detail_pane::FullTextCache>,
+
     // ─── 行選択・折りたたみ（ランタイムのみ）───
     /// 折りたたんだグループの `file_path`。新しい検索でクリアする。
     pub(crate) collapsed: HashSet<String>,
@@ -479,6 +489,8 @@ impl Default for AppState {
             cached_folder_filtered: Vec::new(),
             cached_group_key: None,
             cached_rows: Vec::new(),
+            cached_summary: None,
+            cached_full_text: None,
             collapsed: HashSet::new(),
             collapsed_rev: 0,
             selected: None,
@@ -804,6 +816,8 @@ impl AppState {
         self.cached_folder_filtered = Vec::new();
         self.cached_group_key = None;
         self.cached_rows = Vec::new();
+        self.cached_summary = None;
+        self.cached_full_text = None;
         self.collapsed.clear();
         self.collapsed_rev += 1;
         self.selected = None;
@@ -946,13 +960,23 @@ impl AppState {
         }
     }
 
+    /// 結果の集計。結果かスキップの件数が変わったときだけ計算し直す。
+    pub(crate) fn summary(&mut self) -> Arc<SearchSummary> {
+        let key = (self.search.results.len(), self.search.skipped_files.len());
+        if let Some((cached_key, summary)) = &self.cached_summary
+            && *cached_key == key
+        {
+            return summary.clone();
+        }
+        let summary = Arc::new(self.search.summary());
+        self.cached_summary = Some((key, summary.clone()));
+        summary
+    }
+
     fn save_data(&self) -> SaveData {
         SaveData {
-            results: self
-                .cached_filtered_indices
-                .iter()
-                .map(|&i| self.search.results[i].clone())
-                .collect(),
+            results: self.search.results.clone(),
+            rows: self.cached_filtered_indices.clone(),
             skipped: self.search.skipped_files.clone(),
             search_folder: self.search.search_folder().to_path_buf(),
             criteria: self.searched_form.clone(),
@@ -2767,7 +2791,8 @@ mod tests {
                 full_value: "hit".to_owned(),
                 matched_terms: Vec::new(),
             })
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
 
         let mut harness = app_harness(min_window(), state);
         harness.run_steps(3);
@@ -2992,7 +3017,8 @@ mod tests {
         state.search.results = vec![
             make_result("b.xlsx", "Sheet1", "A1"),
             make_result("a.xlsx", "Sheet1", "A2"),
-        ];
+        ]
+        .into();
 
         state.refresh_view_order();
 
@@ -3016,7 +3042,8 @@ mod tests {
         state.search.results = vec![
             make_result("report.xlsx", "Sheet1", "A1"),
             make_result("notes.docx", "Sheet1", "A2"),
-        ];
+        ]
+        .into();
         state.result_filename_filter = "report".to_string();
 
         state.refresh_view_order();
@@ -3408,7 +3435,7 @@ b: 0 件"
     fn min_window_grouped_view_keeps_the_count_visible_with_long_matches() {
         let mut state = crate::test_support::state_with_hits(&[("f1.docx", 20)]);
         let long = "あ".repeat(500);
-        for r in &mut state.search.results {
+        for r in state.search.results.iter_mut() {
             r.highlighted = format!("{}{long}", r.highlighted);
             r.full_value = r.highlighted.clone();
         }
@@ -3436,7 +3463,7 @@ b: 0 件"
     fn min_window_grouped_view_keeps_the_count_visible_when_scrolled_right() {
         let mut state = crate::test_support::state_with_hits(&[("f1.docx", 20)]);
         let long = "あ".repeat(500);
-        for r in &mut state.search.results {
+        for r in state.search.results.iter_mut() {
             r.highlighted = format!("{}{long}", r.highlighted);
             r.full_value = r.highlighted.clone();
         }
@@ -3899,6 +3926,89 @@ b: 0 件"
             state.to_session().search_pattern,
             "別の語",
             "画面の条件は変えない"
+        );
+    }
+
+    #[test]
+    fn save_data_shares_the_results_instead_of_copying_them() {
+        let mut state = crate::test_support::state_with_hits(&[("a.docx", 2)]);
+        state.refresh_view_order();
+
+        let data = state.save_data();
+
+        assert!(data.results.ptr_eq(&state.search.results));
+        assert_eq!(data.rows, [0, 1]);
+    }
+
+    /// 保存ダイアログを開いたまま次の検索を始めても、開いた時点の結果（絞り込み後）を保存する。
+    #[test]
+    fn save_data_keeps_the_results_of_when_it_was_taken_after_a_new_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::test_support::state_with_hits(&[("a.docx", 2), ("b.docx", 1)]);
+        state.result_filename_filter = "a.docx".into();
+        state.refresh_view_order();
+        let data = state.save_data();
+
+        state.form.folder_path = dir.path().to_string_lossy().into_owned();
+        state.form.search_pattern = "語".into();
+        assert!(state.start_search());
+        state.search.results = vec![one_result()].into();
+
+        let notice = data.save(&dir.path().join("x.csv"), |_| panic!("確認する対象は無い"));
+
+        assert!(
+            matches!(&notice, Some(CsvResult::CsvSuccess(m)) if m.starts_with("保存完了 — 2件")),
+            "{notice:?}"
+        );
+        let csv = std::fs::read_to_string(dir.path().join("x.csv")).unwrap();
+        assert!(csv.contains("本文 1") && csv.contains("本文 2"), "{csv}");
+        assert!(
+            !csv.contains("本文 3") && !csv.contains("新しい結果"),
+            "{csv}"
+        );
+    }
+
+    fn one_result() -> office_grep::result::MatchResult {
+        let state = crate::test_support::state_with_hits(&[("c.docx", 1)]);
+        let mut r = state.search.results[0].clone();
+        r.full_value = "新しい結果".into();
+        r
+    }
+
+    /// 件数が変わらないフレームでは集計し直さず、件数かスキップの件数が変わると更新する。
+    #[test]
+    fn summary_is_recomputed_only_when_counts_change() {
+        let state = crate::test_support::state_with_hits(&[("a.docx", 2)]);
+        let mut h = crate::test_support::app_harness(crate::test_support::default_window(), state);
+        h.run();
+        let first = h.state().cached_summary.as_ref().unwrap().1.clone();
+        assert_eq!(first.total_hits, 2);
+
+        // 件数を変えずに中身を変える。集計し直していれば「2 ファイル」になる
+        h.state_mut().search.results[1].file_path = "C:/tmp/other.docx".into();
+        h.run();
+        h.run();
+        let second = h.state().cached_summary.as_ref().unwrap().1.clone();
+        assert!(Arc::ptr_eq(&first, &second), "描画のたびに集計しない");
+        assert!(h.query_by_label("1 ファイル").is_some());
+
+        let added = h.state().search.results[0].clone();
+        h.state_mut().search.results.push(added);
+        h.run();
+        assert!(h.query_by_label("3 件").is_some());
+        assert_eq!(
+            h.state().cached_summary.as_ref().unwrap().1.matched_files,
+            2
+        );
+
+        h.state_mut()
+            .search
+            .skipped_files
+            .push(("x.docx".into(), "理由".into()));
+        h.run();
+        assert_eq!(
+            h.state().cached_summary.as_ref().unwrap().1.skipped_files,
+            1
         );
     }
 

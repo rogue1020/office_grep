@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::session::FormState;
 
@@ -97,6 +98,38 @@ pub struct MatchResult {
     pub matched_terms: Vec<String>,
 }
 
+/// 検索結果の一覧。複製しても中身は共有し、書き換えるときに必要なら中身を複製する。
+/// 「結果を保存」が全件を複製せずに、開いた時点の結果を持ち続けるために使う。
+#[derive(Clone, Debug, Default)]
+pub struct SharedResults(Arc<Vec<MatchResult>>);
+
+impl SharedResults {
+    /// 中身を共有している（複製していない）か。
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::ops::Deref for SharedResults {
+    type Target = Vec<MatchResult>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for SharedResults {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl From<Vec<MatchResult>> for SharedResults {
+    fn from(results: Vec<MatchResult>) -> Self {
+        Self(Arc::new(results))
+    }
+}
+
 impl MatchResult {
     /// 「ヒットした語」列の表示・ソート・CSV 用の連結文字列（`"; "` 区切り、入力順）。
     pub fn matched_terms_label(&self) -> String {
@@ -119,7 +152,10 @@ fn sanitize_csv(s: &str) -> String {
 }
 
 /// 検索結果を CSV に保存する（UTF-8 BOM 付き、8列純粋CSV）
-fn write_results_csv(path: &Path, results: &[MatchResult]) -> std::io::Result<()> {
+fn write_results_csv<'a>(
+    path: &Path,
+    results: impl IntoIterator<Item = &'a MatchResult>,
+) -> std::io::Result<()> {
     use std::io::Write;
     let mut file = std::fs::File::create(path)?;
     file.write_all(b"\xEF\xBB\xBF")?;
@@ -296,9 +332,9 @@ pub fn overwrite_message(
 /// スキップ一覧か条件 JSON が、リンクかリンクかどうかを確認できないなら、何も書かずに失敗にする。
 /// 条件が大きすぎて保存できないときも同じ（新しい CSV と古い条件が組になって残らないように）。
 /// `search_folder` は結果を出した検索のフォルダ。
-pub fn save_results(
+pub fn save_results<'a>(
     targets: &SaveTargets,
-    results: &[MatchResult],
+    results: impl IntoIterator<Item = &'a MatchResult>,
     skipped: &[(String, String)],
     search_folder: &Path,
     criteria: &FormState,
@@ -320,6 +356,17 @@ pub fn save_results(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_results_are_copied_only_when_changed() {
+        let mut original = SharedResults::from(vec![result_with_terms(&["a"])]);
+        let copy = original.clone();
+        assert!(copy.ptr_eq(&original));
+
+        original.push(result_with_terms(&["b"]));
+        assert!(!copy.ptr_eq(&original));
+        assert_eq!((copy.len(), original.len()), (1, 2));
+    }
 
     fn result_with_terms(terms: &[&str]) -> MatchResult {
         MatchResult {

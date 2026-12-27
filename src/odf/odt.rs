@@ -111,6 +111,7 @@ struct OdtXmlHandler<'a> {
     // 取り消し線
     strike: StrikeStack,
 
+    /// 開いているセクションごとの「自分か外側のどれかが非表示か」
     hidden_section_stack: Vec<bool>,
     hidden_para_suppressed: bool,
     hidden_text_skip_depth: u32,
@@ -164,7 +165,7 @@ impl<'a> OdtXmlHandler<'a> {
     /// 現在、非表示セクション（`text:display="none"`）の内側にいるかどうかを判定する。
     /// `exclude_hidden=false` のときは常に false（セクションの非表示指定を無視する）。
     fn in_hidden_section(&self) -> bool {
-        self.criteria.exclude_hidden && self.hidden_section_stack.iter().any(|&h| h)
+        self.criteria.exclude_hidden && self.hidden_section_stack.last() == Some(&true)
     }
 
     /// `<text:hidden-paragraph>` フィールド（Start/Empty いずれも）を処理する。
@@ -207,8 +208,9 @@ impl XmlParseHandler for OdtXmlHandler<'_> {
                     .flatten()
                     .find(|a| a.key.local_name().as_ref() == "display")
                     .map(|a| attr_str(&a.value));
+                let outer_hidden = self.hidden_section_stack.last() == Some(&true);
                 self.hidden_section_stack
-                    .push(display.as_deref() == Some("none"));
+                    .push(outer_hidden || display.as_deref() == Some("none"));
             }
             // --- テーブル境界 ---
             "table" if self.annotation_depth == 0 && self.note_body_depth == 0 => {
@@ -718,6 +720,38 @@ mod tests {
             1,
             "非表示セクション外のテキストは影響を受けない"
         );
+    }
+
+    #[test]
+    fn odt_hidden_state_is_restored_as_nested_sections_close() {
+        let xml = r#"<?xml version="1.0"?>
+<office:document-content
+  xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+  xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+  <office:body>
+    <office:text>
+      <text:section text:name="Outer" text:display="none">
+        <text:section text:name="Inner">
+          <text:p>WordInShownInsideHidden</text:p>
+        </text:section>
+        <text:p>WordAfterInner</text:p>
+      </text:section>
+      <text:p>WordAfterOuter</text:p>
+      <text:section text:name="Shown">
+        <text:section text:name="Gone" text:display="none">
+          <text:p>WordInHiddenInsideShown</text:p>
+        </text:section>
+        <text:p>WordAfterGone</text:p>
+      </text:section>
+    </office:text>
+  </office:body>
+</office:document-content>"#;
+        let mut criteria = make_criteria();
+        criteria.exclude_hidden = true;
+        let pattern = build_pattern("Word", false, false, false).unwrap();
+        let results = parse_odt_xml(xml, &criteria, &pattern, &Default::default()).unwrap();
+        let found: Vec<&str> = results.iter().map(|r| r.full_value.as_str()).collect();
+        assert_eq!(found, ["WordAfterOuter", "WordAfterGone"]);
     }
 
     // ─── 隠し段落（text:hidden-paragraph / text:is-hidden）──

@@ -3,6 +3,7 @@
 //! 出すかどうかは `draw_app` が `DETAIL_PANE_MIN_WINDOW_WIDTH` で決める。ここは中身だけを描く。
 
 use std::path::Path;
+use std::sync::Arc;
 
 use egui::text::LayoutJob;
 use egui::{Label, RichText, Ui};
@@ -30,6 +31,28 @@ pub(crate) const DETAIL_OPEN_FOLDER: &str = "フォルダを開く";
 pub(crate) const DETAIL_COPY_LOCATION: &str = "場所をコピー";
 /// 全文の見出し。
 pub(crate) const DETAIL_FULL_TEXT_HEADING: &str = "全文";
+/// 全文として表示する先頭の文字数（CSV の「完全な値」は切らない）。
+const FULL_TEXT_MAX_CHARS: usize = 20_000;
+/// 全文を切ったときの注記。
+const DETAIL_FULL_TEXT_CUT_NOTE: &str = "長いため、先頭の 20,000 文字だけを表示しています";
+
+/// 詳細ペインの全文。印付けは全文の長さに比例するので、選択行ごとに 1 回だけ作る。
+pub(crate) struct FullTextCache {
+    /// 選択行（`results` のインデックス）
+    index: usize,
+    /// 表示する長さに切り、印を付けた全文
+    pub(crate) text: Arc<str>,
+    /// 切ったか
+    cut: bool,
+}
+
+/// 表示する長さに切った全文と、切ったかどうか。
+fn cut_full_text(full_value: &str) -> (&str, bool) {
+    match full_value.char_indices().nth(FULL_TEXT_MAX_CHARS) {
+        Some((end, _)) => (&full_value[..end], true),
+        None => (full_value, false),
+    }
+}
 
 /// 折り返す文字列の Label。長い連続文字列（パスなど）も折り返す（`break_anywhere`。外しても egui は折るが、挙動を明示しておく）。
 fn wrapped(ui: &mut Ui, mut job: LayoutJob) -> egui::Response {
@@ -48,11 +71,10 @@ fn plain_job(ui: &Ui, text: &str, color: egui::Color32) -> LayoutJob {
 
 pub(crate) fn show(ui: &mut Ui, state: &mut AppState) {
     // 選択が絞り込みや折りたたみで見えなくなっても、`selected` は保持される。そのまま表示する。
-    let selected = state
-        .selected
-        .and_then(|i| state.search.results.get(i))
-        .cloned();
-    let Some(r) = selected else {
+    // 参照の複製だけ（`state` をボタンに可変で渡しながら、結果を複製せずに読む）
+    let results = state.search.results.clone();
+    let selected = state.selected.and_then(|i| Some((i, results.get(i)?)));
+    let Some((index, r)) = selected else {
         ui.add_space(8.0);
         ui.label(RichText::new(DETAIL_EMPTY_HINT).weak());
         return;
@@ -63,7 +85,21 @@ pub(crate) fn show(ui: &mut Ui, state: &mut AppState) {
         .parent()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let full_text = full_text_source(&state.search, &r);
+    if state
+        .cached_full_text
+        .as_ref()
+        .is_none_or(|c| c.index != index)
+    {
+        state.cached_full_text = Some(FullTextCache {
+            index,
+            text: full_text_source(&state.search, r).into(),
+            cut: cut_full_text(&r.full_value).1,
+        });
+    }
+    let (full_text, cut) = match &state.cached_full_text {
+        Some(c) => (c.text.clone(), c.cut),
+        None => return,
+    };
 
     ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
@@ -85,7 +121,7 @@ pub(crate) fn show(ui: &mut Ui, state: &mut AppState) {
         .show_separator_line(false)
         .show(ui, |ui| {
             ui.add_space(4.0);
-            buttons(ui, state, &r);
+            buttons(ui, state, r);
         });
     egui::ScrollArea::vertical()
         .id_salt("detail_pane_scroll")
@@ -97,9 +133,9 @@ pub(crate) fn show(ui: &mut Ui, state: &mut AppState) {
                 let color = ui.visuals().weak_text_color();
                 wrapped(ui, plain_job(ui, &folder, color));
             }
-            location_row(ui, &r);
+            location_row(ui, r);
             ui.add_space(4.0);
-            hit_text(ui, &r, &full_text);
+            hit_text(ui, r, &full_text, cut);
         });
 }
 
@@ -117,19 +153,20 @@ fn location_row(ui: &mut Ui, r: &MatchResult) {
     });
 }
 
-/// 全文の描画に使う文字列。検索時のパターンで一致に印（`\x01…\x02`）を付けたもの。
+/// 全文の描画に使う文字列。表示する長さに切り、検索時のパターンで一致に印（`\x01…\x02`）を付けたもの。
 /// パターンが無いときは全文そのまま（DP-UI-7）。
 fn full_text_source(
     search: &office_grep::search_controller::SearchController,
     r: &MatchResult,
 ) -> String {
+    let (text, _) = cut_full_text(&r.full_value);
     search
-        .full_text_markup(r)
-        .unwrap_or_else(|| r.full_value.clone())
+        .full_text_markup(r, text)
+        .unwrap_or_else(|| text.to_owned())
 }
 
 /// 該当箇所（D15）: 上段にハイライト付きの抜粋、下段に全文（`full_text_source` の印でハイライト）。
-fn hit_text(ui: &mut Ui, r: &MatchResult, full_text: &str) {
+fn hit_text(ui: &mut Ui, r: &MatchResult, full_text: &str, cut: bool) {
     let mut job = build_highlight_job(&r.highlighted, ui.visuals());
     job.wrap.break_anywhere = true;
     egui::Frame::NONE
@@ -142,6 +179,9 @@ fn hit_text(ui: &mut Ui, r: &MatchResult, full_text: &str) {
         });
     ui.add_space(6.0);
     ui.label(RichText::new(DETAIL_FULL_TEXT_HEADING).small().weak());
+    if cut {
+        ui.label(RichText::new(DETAIL_FULL_TEXT_CUT_NOTE).small().weak());
+    }
     wrapped(ui, build_highlight_job(full_text, ui.visuals()));
 }
 
@@ -362,6 +402,63 @@ mod tests {
             full_text_source(&state.search, &state.search.results[0]),
             "前\x01語\x02後 \x01語\x02"
         );
+    }
+
+    #[test]
+    fn full_text_is_cut_with_a_note_only_above_the_limit() {
+        for (len, cut) in [(20_000, false), (20_001, true)] {
+            let mut state = state_with_hits(&[("a.docx", 1)]);
+            // 上限をまたぐ位置にも一致を置き、印付けも切った後の文字列だけにかかることを見る
+            state.search.results[0].full_value = format!("{}語", "あ".repeat(len - 1));
+            state
+                .search
+                .set_highlight_for_test(&office_grep::criteria::SearchCriteria {
+                    search_pattern: "語".into(),
+                    ..Default::default()
+                });
+            state.selected = Some(0);
+            let mut h = app_harness(default_window(), state);
+            h.run();
+            assert_eq!(
+                h.query_by_label(DETAIL_FULL_TEXT_CUT_NOTE).is_some(),
+                cut,
+                "{len} 文字"
+            );
+            let text = &h.state().cached_full_text.as_ref().unwrap().text;
+            assert_eq!(text.chars().filter(|&c| c > '\x02').count(), 20_000);
+            assert_eq!(text.contains('\x01'), !cut, "{len} 文字");
+        }
+    }
+
+    #[test]
+    fn full_text_is_marked_once_per_selected_row_and_cleared_by_a_new_search() {
+        let mut state = state_with_hits(&[("a.docx", 2)]);
+        state.selected = Some(0);
+        let mut h = app_harness(default_window(), state);
+        h.run();
+        let cached = |h: &egui_kittest::Harness<'static, AppState>| {
+            let c = h.state().cached_full_text.as_ref().unwrap();
+            (c.index, c.text.clone())
+        };
+        let first = cached(&h);
+        h.step();
+        h.step();
+        assert!(
+            Arc::ptr_eq(&first.1, &cached(&h).1),
+            "描画のたびに作り直さない"
+        );
+
+        h.state_mut().selected = Some(1);
+        h.run();
+        let second = cached(&h);
+        assert_eq!((second.0, &*second.1), (1, "本文 2"));
+
+        let dir = tempfile::tempdir().unwrap();
+        h.state_mut().form.folder_path = dir.path().to_string_lossy().into_owned();
+        h.state_mut().form.search_pattern = "語".into();
+        assert!(h.state_mut().start_search());
+        assert!(h.state().cached_full_text.is_none());
+        assert!(h.state().cached_summary.is_none());
     }
 
     #[test]

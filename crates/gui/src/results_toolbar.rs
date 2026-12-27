@@ -190,7 +190,7 @@ fn running_row(ui: &mut Ui, state: &mut AppState) {
 fn done_row(ui: &mut Ui, state: &mut AppState) {
     let sp = ui.spacing().item_spacing.x;
     let hyperlink = ui.visuals().hyperlink_color;
-    let summary = state.search.summary();
+    let summary = state.summary();
     let has_results = !state.search.results.is_empty();
     let filtering = !state.result_filename_filter.is_empty();
     let drill_n = state.drilldown_files.len();

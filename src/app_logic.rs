@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 
+use rayon::prelude::*;
+
 use crate::criteria::SearchCriteria;
 use crate::result::{ItemType, MatchResult};
 use crate::session::FormState;
@@ -441,9 +443,10 @@ pub fn compute_sorted_order(results: &[MatchResult], key: &SortOrderKey) -> Vec<
     match key.sort_column {
         Some(col) => {
             let mut keyed: Vec<(Vec<String>, usize)> = (0..results.len())
+                .into_par_iter()
                 .map(|i| (sort_keys(&results[i], col), i))
                 .collect();
-            keyed.sort_unstable_by(|a, b| compare_keyed(results, a, b, key.ascending));
+            keyed.par_sort_unstable_by(|a, b| compare_keyed(results, a, b, key.ascending));
             keyed.into_iter().map(|(_, i)| i).collect()
         }
         // 未ソート時・検索中は到着順のまま
@@ -1002,10 +1005,12 @@ pub fn folder_sort_runs() -> usize {
 /// `indices` を Folder・昇順に並べ替える。ファイル別表示のソートはすべてここを通る。
 fn sort_by_folder(results: &[MatchResult], indices: impl Iterator<Item = usize>) -> Vec<usize> {
     FOLDER_SORT_RUNS.with(|c| c.set(c.get() + 1));
+    let indices: Vec<usize> = indices.collect();
     let mut keyed: Vec<(Vec<String>, usize)> = indices
+        .into_par_iter()
         .map(|i| (sort_keys(&results[i], ResultColumn::Folder), i))
         .collect();
-    keyed.sort_unstable_by(|a, b| compare_keyed(results, a, b, true));
+    keyed.par_sort_unstable_by(|a, b| compare_keyed(results, a, b, true));
     keyed.into_iter().map(|(_, i)| i).collect()
 }
 

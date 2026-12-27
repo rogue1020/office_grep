@@ -517,6 +517,11 @@ fn back(s: &str, pos: usize, n: usize) -> usize {
     }
 }
 
+/// 抜粋の前後の文脈を、元テキストで数えたときの上限（`context` の何倍か）。
+/// 文脈は正規化後の文字で数えるので、結合文字の長い連続が 1 まとまりになると、抜粋が全文に
+/// 近い長さになる。分解したハングル（3 文字で 1 文字）などの通常の本文では上限に達しない。
+const CONTEXT_ORIG_FACTOR: usize = 4;
+
 /// `highlight_match` と同じ処理に加え、元テキスト内のマッチ位置を返す。
 ///
 /// `from_char` 以降を検索対象とすることで、同一テキスト内の複数マッチを順に取得できる。
@@ -559,6 +564,10 @@ pub fn highlight_match_from(
     let orig_ctx_start = locator.start(ctx_start);
     let orig_start = locator.start(m.start());
     let orig_end = locator.end(m.end());
+    // 元テキスト側の上限。前は最初の一致から、後ろは 2 つ目以降の一致を含む範囲全体で数える
+    let orig_limit = context * CONTEXT_ORIG_FACTOR;
+    let orig_ctx_start = orig_ctx_start.max(back(text, orig_start, orig_limit));
+    let orig_end_limit = forward(text, orig_end, orig_limit);
 
     let mut result = String::new();
     let push_mark = |result: &mut String, from: usize, to: usize| {
@@ -597,11 +606,14 @@ pub fn highlight_match_from(
         if end <= start {
             continue;
         }
+        if end > orig_end_limit {
+            break;
+        }
         result.push_str(&text[cursor..start]);
         push_mark(&mut result, start, end);
         cursor = end;
     }
-    let orig_ctx_end = locator.end(ctx_end).max(cursor);
+    let orig_ctx_end = locator.end(ctx_end).min(orig_end_limit).max(cursor);
     result.push_str(&text[cursor..orig_ctx_end]);
     if orig_ctx_end < text.len() {
         result.push_str("...");
@@ -618,6 +630,48 @@ pub fn highlight_match_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn later_match_extending_past_the_original_text_limit_is_not_marked() {
+        let re = Regex::new("X").unwrap();
+        let over_limit = MATCH_CONTEXT_CHARS * CONTEXT_ORIG_FACTOR + 40;
+        let text = format!("X X{}", "\u{301}".repeat(over_limit));
+
+        let highlighted = highlight_match(&text, &re, true, MATCH_CONTEXT_CHARS).unwrap();
+
+        assert_eq!(highlighted.matches('\x01').count(), 1, "{highlighted:?}");
+    }
+
+    #[test]
+    fn excerpt_is_bounded_when_combining_marks_form_a_long_cluster() {
+        let re = Regex::new("NEEDLE").unwrap();
+        let marks = "\u{344}".repeat(100_000);
+        let limit = MATCH_CONTEXT_CHARS * CONTEXT_ORIG_FACTOR;
+        // 前後の上限 + 一致 + 印 2 文字 + 省略記号 2 つ
+        let max = 2 * limit + "NEEDLE".len() + 2 + 6;
+        for (case, text) in [
+            ("一致の前", format!("x{marks}NEEDLE")),
+            ("一致の後ろ", format!("NEEDLEx{marks}")),
+            ("2 つの一致の間", format!("NEEDLEx{marks}NEEDLE")),
+        ] {
+            let h = highlight_match(&text, &re, true, MATCH_CONTEXT_CHARS).unwrap();
+            let len = h.chars().count();
+            assert!(len <= max, "{case}: {len} > {max}");
+            assert!(h.contains("\x01NEEDLE\x02"), "{case}");
+            assert!(h.contains("..."), "{case}: 切ったことを示す");
+        }
+    }
+
+    #[test]
+    fn excerpt_context_of_decomposed_hangul_is_not_cut() {
+        let re = Regex::new("NEEDLE").unwrap();
+        // 「각」を字母に分解した形（元は 3 文字、正規化後は 1 文字）
+        let syllable = "\u{1100}\u{1161}\u{11A8}";
+        let text = format!("{0}NEEDLE{0}", syllable.repeat(50));
+        let h = highlight_match(&text, &re, true, MATCH_CONTEXT_CHARS).unwrap();
+        let context = syllable.repeat(MATCH_CONTEXT_CHARS);
+        assert_eq!(h, format!("...{context}\x01NEEDLE\x02{context}..."));
+    }
 
     /// まとまりごとの正規化をつないだ文字列と、正規化後の文字ごとの元の位置（char）。
     /// 本番のコードはこの表を作らない（`Locator`）。区切り方を確かめるために組み立てる。

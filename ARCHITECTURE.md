@@ -261,6 +261,8 @@ UI フォーム入力・表示制御・ファイル保存通知のみを保持�
 | `cached_filter_key` | `Option<FilterOrderKey>` | 第2段（絞り込み）のキャッシュキー。`SortOrderKey` を構造として含む |
 | `cached_filtered_indices` | `Vec<usize>` | キャッシュ済みフィルタ済みインデックス列。キーが変化したフレームのみ再計算 |
 | `cached_drilldown_files` | `Vec<PathBuf>` | フィルタ変化時のみ再計算するドリルダウン対象ファイルセット。ランタイムのみ・セッション保存なし |
+| `cached_summary` | `Option<((usize, usize), Arc<SearchSummary>)>` | 結果ツールバーの集計と、計算した時点の（結果の件数, スキップの件数）。件数が変わったときだけ計算し直す（DP-UI-15）。ランタイムのみ |
+| `cached_full_text` | `Option<FullTextCache>` | 詳細ペインに出す全文（印を付け、長さを切ったもの）。選択行が変わるか、新しい検索を始めるまで使い回す（DP-UI-15）。ランタイムのみ |
 | `cached_group_key` / `cached_rows` | `Option<GroupCacheKey>` / `Vec<ResultRow>` | 第3段: ファイル別表示の行（見出し行とヒット行）とそのキャッシュキー。ファイル別で描くときだけ計算し、一覧では空に戻す（DP-SORT-10）。ランタイムのみ |
 
 条件チップの開閉状態を表すフィールドは無い。「詳細設定」を折りたたみで開閉する仕組み
@@ -272,7 +274,7 @@ egui に非依存の検索ライフサイクル管理層。単体テスト可能
 
 | フィールド/メソッド | 意味 |
 |-------------------|------|
-| `results` | 表示中の検索結果（絞り込み前） |
+| `results` | 表示中の検索結果（絞り込み前）。型は `SharedResults`（`result.rs`。`Arc<Vec<MatchResult>>` を包み、共有中に変更したときだけ複製する）。「結果を保存」が複製せずに参照を持つため（DP-UI-15） |
 | `is_running()` | バックグラウンド検索実行中かどうか |
 | `start(criteria)` | バックグラウンド検索を開始（新 cancel_flag 生成・チャネル作成・スレッド起動） |
 | `cancel()` | cancel_flag を true に + is_searching = false（status_message は AppState 側でセット） |
@@ -282,9 +284,9 @@ egui に非依存の検索ライフサイクル管理層。単体テスト可能
 | `current_file` | 処理中ファイルの生パス（shorten_path は UI 側で呼ぶ） |
 | `skipped_files` / `not_target_files` | エラー・対象外ファイル一覧 |
 | `status_message` | 現在のステータス文字列（エラー・完了メッセージ含む） |
-| `summary()` | 結果ツールバー用の集計（`SearchSummary`: 総ヒット・ファイル数・形式別内訳・スキップ数・`term_hits`）。`results` から毎回導出する |
+| `summary()` | 結果ツールバー用の集計（`SearchSummary`: 総ヒット・ファイル数・形式別内訳・スキップ数・`term_hits`）。`results` を全件走査するので、GUI は件数が変わったときだけ呼び、結果を使い回す（DP-UI-15） |
 | `term_hits`（`SearchSummary`） | 検索パターンが `;` 区切りで 2 語以上のとき、語ごとの「その語を `matched_terms` に含む結果行数」（語の入力順、0 件の語も含む）。1 語以下では空。語一覧は `start()` が `matcher::split_search_terms` で保持する（searcher と同じ関数・同じ入力なので `TermPattern.text` と同一文字列。DP-SEARCH-1） |
-| `full_text_markup(r)` | 詳細ペインの全文に、直近の `start()` で保存した主検索パターン（`searcher::main_search_patterns`）で印を付ける。PDF かどうかは `parser_registry::format_of` で選ぶ（DP-UI-7） |
+| `full_text_markup(r, text)` | 詳細ペインに出す全文（`text`。長いときは先頭だけ）に、直近の `start()` で保存した主検索パターン（`searcher::main_search_patterns`）で印を付ける。PDF かどうかは `parser_registry::format_of` で選ぶ（DP-UI-7） |
 | `was_cancelled()` | 直近の検索がキャンセルされたか（cancel_flag を読む。`start()` で新しいフラグに差し替わる） |
 
 ### `SearchCriteria`（criteria.rs）
@@ -662,7 +664,7 @@ eframe::App::update() 毎フレーム
 - **チャネル**: `mpsc::channel`。バックグラウンドは `tx.send()` を逐次呼び出し（Rayon 内から並列送信）。
 - **ポーリング**: `update()` 冒頭で `try_recv()` をノンブロッキングに呼ぶ。
 - **中断**: `cancel_flag: Arc<AtomicBool>` を `true` にセット。searcher は `Ordering::Relaxed` でポーリングしてリターン。中断後も取得済みの結果は `results` に保持される。
-- **タイムアウト**: `search_file_with_timeout()` が `run_with_bounded_timeout()`（ワーカースレッド + `recv_timeout`）で実装。タイムアウト時はスレッドを放棄（join しない）。放棄されたスレッドはプロセス全体で共有する `static LEAKED_TIMEOUT_THREAD_COUNT`（`AtomicUsize`）でカウントされ、`MAX_LEAKED_TIMEOUT_THREADS`（既定 64、仮値）に達している間は放棄可能スレッドを増やさず、使い捨てのスレッドで完了を待つ（結果は失われないが、その呼び出しはタイムアウト保護を受けない）。カウンタの解放は spawn したスレッド内の `Drop` ガード（`std::mem::DropGuard`）で行うため、スレッドが実際に終了するまで枠は空かない。応答しないファイル I/O・外部クレート（`pdf_oxide`/`calamine`）の異常系が連続しても OS スレッドが際限なく増え続けないためのセーフティネット（詳細: `docs/KNOWN_LIMITATIONS.md`「タイムアウト時にスレッドが残留する可能性がある」）。完了を待つ経路（上限到達時とタイムアウト 0）も `run_on_scoped_thread` で別スレッドにする。パニックが rayon へ伝わると検索スレッドごと終わり、残りのファイルが検索されない。`catch_unwind` で同じワーカーを使い続けないのは、パーサーのスレッドローカルが次のファイルに残るため（pdf_oxide の `load_object` は再帰の深さと解決中の参照をパニック時に戻さない）。それ以外の理由で `Done` の前に検索スレッドが終わったときは、`SearchController::poll` が切断を検知してエラーを表示し、検索を終える。
+- **タイムアウト**: `search_file_with_timeout()` が `run_with_bounded_timeout()`（ワーカースレッド + `recv_timeout`）で実装。タイムアウト時はスレッドを放棄（join しない）。放棄されたスレッドはプロセス全体で共有する `static LEAKED_TIMEOUT_THREAD_COUNT`（`AtomicUsize`）でカウントされ、`MAX_LEAKED_TIMEOUT_THREADS`（既定 64、仮値）に達している間は、新しいファイルを検索せずにスキップし、理由をスキップ一覧に載せる。制限時間内のスレッドは数えない。数えると、キャンセルした検索の処理が残っているだけで、次の検索のファイルがスキップされる。2026-12-27 より前は、タイムアウトなしで完了を待っていた。終わらないファイルが上限の本数を超えてあると、全ワーカーが待ち続けて検索が終わらなかった。カウンタを減らすのは spawn したスレッド内の `Drop` ガード（`std::mem::DropGuard`）で、放棄と同時にスレッドが終わっていたときだけ呼び出し側が減らす。そのため、スレッドが実際に終了するまで枠は空かない。応答しないファイル I/O・外部クレート（`pdf_oxide`/`calamine`）の異常系が連続しても OS スレッドが際限なく増え続けないためのセーフティネット（詳細: `docs/KNOWN_LIMITATIONS.md`「タイムアウト時にスレッドが残留する可能性がある」）。完了を待つ経路（タイムアウト 0）も `run_on_scoped_thread` で別スレッドにする。パニックが rayon へ伝わると検索スレッドごと終わり、残りのファイルが検索されない。`catch_unwind` で同じワーカーを使い続けないのは、パーサーのスレッドローカルが次のファイルに残るため（pdf_oxide の `load_object` は再帰の深さと解決中の参照をパニック時に戻さない）。それ以外の理由で `Done` の前に検索スレッドが終わったときは、`SearchController::poll` が切断を検知してエラーを表示し、検索を終える。
 - **`file_not_contains` の第2パス**: `search_file()` 内で主検索が非空のときのみ実行する。`;` 区切りの N パターンは `matcher::build_combined_pattern()` が `(?:pat1)|(?:pat2)|...` の形で 1 本の正規表現に結合し、`dispatch()` の再呼び出しは N によらず常に 1 回になる（旧実装はパターンごとに `dispatch()` を再呼び出しし、N パターン指定時は主検索+最大N回のパース呼び出しが発生していた）。結合にあたっては次の制約が効く。
   - 各パターンは個別に `matcher::build_pattern()` で検証してから結合するため、無効な正規表現に対するエラーメッセージの帰属（どのパターンが原因かの粒度）は変わらない
   - パターン長上限（`docs/SECURITY.md` S-4、1000文字）は「パターン1本ごと」にのみ適用し、結合後の文字列には再適用しない（N パターンで人為的に超過させないため）
@@ -1195,10 +1197,10 @@ ods は `<text:p>` の表示文字列を読むため、この項目の対象外�
 
 #### DP-PARSER-15: **抜粋の範囲は最初の一致で決め、その中にある一致すべてに印を付ける**（`matcher.rs::highlight_match_from`）
 
-**結論**: 抜粋（`highlighted`）の範囲は、従来どおり最初の一致の前後 `MATCH_CONTEXT_CHARS` 文字で決める。その範囲に収まる 2 つ目以降の一致にも `\x01…\x02` を付ける。`;` 区切りの複数語（結合した 1 本の正規表現。DP-SEARCH-1）も、同じ語の繰り返しも対象になる。範囲の端にかかる一致・範囲の外の一致・0 幅の一致には付けない（抜粋の長さを変えないため）。各印の中身は DP-PARSER-8 の上限で個別に省略する。`start` / `end` は最初の一致のままで、PDF の行番号の逆算（DP-PDF-1）は変わらない。
+**結論**: 抜粋（`highlighted`）の範囲は、従来どおり最初の一致の前後 `MATCH_CONTEXT_CHARS` 文字で決める。その範囲に収まる 2 つ目以降の一致にも `\x01…\x02` を付ける。`;` 区切りの複数語（結合した 1 本の正規表現。DP-SEARCH-1）も、同じ語の繰り返しも対象になる。範囲の端にかかる一致・範囲の外の一致・0 幅の一致には付けない（抜粋の長さを変えないため）。範囲は正規化後の文字で数えるが、元テキストでも最初の一致の前後それぞれ 4 倍（160 文字）までに切る。結合文字の長い連続は正規化の 1 つのまとまりになり、範囲の端をまとまりの端まで広げると、抜粋が全文に近い長さになるため（一覧は行ごとに毎フレーム描くので、画面が固まる）。4 倍は、ハングルの字母（3 文字が 1 文字になる）を切らない値。各印の中身は DP-PARSER-8 の上限で個別に省略する。`start` / `end` は最初の一致のままで、PDF の行番号の逆算（DP-PDF-1）は変わらない。
 **壊れ方**: 2 つ目以降の一致は、正規化後のテキスト全体に `Regex::find_at` を位置をずらして当てて探す。残りの部分文字列を切り出して `find` すると、`\b` や `^` が切り出し位置を先頭とみなして誤判定する。位置は `matcher::Locator` で元テキストに戻す（DP-SEARCH-1「位置の戻し方」）。戻さないと、半角カナの濁点のように正規化で文字数が変わるテキストで、印が別の文字にずれる。
 **トレードオフ**: 1 ページを 1 本の文字列として照合する PDF（DP-PDF-1）では、ある結果の抜粋に、別の行として別の結果になっている一致の印も入りうる。全文（詳細ペイン）の印は範囲で切らずに全部付ける別の関数（`mark_all_matches`。DP-UI-7）。2 つ目以降の一致を探す `find_at` は、範囲の中に一致が無いと範囲の端を越えてテキストの末尾まで走査する。テキストを範囲の端で切って探すと末尾の `\b` / `$` の判定が変わるので、正しさを優先した。1 回の呼び出しは元々正規化などでテキスト長に比例するため計算量の次数は変わらないが、PDF のページ単位の照合では一致ごとに 1 回ぶんの走査が増える（未計測）。正規化のまとまり（`㍻` → `平成`、`à` + U+0301。DP-SEARCH-1「正規化の単位」）の途中で一致が終わると、印はまとまりの終わりまで広げる（`matcher::Locator::end`）。2026-10-20 より前は終端がまとまりの先頭に戻り、印が空（`\x01\x02`）や短くなっていた。前の印がまとまりの終わりまで広がった結果、同じまとまりの中の 2 つ目以降の一致がその印に含まれる場合は、印を付けない（回帰テスト: `matcher::property_tests::highlighted_mark_alone_matches_the_term`、`matcher::tests::highlight_match_extends_the_mark_to_the_end_of_a_normalization_cluster` / `mark_all_matches_extends_marks_to_the_end_of_a_normalization_cluster` / `matches_inside_an_already_marked_cluster_get_no_extra_mark`）。
-**回帰テスト**: `matcher::tests` の `highlight_match_marks_every_match_inside_the_excerpt` / `highlight_match_keeps_the_leading_ellipsis_with_several_marks` / `highlight_match_elides_a_long_later_match_on_its_own` / `highlight_match_does_not_mark_matches_outside_or_across_the_excerpt_end` / `highlight_match_marks_each_keyword_of_a_combined_pattern` / `highlight_match_marks_later_matches_with_original_width_characters` / `highlight_match_maps_later_matches_back_when_normalization_shortens_the_text` / `highlight_match_does_not_mark_zero_width_matches_after_the_first`。
+**回帰テスト**: `matcher::tests` の `highlight_match_marks_every_match_inside_the_excerpt` / `highlight_match_keeps_the_leading_ellipsis_with_several_marks` / `highlight_match_elides_a_long_later_match_on_its_own` / `highlight_match_does_not_mark_matches_outside_or_across_the_excerpt_end` / `highlight_match_marks_each_keyword_of_a_combined_pattern` / `highlight_match_marks_later_matches_with_original_width_characters` / `highlight_match_maps_later_matches_back_when_normalization_shortens_the_text` / `highlight_match_does_not_mark_zero_width_matches_after_the_first` / `excerpt_is_bounded_when_combining_marks_form_a_long_cluster` / `later_match_extending_past_the_original_text_limit_is_not_marked` / `excerpt_context_of_decomposed_hangul_is_not_cut`。
 
 #### DP-PARSER-16: **読めなかったパートは警告としてスキップ一覧に載せ、読めた部分の検索は続ける**（`zip_util.rs::PartFailures`）
 
@@ -1755,8 +1757,8 @@ egui_table は固定列（sticky）の領域でも `row_ui` / `header_cell_ui` �
 
 **結論**: `draw_app` が `ctx.content_rect().width() >= DETAIL_PANE_MIN_WINDOW_WIDTH`（1000）のときだけ `Panel::right("detail_pane")` を出す（既定幅 300、200〜600 で `resizable`）。中身は、見出し（形式バッジ・ファイル名）→ `ScrollArea`（フォルダ・場所・該当箇所）と、下端の `Panel::bottom("detail_pane_buttons")` の 3 ボタン（ファイルを開く / フォルダを開く / 場所をコピー）。未選択のときは「行をクリックすると詳細を表示」を出す。選択が絞り込みや折りたたみで見えなくなっても、`selected` が残る限りその行を表示し続ける。
 **壊れ方**: 判定に `ui.available_width()` を使うと、ルートの余白ぶん内寸より小さくなり、1000 の境界がずれる。ボタンを `bottom_up` のレイアウトで下端に置くと、Tab 順（開く → フォルダ → コピー）と見た目の順が逆になる。入れ子の下端パネルは上から下へ描くので、見た目も Tab 順も一致する。
-**トレードオフ**: (1) 1000 未満ではペインを出さない（トグルは設けていない）。1000 は spec と計画（D11）で決めた境界である。幅 1000 でペイン（既定幅 300）を出しても結果領域は 700 で、最小ウィンドウ幅の 700 を下回らない（最小ウィンドウ 700×420 で表のレイアウトをテストしている）。既定のウィンドウ幅 1100 では、ペインを引いた 800 の中に一覧の既定列幅の合計 796 が収まる（`results_view.rs` の `LIST_COLUMNS` のコメント、`app.rs` のテスト）。狭いウィンドウでは該当箇所を一覧の列でしか読めない。(2) 上段にハイライト付きの抜粋（`highlighted`。パーサーが検索時に作った前後を省略したもの）、下段に全文を折り返しで出す。全文の印は、`SearchController::start` が検索を始めた時点で保存した主検索パターン（`searcher::main_search_patterns`。パーサーに渡すものと同じ組み立て。PDF は fuzzy 版）で `matcher::mark_all_matches` が付ける（`detail_pane.rs::full_text_source` → `SearchController::full_text_markup`）。入力欄は検索後に変えられるので、フォームの値から組み直さず、検索時の値を保存する（2026-10-13。以前はこの理由で全文に印を付けていなかった）。パターンが無い（検索前・組み立て失敗）ときは印なしで出す。印は描画のたびに付け直す（全文の長さに比例。キャッシュはしていない）。描画を `build_highlight_job` に変えたため、元テキストにもともと入っている `\x01` / `\x02` は、抜粋と同じく全文でも印として描かれる（パーサーはこの 2 文字を取り除いていない）。`full_text_source` から描画（`hit_text`）への受け渡しは kittest で守っていない（印の有無はアクセシビリティの名前に出ないため）。(3) 「ファイルを開く」は左ダブルクリックと同じ開き方（Excel / PowerPoint は読み取り専用の指定を付ける。Word などは OS の既定アプリ。DP-UI-5「開き方」）。編集可能で開くのは行の右ダブルクリック（DP-UI-5）。
-**回帰テスト**: `detail_pane_appears_from_1000_wide` / `narrow_window_has_no_detail_buttons_even_with_a_selection` / `detail_pane_buttons_stay_above_the_status_bar_in_a_short_window` / `detail_pane_buttons_are_ordered_open_folder_copy_from_the_top` / `tab_moves_from_open_file_to_open_folder_then_copy` / `detail_pane_keeps_showing_a_filtered_out_selection` / `detail_pane_shows_both_the_excerpt_and_the_full_text` / `full_text_is_marked_with_the_search_pattern_only_after_a_search`（`detail_pane.rs`）、全文の印は `search_controller::tests::full_text_is_marked_with_the_patterns_of_the_last_started_search` / `full_text_marks_follow_the_width_setting_of_the_last_started_search` / `searcher::tests::main_search_patterns_are_the_ones_the_parsers_use` / `matcher::tests::mark_all_matches_*`（3 本）
+**トレードオフ**: (1) 1000 未満ではペインを出さない（トグルは設けていない）。1000 は spec と計画（D11）で決めた境界である。幅 1000 でペイン（既定幅 300）を出しても結果領域は 700 で、最小ウィンドウ幅の 700 を下回らない（最小ウィンドウ 700×420 で表のレイアウトをテストしている）。既定のウィンドウ幅 1100 では、ペインを引いた 800 の中に一覧の既定列幅の合計 796 が収まる（`results_view.rs` の `LIST_COLUMNS` のコメント、`app.rs` のテスト）。狭いウィンドウでは該当箇所を一覧の列でしか読めない。(2) 上段にハイライト付きの抜粋（`highlighted`。パーサーが検索時に作った前後を省略したもの）、下段に全文を折り返しで出す。全文の印は、`SearchController::start` が検索を始めた時点で保存した主検索パターン（`searcher::main_search_patterns`。パーサーに渡すものと同じ組み立て。PDF は fuzzy 版）で `matcher::mark_all_matches` が付ける（`detail_pane.rs::full_text_source` → `SearchController::full_text_markup`）。入力欄は検索後に変えられるので、フォームの値から組み直さず、検索時の値を保存する（2026-10-13。以前はこの理由で全文に印を付けていなかった）。パターンが無い（検索前・組み立て失敗）ときは印なしで出す。全文は先頭の 20,000 文字（`FULL_TEXT_MAX_CHARS`）だけを出し、切ったことを表示する。印も切った後の文字列に付けるので、切った位置では `$` や `\b` の判定が元の全文と変わりうる。印を付けた結果は選択行ごとに使い回す（DP-UI-15）。描画を `build_highlight_job` に変えたため、元テキストにもともと入っている `\x01` / `\x02` は、抜粋と同じく全文でも印として描かれる（パーサーはこの 2 文字を取り除いていない）。`full_text_source` から描画（`hit_text`）への受け渡しは kittest で守っていない（印の有無はアクセシビリティの名前に出ないため）。(3) 「ファイルを開く」は左ダブルクリックと同じ開き方（Excel / PowerPoint は読み取り専用の指定を付ける。Word などは OS の既定アプリ。DP-UI-5「開き方」）。編集可能で開くのは行の右ダブルクリック（DP-UI-5）。
+**回帰テスト**: `detail_pane_appears_from_1000_wide` / `narrow_window_has_no_detail_buttons_even_with_a_selection` / `detail_pane_buttons_stay_above_the_status_bar_in_a_short_window` / `detail_pane_buttons_are_ordered_open_folder_copy_from_the_top` / `tab_moves_from_open_file_to_open_folder_then_copy` / `detail_pane_keeps_showing_a_filtered_out_selection` / `detail_pane_shows_both_the_excerpt_and_the_full_text` / `full_text_is_marked_with_the_search_pattern_only_after_a_search` / `full_text_is_cut_with_a_note_only_above_the_limit`（`detail_pane.rs`）、全文の印は `search_controller::tests::full_text_is_marked_with_the_patterns_of_the_last_started_search` / `full_text_marks_follow_the_width_setting_of_the_last_started_search` / `searcher::tests::main_search_patterns_are_the_ones_the_parsers_use` / `matcher::tests::mark_all_matches_*`（3 本）
 **関連**: 永続化されるペインの幅は「永続化される UI 状態に注意」、`ScrollArea` の床は同節の `min_scrolled_size`。
 
 #### DP-UI-8: **結果テーブルのキー操作は、表を組み立てる直前に `results_view::show` が処理し、キーごとに競合する相手への規則を決めている**（`results_view.rs`: `keys_enabled` / `handle_move_keys` / `handle_action_keys`、`app_logic.rs::navigate_selection`、`app.rs`: `AppState.text_edit_focused_at_frame_start`）
@@ -1828,6 +1830,15 @@ TextEdit の内側の余白は、0.36 ではウィジェット内の固定値 `(
 **開く前の検査**（`checked_path` と `open_path_with`）: 名前の末尾が `.` か空白のパス（Windows が別の名前に読み替える。`std::path::absolute` も末尾の `.` を落とすので、その前に調べる）、ドライブ文字で始まらないパス、実行系のファイルを断る。最後の 1 つは `open_file` の判定（`docs/SECURITY.md` S-15）との二重の防御で、実行系の拡張子を持つ名前のフォルダは開けるように、フォルダかどうかを PIDL の属性で見る（ディスクを見て調べると、PIDL を取得するまでに同名のファイルへ差し替えられうる）。
 **スレッド**: 警告画面の表示中などに呼び出しが戻らないことがあるので、`app.rs::spawn_open` が専用のスレッドで実行する。失敗は `csv_inbox` に送り、時間で消える通知で出す（`show_error_toast` は表示中の保存エラーの通知を消すので使わない）。
 **回帰テスト**: `shell_open.rs` の `tests`（隣に `.bat` を置き、開く直前の PIDL が元のファイルを指すことを見る。実際には開かない）
+
+#### DP-UI-15: **描画のたびに、結果の件数や本文の長さに比例する処理をしない**（`detail_pane.rs` / `results_toolbar.rs::done_row` / `app.rs::save_data`）
+
+**結論**: 検索対象のファイルが結果の件数と本文の長さを決めるので、UI スレッドで毎フレーム行う処理は、それに比例させない。(1) 詳細ペインの全文は先頭 `FULL_TEXT_MAX_CHARS`（20,000）文字だけを描き、印を付けた結果は選択行が変わるまで使い回す。(2) 結果ツールバーの集計（`SearchController::summary`）は、結果とスキップの件数が変わったときだけ計算する。(3) 「結果を保存」は結果を複製せず、`Arc` の参照と行番号を保存用のスレッドに渡す。保存画面を開いている間に結果が変わるときは、`Arc::make_mut` が複製するので、保存されるのは画面を開いた時点の結果になる。使い回すものは、どれも `start_search` で消す。
+**実測**（2026-12-27、release。1 フレームの時間）: 100 万文字の全文を選ぶと約 300 ms かかり、変更後は約 3 ms。80 万件の結果は約 170 ms から約 0.5 ms、1,000 語で 10 万件の結果は約 1,050 ms から約 0.8 ms になった。1,000 語のほうは語ごとに全件を走査していたため、語から件数への表を作って 1 回の走査にした。
+**残る限界**: 印付けは、1 文字進むたびに末尾まで走査するよう細工した正規表現（`.*\x{10FFFF}|.` など）では、長さの 2 乗の時間がかかる。20,000 文字なら 0.3〜0.8 秒で、行を選んだときに 1 回だけかかる。
+**トレードオフ**: 全文の 20,000 文字より後ろにある一致は、抜粋でしか見られない。一致の位置を結果に持たせていないので、一致の周辺を切り出すには UI スレッドで全文を照合し直す必要があり、採らなかった。完了時の並べ替え（1 回だけ）は件数に比例したまま、複数のスレッドで行う（`docs/PERFORMANCE.md`「結果テーブルのソート」）。
+**回帰テスト**: `detail_pane.rs` の `full_text_is_cut_with_a_note_only_above_the_limit` / `full_text_is_marked_once_per_selected_row_and_cleared_by_a_new_search`、`app.rs` の `summary_is_recomputed_only_when_counts_change` / `save_data_shares_the_results_instead_of_copying_them` / `save_data_keeps_the_results_of_when_it_was_taken_after_a_new_search`、`result.rs` の `shared_results_are_copied_only_when_changed`、`search_controller.rs` の `term_hits_counts_each_row_once_and_gives_duplicate_terms_the_same_count`
+**関連**: 抜粋の長さは DP-PARSER-15、行の仮想化は DP-UI-1、1 ファイルのヒットの上限は DP-PARSER-21。
 
 ### ビルド・依存管理
 

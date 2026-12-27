@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -5,7 +6,7 @@ use std::time::Instant;
 
 use crate::criteria::SearchCriteria;
 use crate::file_format::FileFormat;
-use crate::result::MatchResult;
+use crate::result::{MatchResult, SharedResults};
 use crate::searcher::{SearchMsg, start_search};
 
 /// 検索ボタンの表示名。起動時のステータス文が指す名前と GUI のボタンで共有する
@@ -47,7 +48,7 @@ pub struct SearchController {
     pub progress_total: usize,
 
     // ─── 結果 ───
-    pub results: Vec<MatchResult>,
+    pub results: SharedResults,
     pub search_done: bool,
     pub search_start_time: Option<Instant>,
 
@@ -76,7 +77,7 @@ impl SearchController {
             receiver: None,
             progress_done: 0,
             progress_total: 0,
-            results: Vec::new(),
+            results: SharedResults::default(),
             search_done: false,
             search_start_time: None,
             current_file: String::new(),
@@ -116,9 +117,10 @@ impl SearchController {
         self.search_terms = terms;
     }
 
-    /// 詳細ペインの全文に、直近の `start()` の検索パターンで印（`\x01…\x02`）を付ける。
+    /// 詳細ペインの全文 `text`（`r.full_value` を呼び出し側が表示する長さに切ったもの）に、
+    /// 直近の `start()` の検索パターンで印（`\x01…\x02`）を付ける。`r` はパターンの選択に使う。
     /// パターンが無い（検索前・組み立て失敗）ときは `None`。
-    pub fn full_text_markup(&self, r: &MatchResult) -> Option<String> {
+    pub fn full_text_markup(&self, r: &MatchResult, text: &str) -> Option<String> {
         let (general, pdf, ignore_width) = self.highlight.as_ref()?;
         let ext = crate::parser_registry::ext_key(std::path::Path::new(&r.file_path));
         let pattern = if crate::parser_registry::format_of(&ext) == Some(FileFormat::Pdf) {
@@ -127,7 +129,7 @@ impl SearchController {
             general
         };
         Some(crate::matcher::mark_all_matches(
-            &r.full_value,
+            text,
             pattern,
             *ignore_width,
         ))
@@ -161,7 +163,7 @@ impl SearchController {
         let (mut excel, mut word, mut pptx, mut pdf, mut text) =
             (0usize, 0usize, 0usize, 0usize, 0usize);
 
-        for r in &self.results {
+        for r in self.results.iter() {
             files.insert(r.file_path.as_str());
             let ext = crate::parser_registry::ext_key(std::path::Path::new(&r.file_path));
             match crate::parser_registry::format_of(&ext) {
@@ -193,16 +195,25 @@ impl SearchController {
         if self.search_terms.len() < 2 {
             return Vec::new();
         }
+        // 語 → (行数, 最後に数えた行の番号 + 1)。同じ行の中の重複は 1 行として数える
+        let mut counts: HashMap<&str, (usize, usize)> = self
+            .search_terms
+            .iter()
+            .map(|term| (term.as_str(), (0, 0)))
+            .collect();
+        for (row, r) in self.results.iter().enumerate() {
+            for term in &r.matched_terms {
+                if let Some((n, last)) = counts.get_mut(term.as_str())
+                    && *last != row + 1
+                {
+                    *n += 1;
+                    *last = row + 1;
+                }
+            }
+        }
         self.search_terms
             .iter()
-            .map(|term| {
-                let n = self
-                    .results
-                    .iter()
-                    .filter(|r| r.matched_terms.iter().any(|t| t == term))
-                    .count();
-                (term.clone(), n)
-            })
+            .map(|term| (term.clone(), counts[term.as_str()].0))
             .collect()
     }
 
@@ -299,7 +310,8 @@ impl SearchController {
 
     /// 次の検索に備えて結果・状態をクリアする
     pub fn reset(&mut self) {
-        self.results.clear();
+        // `clear()` だと、保存中の複製があるときに全件を複製してから消すことになる
+        self.results = SharedResults::default();
         self.search_done = false;
         self.progress_done = 0;
         self.progress_total = 0;
@@ -425,11 +437,15 @@ mod tests {
         }
     }
 
+    fn markup(c: &SearchController, r: &MatchResult) -> Option<String> {
+        c.full_text_markup(r, &r.full_value)
+    }
+
     #[test]
     fn full_text_is_marked_with_the_patterns_of_the_last_started_search() {
         let mut c = SearchController::new();
         // 検索前は印を付けない（パターンが無い）
-        assert_eq!(c.full_text_markup(&hit("a.docx", "前語後")), None);
+        assert_eq!(markup(&c, &hit("a.docx", "前語後")), None);
 
         c.start(SearchCriteria {
             search_pattern: "語句".into(),
@@ -438,13 +454,12 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(
-            c.full_text_markup(&hit("a.docx", "前語句後 語 句"))
-                .as_deref(),
+            markup(&c, &hit("a.docx", "前語句後 語 句")).as_deref(),
             Some("前\x01語句\x02後 語 句")
         );
         // PDF は文字間の空白を無視する PDF 用のパターンで印を付ける
         assert_eq!(
-            c.full_text_markup(&hit("b.pdf", "前語 句後")).as_deref(),
+            markup(&c, &hit("b.pdf", "前語 句後")).as_deref(),
             Some("前\x01語 句\x02後")
         );
     }
@@ -464,12 +479,12 @@ mod tests {
         // パターンは全角に正規化されるので、全文の側を半角にしないと区別できない
         start(&mut c, false);
         assert_eq!(
-            c.full_text_markup(&hit("a.docx", "前ｶﾞ後")).as_deref(),
+            markup(&c, &hit("a.docx", "前ｶﾞ後")).as_deref(),
             Some("前\x01ｶﾞ\x02後")
         );
         start(&mut c, true);
         assert_eq!(
-            c.full_text_markup(&hit("a.docx", "前ガ後")).as_deref(),
+            markup(&c, &hit("a.docx", "前ガ後")).as_deref(),
             Some("前ガ後")
         );
     }
@@ -499,5 +514,22 @@ mod tests {
             status.contains(&format!("「{SEARCH_BUTTON_LABEL}」")),
             "初期ステータス文がボタン名を指していない: {status}"
         );
+    }
+
+    /// 語一覧順で 0 件の語も含む。語一覧の重複は両方に同じ件数。1 行に同じ語が 2 回あっても 1 行。
+    #[test]
+    fn term_hits_counts_each_row_once_and_gives_duplicate_terms_the_same_count() {
+        let mut c = SearchController::new();
+        c.set_search_terms_for_test(["b", "a", "none", "b"].map(String::from).to_vec());
+        for terms in [&["a", "a", "b"][..], &["a"], &["b", "b"], &["other"]] {
+            let mut r = hit("a.docx", "");
+            r.matched_terms = terms.iter().map(|t| t.to_string()).collect();
+            c.results.push(r);
+        }
+
+        let expected = [("b", 2), ("a", 2), ("none", 0), ("b", 2)]
+            .map(|(t, n)| (t.to_string(), n))
+            .to_vec();
+        assert_eq!(c.summary().term_hits, expected);
     }
 }

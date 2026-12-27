@@ -110,7 +110,7 @@ egui は毎フレーム再描画するため、仮想化なしのコストは「
 ### 表示フロー
 
 ```
-検索結果（results: Vec<MatchResult>）
+検索結果（results: SharedResults）
   ↓ ソート（検索中は sort_column = None）  ← 第1段: cached_sort_key = SortOrderKey
   → cached_sorted_order: Vec<usize>              { result_len, sort_column, ascending }
   ↓ フィルタ（result_filename_filter）      ← 第2段: cached_filter_key = FilterOrderKey
@@ -162,6 +162,10 @@ egui は毎フレーム再描画するため、仮想化なしのコストは「
 
 二段化はヘッダークリック時のみ不利になる（絞り込み中でも全件をソートするため）。
 打鍵は毎回発生するのに対しヘッダークリックは明示操作なので、このトレードオフを選んだ。
+
+2026-12-27 から、キーの作成と並べ替えを複数のスレッドで行う（rayon。比較は全順序なので、並びは
+スレッド数によらず同じ）。80 万件（800 ファイル x 1,000 ヒット）の `compute_folder_order` 1 回は、
+1.39 秒から 0.44 秒になった。このページの 10 万件の表は変更前の値で、再計測していない。
 
 ### ファイル別表示の実測値（10万件・release ビルド）
 

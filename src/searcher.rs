@@ -1011,6 +1011,8 @@ enum BoundedRun<T> {
     TimedOut,
     /// `work` が結果を返さずに終わった（パニック等）。
     Disconnected,
+    /// 放棄されたスレッドが上限に達しているので、`work` を実行しなかった。
+    CapReached,
 }
 
 /// `work` を使い捨てのスレッドで実行し、完了を待つ。パニックは `BoundedRun::Disconnected` になる。
@@ -1034,16 +1036,18 @@ where
     })
 }
 
-/// `work` を最大 `cap` 本までの放棄可能スレッドで実行する。
+/// `work` を使い捨てのスレッドで実行し、`timeout` を過ぎたらスレッドを放棄する。
+/// 放棄したスレッドが `cap` 本残っている間は実行しない。
 ///
 /// タイムアウト時にスレッドを放棄する設計（`search_file_with_timeout` 参照）は、
 /// 応答しないファイルI/Oや外部クレートの異常系が連続すると OS スレッドが際限なく
-/// 増え続けるおそれがある。`counter` は放棄中も含めて「現在生存している放棄可能スレッド数」を
-/// プロセス全体で共有するカウンタで、`cap` に達している間は放棄可能スレッドを増やさず、
-/// `run_on_scoped_thread` で `work` の完了を待つ（この呼び出しはタイムアウト保護を受けないが、
-/// 結果は失われず、放棄可能スレッドは `cap` 本程度に収まる。カウンタ確認と加算は
-/// アトミックな一操作ではないため、複数スレッドが同時にタイムアウトした場合に `cap` を
-/// 若干超えることがあるが、無制限な増加を防ぐ安全網としては十分機能する）。
+/// 増え続けるおそれがある。`counter` は「タイムアウトで放棄され、まだ終わっていないスレッドの数」を
+/// プロセス全体で共有するカウンタで、`cap` に達している間は `work` を実行せずに
+/// `BoundedRun::CapReached` を返す（完了を待つと、応答しないファイルで検索が止まる）。
+/// 制限時間内のスレッドは数えない。数えると、キャンセルした検索の処理が残っているだけで、
+/// 次の検索のファイルがスキップされる。スレッドを作れないときは `BoundedRun::Disconnected` を返す。
+/// 上限に達する前に始めた処理が後からタイムアウトすると、その本数だけ `cap` を超える。
+/// 1 回の検索で超えるのは並列数までなので、無制限な増加を防ぐ安全網としては足りる。
 fn run_with_bounded_timeout<F, T>(
     work: F,
     timeout: std::time::Duration,
@@ -1055,24 +1059,39 @@ where
     T: Send + 'static,
 {
     if counter.load(Ordering::Relaxed) >= cap {
-        return run_on_scoped_thread(work);
+        return BoundedRun::CapReached;
     }
 
-    counter.fetch_add(1, Ordering::Relaxed);
+    // 「スレッドの終了」と「放棄」のうち、先に起きた側が true にする。後から来た側は、
+    // 放棄したスレッドがもう残っていないと分かるので、カウンタを 1 減らす
+    let settled = Arc::new(AtomicBool::new(false));
+    let settled_by_thread = settled.clone();
     let (tx, rx) = mpsc::channel::<T>();
-    std::thread::spawn(move || {
-        // カウンタは処理完了時（パニックによる巻き戻り時も含む）に必ず解放する
-        let _guard = std::mem::DropGuard::new(counter, |c| {
-            c.fetch_sub(1, Ordering::Relaxed);
+    let spawned = std::thread::Builder::new().spawn(move || {
+        // パニックによる巻き戻り時も含めて、終わったことを必ず記録する
+        let _guard = std::mem::DropGuard::new(settled_by_thread, |settled| {
+            if settled.swap(true, Ordering::AcqRel) {
+                counter.fetch_sub(1, Ordering::Relaxed);
+            }
         });
 
         let result = work();
         let _ = tx.send(result);
     });
+    if spawned.is_err() {
+        return BoundedRun::Disconnected;
+    }
 
     match rx.recv_timeout(timeout) {
         Ok(t) => BoundedRun::Completed(t),
-        Err(mpsc::RecvTimeoutError::Timeout) => BoundedRun::TimedOut,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            // 先に足す。後にすると、直後に終わったスレッドの引き算が先になり、0 を下回る
+            counter.fetch_add(1, Ordering::Relaxed);
+            if settled.swap(true, Ordering::AcqRel) {
+                counter.fetch_sub(1, Ordering::Relaxed);
+            }
+            BoundedRun::TimedOut
+        }
         Err(mpsc::RecvTimeoutError::Disconnected) => BoundedRun::Disconnected,
     }
 }
@@ -1083,7 +1102,11 @@ where
 /// 初期値は仮の値。実運用の様子を見て調整する。
 const MAX_LEAKED_TIMEOUT_THREADS: usize = 64;
 
-/// プロセス全体で共有する「現在生存している放棄可能スレッド数」カウンタ。
+/// 放棄されたスレッドが上限に達して検索しなかったファイルの、スキップ理由。
+const CAP_REACHED_REASON: &str =
+    "タイムアウトした処理が多数残っているため、検索せずにスキップしました";
+
+/// プロセス全体で共有する「タイムアウトで放棄され、まだ終わっていないスレッドの数」。
 static LEAKED_TIMEOUT_THREAD_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
@@ -1091,8 +1114,7 @@ static LEAKED_TIMEOUT_THREAD_COUNT: std::sync::atomic::AtomicUsize =
 /// criteria.search_timeout_secs == 0 の場合はタイムアウトなしで完了を待つ（パニックはそのファイルの
 /// スキップに留める）。
 /// タイムアウト時はスレッドを放棄して Err を返す（スレッドは自然終了を待つ）。
-/// 放棄可能スレッドが `MAX_LEAKED_TIMEOUT_THREADS` に達している間も、放棄可能スレッドを増やさず
-/// 完了を待つ（タイムアウト保護は受けないが結果は失われない）。
+/// 放棄されたスレッドが `MAX_LEAKED_TIMEOUT_THREADS` に達している間は、検索せずにスキップする。
 fn search_file_with_timeout(
     file_path: &Path,
     criteria: &SearchCriteria,
@@ -1138,6 +1160,14 @@ fn search_file_with_timeout(
         )
     };
 
+    bounded_run_result(outcome, timeout_secs)
+}
+
+/// `BoundedRun` を `search_file_with_timeout` の戻り値にする。
+fn bounded_run_result<T>(
+    outcome: BoundedRun<Result<T, FileSearchError>>,
+    timeout_secs: u64,
+) -> Result<T, FileSearchError> {
     match outcome {
         BoundedRun::Completed(result) => result,
         BoundedRun::TimedOut => Err(FileSearchError::Skipped(format!(
@@ -1147,6 +1177,7 @@ fn search_file_with_timeout(
         BoundedRun::Disconnected => Err(FileSearchError::Skipped(
             "このファイルの処理中に異常終了しました".to_string(),
         )),
+        BoundedRun::CapReached => Err(FileSearchError::Skipped(CAP_REACHED_REASON.to_string())),
     }
 }
 
@@ -3001,34 +3032,42 @@ mod tests {
         std::sync::atomic::AtomicUsize::new(0);
 
     #[test]
-    fn bounded_timeout_runs_synchronously_when_cap_reached() {
+    fn bounded_timeout_does_not_run_work_when_cap_reached() {
         let cap = 2;
         CAP_REACHED_COUNTER.store(cap, Ordering::Relaxed); // 上限に達している状態を模倣
+        let called = Arc::new(AtomicBool::new(false));
+        let flag = called.clone();
 
         let result = run_with_bounded_timeout(
-            || 42,
+            move || flag.store(true, Ordering::SeqCst),
             std::time::Duration::from_secs(5),
             &CAP_REACHED_COUNTER,
             cap,
         );
 
-        assert_matches!(
-            result,
-            BoundedRun::Completed(42),
-            "上限到達時も結果が失われないこと"
-        );
+        assert_matches!(result, BoundedRun::CapReached);
+        assert!(!called.load(Ordering::SeqCst), "work は呼ばれないこと");
         assert_eq!(
             CAP_REACHED_COUNTER.load(Ordering::Relaxed),
             cap,
-            "上限到達時のスレッドは放棄しないので、カウンタは変化しない"
+            "スレッドを作らないので、カウンタは変化しない"
         );
+    }
+
+    /// 制限時間内に終わったスレッドが、数えていないカウンタを減らさないことを確かめる。
+    /// スレッドの後始末は結果を受け取った後に走るので、少しの間 0 のままかを見る。
+    fn stays_zero(counter: &std::sync::atomic::AtomicUsize) -> bool {
+        (0..20).all(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            counter.load(Ordering::Relaxed) == 0
+        })
     }
 
     static UNDER_CAP_COUNTER: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
 
     #[test]
-    fn bounded_timeout_completes_and_releases_counter_when_under_cap() {
+    fn bounded_timeout_completes_without_counting_when_under_cap() {
         let result = run_with_bounded_timeout(
             || 7,
             std::time::Duration::from_secs(5),
@@ -3042,17 +3081,7 @@ mod tests {
             "上限未満なら別スレッドで実行され、結果が返ること"
         );
 
-        // ガードの解放は spawn したスレッドの終了時に走るため、send直後は反映が
-        // 間に合っていない可能性がある。短時間ポーリングして 0 に戻ることを確認する。
-        let released = (0..50).any(|_| {
-            if UNDER_CAP_COUNTER.load(Ordering::Relaxed) == 0 {
-                true
-            } else {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                false
-            }
-        });
-        assert!(released, "処理完了後、カウンタは 0 に戻ること");
+        assert!(stays_zero(&UNDER_CAP_COUNTER), "カウンタは変化しないこと");
     }
 
     static TIMEOUT_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -3095,50 +3124,137 @@ mod tests {
         );
     }
 
-    static LEAK_THEN_FALLBACK_COUNTER: std::sync::atomic::AtomicUsize =
+    static LEAK_THEN_SKIP_COUNTER: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
 
-    /// 統合テスト: 放棄されたスレッドでカウンタが上限に達している間、
-    /// 後続の呼び出しは放棄可能スレッドを増やさず完了を待つことを確認する。
+    /// 統合テスト: 放棄されたスレッドでカウンタが上限に達している間は後続の work を実行せず、
+    /// 放棄スレッドが終わると再び実行する。
     #[test]
-    fn bounded_timeout_falls_back_after_leaked_thread_fills_cap() {
+    fn bounded_timeout_skips_while_leaked_thread_fills_cap_and_resumes_after_it_ends() {
         let cap = 1;
+        let (release, wait) = mpsc::channel::<()>();
 
-        // 1本目: 十分長く眠るクロージャでタイムアウトさせ、スレッドを「放棄」状態にする
+        // 1本目: 合図があるまで終わらない処理をタイムアウトさせ、スレッドを「放棄」状態にする
         let first = run_with_bounded_timeout(
-            || {
-                std::thread::sleep(std::time::Duration::from_millis(500));
+            move || {
+                let _ = wait.recv();
                 1
             },
             std::time::Duration::from_millis(20),
-            &LEAK_THEN_FALLBACK_COUNTER,
+            &LEAK_THEN_SKIP_COUNTER,
             cap,
         );
         assert_matches!(first, BoundedRun::TimedOut);
         assert_eq!(
-            LEAK_THEN_FALLBACK_COUNTER.load(Ordering::Relaxed),
+            LEAK_THEN_SKIP_COUNTER.load(Ordering::Relaxed),
             1,
             "1本目放棄直後はカウンタが上限に達していること"
         );
 
-        // 2本目: 放棄スレッドがまだ生きている間に呼ぶ → 上限到達により完了を待つはず
+        let run_second = || {
+            run_with_bounded_timeout(
+                || 2,
+                std::time::Duration::from_secs(5),
+                &LEAK_THEN_SKIP_COUNTER,
+                cap,
+            )
+        };
+        assert_matches!(run_second(), BoundedRun::CapReached);
+
+        drop(release);
+        let released = (0..50).any(|_| {
+            if LEAK_THEN_SKIP_COUNTER.load(Ordering::Relaxed) == 0 {
+                true
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                false
+            }
+        });
+        assert!(released, "放棄スレッドの終了後、カウンタは 0 に戻ること");
+        assert_matches!(run_second(), BoundedRun::Completed(2));
+    }
+
+    static ABANDONED_PANIC_COUNTER: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    #[test]
+    fn bounded_timeout_releases_counter_when_abandoned_work_panics() {
+        let (release, wait) = mpsc::channel::<()>();
+        let result = run_with_bounded_timeout(
+            move || -> i32 {
+                let _ = wait.recv();
+                panic!("テスト用の意図的な panic")
+            },
+            std::time::Duration::from_millis(20),
+            &ABANDONED_PANIC_COUNTER,
+            /* cap */ 4,
+        );
+        assert_matches!(result, BoundedRun::TimedOut);
+        assert_eq!(ABANDONED_PANIC_COUNTER.load(Ordering::Relaxed), 1);
+
+        drop(release);
+        let released = (0..50).any(|_| {
+            if ABANDONED_PANIC_COUNTER.load(Ordering::Relaxed) == 0 {
+                true
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                false
+            }
+        });
+        assert!(released, "放棄後のパニックでも、カウンタは 0 に戻ること");
+    }
+
+    static RUNNING_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// キャンセルした検索の処理が残っていても、タイムアウトしていなければ次の検索をスキップしない。
+    #[test]
+    fn bounded_timeout_does_not_count_running_threads_toward_cap() {
+        let cap = 1;
+        let (started_tx, started) = mpsc::channel::<()>();
+        let (release, wait) = mpsc::channel::<()>();
+
+        let running = std::thread::spawn(move || {
+            run_with_bounded_timeout(
+                move || {
+                    started_tx.send(()).unwrap();
+                    let _ = wait.recv();
+                    1
+                },
+                std::time::Duration::from_secs(30),
+                &RUNNING_COUNTER,
+                cap,
+            )
+        });
+        started.recv().unwrap();
+
         let second = run_with_bounded_timeout(
             || 2,
-            std::time::Duration::from_secs(5),
-            &LEAK_THEN_FALLBACK_COUNTER,
+            std::time::Duration::from_secs(30),
+            &RUNNING_COUNTER,
             cap,
         );
+        drop(release);
+
+        assert_matches!(second, BoundedRun::Completed(2));
+        assert_matches!(running.join().unwrap(), BoundedRun::Completed(1));
+        assert_eq!(RUNNING_COUNTER.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn cap_reached_becomes_a_skip_with_a_reason() {
+        let result = bounded_run_result::<()>(BoundedRun::CapReached, 60);
+
         assert_matches!(
-            second,
-            BoundedRun::Completed(2),
-            "上限到達中でも結果が返ること（結果を失わない）"
+            result,
+            Err(FileSearchError::Skipped(reason))
+                if reason == "タイムアウトした処理が多数残っているため、検索せずにスキップしました"
         );
     }
 
     static PANIC_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
     #[test]
-    fn bounded_timeout_returns_disconnected_and_releases_counter_when_work_panics() {
+    fn bounded_timeout_returns_disconnected_without_counting_when_work_panics() {
         let result = run_with_bounded_timeout(
             || -> i32 { panic!("テスト用の意図的な panic") },
             std::time::Duration::from_secs(5),
@@ -3152,62 +3268,28 @@ mod tests {
             "work がパニックした場合は Disconnected を返すこと"
         );
 
-        // パニックによるスタック巻き戻り中も Drop ガードは実行されるため、カウンタは解放される
-        let released = (0..50).any(|_| {
-            if PANIC_COUNTER.load(Ordering::Relaxed) == 0 {
-                true
-            } else {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                false
-            }
-        });
-        assert!(
-            released,
-            "パニック時もカウンタは解放されること（Dropガード経由）"
-        );
+        assert!(stays_zero(&PANIC_COUNTER), "カウンタは変化しないこと");
     }
 
-    static CAP_PANIC_COUNTER: std::sync::atomic::AtomicUsize =
-        std::sync::atomic::AtomicUsize::new(0);
-
-    /// 放棄スレッドの上限に達したときも、パニックをそのファイルの失敗に留める。
+    /// タイムアウトなしで完了を待つときも、パニックをそのファイルの失敗に留める。
     /// 呼び出し元へ伝わると、rayon の残りのファイルごと検索が止まる。
     #[test]
-    fn bounded_timeout_returns_disconnected_when_work_panics_at_cap() {
-        let cap = 2;
-        CAP_PANIC_COUNTER.store(cap, Ordering::Relaxed);
-
-        let result = run_with_bounded_timeout(
-            || -> i32 { panic!("テスト用の意図的な panic") },
-            std::time::Duration::from_secs(5),
-            &CAP_PANIC_COUNTER,
-            cap,
-        );
+    fn scoped_thread_returns_disconnected_when_work_panics() {
+        let result =
+            run_on_scoped_thread(|| -> i32 { panic!("テスト用の意図的な panic") });
 
         assert_matches!(result, BoundedRun::Disconnected);
     }
-
-    static CAP_THREAD_LOCAL_COUNTER: std::sync::atomic::AtomicUsize =
-        std::sync::atomic::AtomicUsize::new(0);
 
     /// パニックしたファイルのスレッドローカルを、次のファイルに持ち越さない。
     /// pdf_oxide の `load_object` は再帰の深さと解決中の参照をスレッドローカルに持ち、
     /// パニックすると戻さない。同じスレッドで続けると、次の PDF が誤ってエラーになりうる。
     #[test]
-    fn panicking_work_at_cap_does_not_leave_thread_local_for_next_work() {
+    fn panicking_work_on_scoped_thread_does_not_leave_thread_local_for_next_work() {
         thread_local! {
             static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
         }
-        let cap = 2;
-        CAP_THREAD_LOCAL_COUNTER.store(cap, Ordering::Relaxed);
-        let run = |work: fn() -> u32| {
-            run_with_bounded_timeout(
-                work,
-                std::time::Duration::from_secs(5),
-                &CAP_THREAD_LOCAL_COUNTER,
-                cap,
-            )
-        };
+        let run = |work: fn() -> u32| run_on_scoped_thread(work);
 
         let first = run(|| {
             DEPTH.with(|d| d.set(1));
