@@ -4,7 +4,7 @@ use regex::Regex;
 use std::path::Path;
 
 use crate::criteria::SearchCriteria;
-use crate::matcher::{MATCH_CONTEXT_CHARS, highlight_match};
+use crate::hits::{HitList, MAX_HIT_BYTES};
 use crate::result::{ItemType, MatchResult};
 
 /// ファイルのバイト列から文字コードを推定してデコードする
@@ -35,12 +35,27 @@ pub fn search_text_file(
     criteria: &SearchCriteria,
     pattern: &Regex,
 ) -> Result<Vec<MatchResult>, String> {
-    let mut results = Vec::new();
-    let fname = file_path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_string();
+    search_text_file_with_warnings(file_path, criteria, pattern).map(|(results, _)| results)
+}
+
+/// [`search_text_file`] と同じ検索に加え、結果を省いたときの警告を返す。
+pub fn search_text_file_with_warnings(
+    file_path: &Path,
+    criteria: &SearchCriteria,
+    pattern: &Regex,
+) -> Result<(Vec<MatchResult>, Vec<String>), String> {
+    search_text_with_limit(file_path, criteria, pattern, MAX_HIT_BYTES)
+}
+
+/// [`search_text_file_with_warnings`] の本体。上限値はテストで小さい値を渡せるように
+/// 引数で受ける。
+pub(crate) fn search_text_with_limit(
+    file_path: &Path,
+    criteria: &SearchCriteria,
+    pattern: &Regex,
+    limit: usize,
+) -> Result<(Vec<MatchResult>, Vec<String>), String> {
+    let mut hits = HitList::new(file_path, limit);
 
     let bytes =
         std::fs::read(file_path).map_err(|e| format!("ファイルを開けませんでした: {}", e))?;
@@ -48,26 +63,24 @@ pub fn search_text_file(
     let content = decode_bytes(&bytes);
 
     for (line_no, line) in content.lines().enumerate() {
+        if hits.is_full() {
+            break;
+        }
         if line.is_empty() {
             continue;
         }
-        if let Some(h) =
-            highlight_match(line, pattern, criteria.ignore_width(), MATCH_CONTEXT_CHARS)
-        {
-            results.push(MatchResult {
-                file_path: file_path.to_string_lossy().into_owned(),
-                file_name: fname.clone(),
-                sheet_or_section: "-".to_string(),
-                location: format!("{}行", line_no + 1),
-                item_type: ItemType::TextLine,
-                highlighted: h,
-                full_value: line.to_string(),
-                matched_terms: Vec::new(),
-            });
+        if let Some(h) = hits.highlight(line, pattern, criteria.ignore_width()) {
+            hits.push(
+                "-",
+                format!("{}行", line_no + 1),
+                ItemType::TextLine,
+                h,
+                line,
+            );
         }
     }
 
-    Ok(results)
+    Ok(hits.into_results(Vec::new()))
 }
 
 pub(crate) struct TextParser;
@@ -79,13 +92,13 @@ impl crate::parser_registry::FileSearcher for TextParser {
     fn format(&self) -> crate::file_format::FileFormat {
         crate::file_format::FileFormat::Text
     }
-    fn search(
+    fn search_with_warnings(
         &self,
         path: &std::path::Path,
         criteria: &crate::criteria::SearchCriteria,
         pattern: &regex::Regex,
-    ) -> Result<Vec<crate::result::MatchResult>, String> {
-        search_text_file(path, criteria, pattern)
+    ) -> Result<(Vec<crate::result::MatchResult>, Vec<String>), String> {
+        search_text_file_with_warnings(path, criteria, pattern)
     }
 }
 
@@ -136,5 +149,34 @@ mod tests {
     #[test]
     fn decode_empty_bytes() {
         assert_eq!(decode_bytes(&[]), "");
+    }
+}
+
+/// 1 ファイルのヒットの合計の上限（`hits.rs`）で、結果が途中で止まること。
+#[cfg(test)]
+mod hit_limit_tests {
+    use super::*;
+    use crate::hits::testing::assert_cut_after;
+
+    #[test]
+    fn hits_below_the_default_limit_are_all_returned() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.txt");
+        std::fs::write(&path, "hit-one\nother\nhit-two\n").unwrap();
+        let pattern = Regex::new("hit-").unwrap();
+        let results = search_text_file(&path, &SearchCriteria::default(), &pattern).unwrap();
+        let locations: Vec<_> = results.iter().map(|r| r.location.as_str()).collect();
+        assert_eq!(locations, ["1行", "3行"]);
+    }
+
+    #[test]
+    fn hits_over_the_limit_are_omitted_with_one_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.txt");
+        std::fs::write(&path, "hit-one\nhit-two\nhit-three\n").unwrap();
+        let pattern = Regex::new("hit-").unwrap();
+        assert_cut_after(2, |limit| {
+            search_text_with_limit(&path, &SearchCriteria::default(), &pattern, limit).unwrap()
+        });
     }
 }

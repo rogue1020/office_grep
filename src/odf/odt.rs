@@ -3,6 +3,7 @@ use regex::Regex;
 use std::path::Path;
 
 use crate::criteria::SearchCriteria;
+use crate::hits::{HitList, MAX_HIT_BYTES};
 use crate::result::{ItemType, MatchResult};
 use crate::xml_util::{Truncated, XmlParseHandler, finish, run_xml_loop};
 use crate::zip_util::shorten_name;
@@ -26,11 +27,24 @@ pub fn search_odt_file_with_warnings(
     criteria: &SearchCriteria,
     pattern: &Regex,
 ) -> Result<(Vec<MatchResult>, Vec<String>), String> {
+    search_odt_with_limit(path, criteria, pattern, MAX_HIT_BYTES)
+}
+
+/// [`search_odt_file_with_warnings`] の本体。上限値はテストで小さい値を渡せるように引数で受ける。
+fn search_odt_with_limit(
+    path: &Path,
+    criteria: &SearchCriteria,
+    pattern: &Regex,
+    limit: usize,
+) -> Result<(Vec<MatchResult>, Vec<String>), String> {
     super::search_odf_file(
         "ODT",
         path,
         criteria,
-        |content, _styles_xml, common, _failures| parse_odt_xml(content, criteria, pattern, common),
+        limit,
+        |content, _styles_xml, common, _failures, hits| {
+            collect_odt_hits(content, criteria, pattern, common, hits)
+        },
     )
 }
 
@@ -101,11 +115,16 @@ struct OdtXmlHandler<'a> {
     hidden_para_suppressed: bool,
     hidden_text_skip_depth: u32,
 
-    results: Vec<MatchResult>,
+    hits: &'a mut HitList,
 }
 
 impl<'a> OdtXmlHandler<'a> {
-    fn new(criteria: &'a SearchCriteria, pattern: &'a Regex, common_styles: &'a StyleMap) -> Self {
+    fn new(
+        criteria: &'a SearchCriteria,
+        pattern: &'a Regex,
+        common_styles: &'a StyleMap,
+        hits: &'a mut HitList,
+    ) -> Self {
         Self {
             criteria,
             pattern,
@@ -138,7 +157,7 @@ impl<'a> OdtXmlHandler<'a> {
             hidden_section_stack: Vec::new(),
             hidden_para_suppressed: false,
             hidden_text_skip_depth: 0,
-            results: Vec::new(),
+            hits,
         }
     }
 
@@ -399,7 +418,7 @@ impl XmlParseHandler for OdtXmlHandler<'_> {
                 if self.annotation_depth > 0 && self.inner.depth > 0 {
                     if self.inner.end() {
                         push_if_match(
-                            &mut self.results,
+                            self.hits,
                             &self.inner.buf,
                             self.pattern,
                             self.criteria,
@@ -411,7 +430,7 @@ impl XmlParseHandler for OdtXmlHandler<'_> {
                 } else if self.outer.depth > 0 && self.outer.end() {
                     if !self.hidden_para_suppressed {
                         push_if_match(
-                            &mut self.results,
+                            self.hits,
                             &self.outer.buf,
                             self.pattern,
                             self.criteria,
@@ -429,16 +448,30 @@ impl XmlParseHandler for OdtXmlHandler<'_> {
     }
 }
 
-/// content.xml を解析して MatchResult のリストを返す（ユニットテスト用に公開）
+/// content.xml を解析して、ヒットを `hits` に加える
+pub(crate) fn collect_odt_hits(
+    xml: &str,
+    criteria: &SearchCriteria,
+    pattern: &Regex,
+    common_styles: &StyleMap,
+    hits: &mut HitList,
+) -> Result<(), Truncated<()>> {
+    let mut handler = OdtXmlHandler::new(criteria, pattern, common_styles, hits);
+    let r = run_xml_loop(xml, &mut handler);
+    finish(r, ())
+}
+
+/// [`collect_odt_hits`] の結果を `Vec` で受け取る（ユニットテスト用）
+#[cfg(test)]
 pub(crate) fn parse_odt_xml(
     xml: &str,
     criteria: &SearchCriteria,
     pattern: &Regex,
     common_styles: &StyleMap,
 ) -> Result<Vec<MatchResult>, Truncated<Vec<MatchResult>>> {
-    let mut handler = OdtXmlHandler::new(criteria, pattern, common_styles);
-    let r = run_xml_loop(xml, &mut handler);
-    finish(r, handler.results)
+    let mut hits = HitList::new(Path::new(""), MAX_HIT_BYTES);
+    let r = collect_odt_hits(xml, criteria, pattern, common_styles, &mut hits);
+    crate::xml_util::map_partial(r, |()| hits.into_results(Vec::new()).0)
 }
 
 pub(crate) struct OdtParser;
@@ -449,14 +482,6 @@ impl crate::parser_registry::FileSearcher for OdtParser {
     }
     fn format(&self) -> crate::file_format::FileFormat {
         crate::file_format::FileFormat::Word
-    }
-    fn search(
-        &self,
-        path: &std::path::Path,
-        criteria: &crate::criteria::SearchCriteria,
-        pattern: &regex::Regex,
-    ) -> Result<Vec<crate::result::MatchResult>, String> {
-        search_odt_file(path, criteria, pattern)
     }
     fn search_with_warnings(
         &self,
@@ -967,5 +992,29 @@ mod tests {
             hits(&format!("{}{}", table("T1"), table("T2")), &make_criteria()),
             found(&[("T1", "行1列1", "KEYT1"), ("T2", "行1列1", "KEYT2")])
         );
+    }
+}
+
+/// 1 ファイルのヒットの合計の上限（`hits.rs`）で、結果が途中で止まること。
+#[cfg(test)]
+mod hit_limit_tests {
+    use super::*;
+    use crate::hits::testing::assert_cut_after;
+
+    #[test]
+    fn hits_over_the_limit_are_omitted_with_one_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.odt");
+        crate::hits::testing::write_zip(
+            &path,
+            &[(
+                "content.xml",
+                r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"><office:body><office:text><text:p>hit-one</text:p><text:p>hit-two</text:p><text:p>hit-three</text:p></office:text></office:body></office:document-content>"#,
+            )],
+        );
+        let pattern = regex::Regex::new("hit-").unwrap();
+        assert_cut_after(2, |limit| {
+            search_odt_with_limit(&path, &SearchCriteria::default(), &pattern, limit).unwrap()
+        });
     }
 }

@@ -5,6 +5,7 @@ pub mod excel;
 pub mod file_format;
 #[doc(hidden)]
 pub mod folder_check;
+mod hits;
 pub mod matcher;
 pub mod odf;
 pub mod office_opener;

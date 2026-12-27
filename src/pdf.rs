@@ -2,7 +2,8 @@ use regex::Regex;
 use std::path::Path;
 
 use crate::criteria::SearchCriteria;
-use crate::matcher::{MATCH_CONTEXT_CHARS, highlight_match};
+use crate::hits::{HitList, MAX_HIT_BYTES};
+use crate::matcher::MATCH_CONTEXT_CHARS;
 use crate::result::{ItemType, MatchResult};
 
 /// 抽出テキストがスキャンPDF（テキスト未検出）かどうかを判定する
@@ -32,6 +33,16 @@ pub fn search_pdf_file_with_warnings(
     file_path: &Path,
     criteria: &SearchCriteria,
     pattern: &Regex,
+) -> Result<(Vec<MatchResult>, Vec<String>), String> {
+    search_pdf_with_limit(file_path, criteria, pattern, MAX_HIT_BYTES)
+}
+
+/// [`search_pdf_file_with_warnings`] の本体。上限値はテストで小さい値を渡せるように引数で受ける。
+fn search_pdf_with_limit(
+    file_path: &Path,
+    criteria: &SearchCriteria,
+    pattern: &Regex,
+    limit: usize,
 ) -> Result<(Vec<MatchResult>, Vec<String>), String> {
     // ファイルを読み込んで即座にクローズ（ファイルロックを持ち続けない）
     let bytes =
@@ -78,24 +89,15 @@ pub fn search_pdf_file_with_warnings(
     // 「スキャンPDF」と誤診断させないため。詳細: resolve_extraction_result）
     let text = resolve_extraction_result(text, first_page_err)?;
 
-    let file_path_str = file_path.to_string_lossy().into_owned();
-    let file_name = file_path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_string();
-
-    let results = search_pdf_text(&text, &file_path_str, &file_name, criteria, pattern);
-    Ok((
-        results,
-        partial_failure_warning(&failed_pages).into_iter().collect(),
-    ))
+    let mut hits = HitList::new(file_path, limit);
+    collect_pdf_hits(&text, criteria, pattern, &mut hits);
+    Ok(hits.into_results(partial_failure_warning(&failed_pages).into_iter().collect()))
 }
 
 /// 各ページを `extract_page` で抽出し、`\x0C`（form feed）で連結する。
 ///
 /// 失敗したページは空文字列として扱い、`\x0C` 区切りのスロットは維持する
-/// （後段の `search_pdf_text` が `\x0C` の位置からページ番号を復元するため、
+/// （後段の `collect_pdf_hits` が `\x0C` の位置からページ番号を復元するため、
 /// 失敗ページを詰めてしまうと後続ページの「ページN」表示がずれる）。
 /// 全ページが失敗した場合のみ、最初の失敗理由をそのまま Err で返す
 /// （呼び出し元が既にメッセージを整形済みのため、ここでは追加の整形をしない）。
@@ -209,7 +211,7 @@ fn line_number_of(text: &str, char_index: usize) -> usize {
     text.chars().take(char_index).filter(|c| *c == '\n').count() + 1
 }
 
-/// 抽出済みテキストを検索してマッチ結果を返す（テスト可能な純粋ロジック）
+/// 抽出済みテキストを検索して、ヒットを `hits` に加える
 ///
 /// `pattern` は呼び出し側（`searcher.rs::compile_patterns`）が「照合するパターン」の
 /// 単一の経路として渡したものをそのまま使う。`pdf_fuzzy_whitespace` が有効な場合の
@@ -221,14 +223,7 @@ fn line_number_of(text: &str, char_index: usize) -> usize {
 /// 常に主検索語で照合されてしまい、主検索にヒットした PDF はファイル除外パターンが
 /// 非空なら常に除外される既知の不整合（DP-PDF-5）があった。詳細・修正方式は
 /// `ARCHITECTURE.md` DP-PDF-5 を参照。
-pub(crate) fn search_pdf_text(
-    text: &str,
-    file_path_str: &str,
-    file_name: &str,
-    criteria: &SearchCriteria,
-    pattern: &Regex,
-) -> Vec<MatchResult> {
-    let mut results = Vec::new();
+fn collect_pdf_hits(text: &str, criteria: &SearchCriteria, pattern: &Regex, hits: &mut HitList) {
     let effective_pattern = pattern;
 
     // \x0C (form feed) がある場合はページ単位で分割、ない場合は行単位
@@ -236,6 +231,9 @@ pub(crate) fn search_pdf_text(
     let by_page = pages.len() > 1;
 
     for (page_idx, page_text) in pages.iter().enumerate() {
+        if hits.is_full() {
+            break;
+        }
         let page_num = page_idx + 1;
         let section = if by_page {
             format!("ページ{}", page_num)
@@ -252,31 +250,28 @@ pub(crate) fn search_pdf_text(
         if criteria.pdf_fuzzy_whitespace && !criteria.use_regex {
             let page_chars: Vec<char> = page_text.chars().collect();
             let mut from_char = 0usize;
-            while let Some(m) = crate::matcher::highlight_match_from(
-                page_text,
-                effective_pattern,
-                criteria.ignore_width(),
-                MATCH_CONTEXT_CHARS,
-                from_char,
-            ) {
+            while !hits.is_full()
+                && let Some(m) = crate::matcher::highlight_match_from(
+                    page_text,
+                    effective_pattern,
+                    criteria.ignore_width(),
+                    MATCH_CONTEXT_CHARS,
+                    from_char,
+                )
+            {
                 let location = if by_page {
                     String::new()
                 } else {
                     format!("行{}", line_number_of(page_text, m.start))
                 };
-                results.push(MatchResult {
-                    file_path: file_path_str.to_string(),
-                    file_name: file_name.to_string(),
-                    sheet_or_section: section.clone(),
+                hits.push(
+                    section.as_str(),
                     location,
-                    item_type: ItemType::PdfContent,
+                    ItemType::PdfContent,
                     // 該当箇所列は1行のラベルで描画されるため改行を空白に潰す
-                    highlighted: flatten_newlines(&m.highlighted),
-                    full_value: flatten_newlines(&spanning_lines(page_text, m.start, m.end))
-                        .trim()
-                        .to_string(),
-                    matched_terms: Vec::new(),
-                });
+                    flatten_newlines(&m.highlighted),
+                    flatten_newlines(&spanning_lines(page_text, m.start, m.end)).trim(),
+                );
                 // 次の検索開始位置はマッチ末尾ではなく、マッチが跨る行範囲の末尾まで
                 // 進める。同一行範囲内の2件目以降は報告しない（行モードと同じ粒度。
                 // A2 で複数語が同じ行にあるとき1行にまとめるため。Important 2,
@@ -288,36 +283,49 @@ pub(crate) fn search_pdf_text(
         }
 
         for (line_idx, line) in page_text.lines().enumerate() {
+            if hits.is_full() {
+                break;
+            }
             let line = line.trim();
             if line.is_empty() {
                 continue;
             }
-            if let Some(highlighted) = highlight_match(
-                line,
-                effective_pattern,
-                criteria.ignore_width(),
-                MATCH_CONTEXT_CHARS,
-            ) {
+            if let Some(highlighted) =
+                hits.highlight(line, effective_pattern, criteria.ignore_width())
+            {
                 let location = if by_page {
                     String::new()
                 } else {
                     format!("行{}", line_idx + 1)
                 };
-                results.push(MatchResult {
-                    file_path: file_path_str.to_string(),
-                    file_name: file_name.to_string(),
-                    sheet_or_section: section.clone(),
+                hits.push(
+                    section.as_str(),
                     location,
-                    item_type: ItemType::PdfContent,
+                    ItemType::PdfContent,
                     highlighted,
-                    full_value: line.to_string(),
-                    matched_terms: Vec::new(),
-                });
+                    line,
+                );
             }
         }
     }
+}
 
-    results
+/// [`collect_pdf_hits`] の結果を `Vec` で受け取る（ユニットテスト用）
+#[cfg(test)]
+pub(crate) fn search_pdf_text(
+    text: &str,
+    file_path_str: &str,
+    file_name: &str,
+    criteria: &SearchCriteria,
+    pattern: &Regex,
+) -> Vec<MatchResult> {
+    let mut hits = HitList::with_names(
+        file_path_str.to_string(),
+        file_name.to_string(),
+        MAX_HIT_BYTES,
+    );
+    collect_pdf_hits(text, criteria, pattern, &mut hits);
+    hits.into_results(Vec::new()).0
 }
 
 pub(crate) struct PdfParser;
@@ -328,14 +336,6 @@ impl crate::parser_registry::FileSearcher for PdfParser {
     }
     fn format(&self) -> crate::file_format::FileFormat {
         crate::file_format::FileFormat::Pdf
-    }
-    fn search(
-        &self,
-        path: &std::path::Path,
-        criteria: &crate::criteria::SearchCriteria,
-        pattern: &regex::Regex,
-    ) -> Result<Vec<crate::result::MatchResult>, String> {
-        search_pdf_file(path, criteria, pattern)
     }
     fn search_with_warnings(
         &self,
@@ -873,5 +873,76 @@ mod tests {
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].location, "行2");
+    }
+}
+
+/// 1 ファイルのヒットの合計の上限（`hits.rs`）で、結果が途中で止まること。
+#[cfg(test)]
+mod hit_limit_tests {
+    use super::*;
+    use crate::hits::testing::assert_cut_after;
+
+    /// 3 行を 1 ページに描いた、最小構成の PDF
+    fn write_pdf(path: &Path) {
+        let content =
+            "BT /F1 12 Tf 100 700 Td (hit-one) Tj 0 -30 Td (hit-two) Tj 0 -30 Td (hit-three) Tj ET";
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+             /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"
+                .to_string(),
+            format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len() + 1
+            ),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>".to_string(),
+        ];
+        let mut out = "%PDF-1.4\n".to_string();
+        let mut offsets = Vec::new();
+        for (i, obj) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out += &format!("{} 0 obj\n{obj}\nendobj\n", i + 1);
+        }
+        let xref = out.len();
+        out += &format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+        for offset in offsets {
+            out += &format!("{offset:010} 00000 n \n");
+        }
+        out += &format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        );
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn hits_below_the_default_limit_are_all_returned_without_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.pdf");
+        write_pdf(&path);
+        let pattern = Regex::new("hit-").unwrap();
+        let (results, warnings) =
+            search_pdf_file_with_warnings(&path, &SearchCriteria::default(), &pattern).unwrap();
+        assert_eq!(results.len(), 3);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn hits_over_the_limit_are_omitted_with_one_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.pdf");
+        write_pdf(&path);
+        let pattern = Regex::new("hit-").unwrap();
+        // 行ごとに照合する場合と、ページ全体を照合する場合
+        for pdf_fuzzy_whitespace in [false, true] {
+            let criteria = SearchCriteria {
+                pdf_fuzzy_whitespace,
+                ..Default::default()
+            };
+            assert_cut_after(2, |limit| {
+                search_pdf_with_limit(&path, &criteria, &pattern, limit).unwrap()
+            });
+        }
     }
 }

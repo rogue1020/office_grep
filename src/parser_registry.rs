@@ -3,6 +3,7 @@ use std::path::Path;
 
 use crate::criteria::SearchCriteria;
 use crate::file_format::FileFormat;
+use crate::hits::MAX_HIT_BYTES;
 use crate::result::MatchResult;
 use crate::searcher::FileSearchError;
 
@@ -17,25 +18,17 @@ pub(crate) trait FileSearcher: Send + Sync {
     /// 検索対象フィルタ（`searcher::is_target_extension`）と件数集計で使う。
     /// trait メソッドにしているのは、フォーマット分類をパーサー実装の隣に置くため。
     fn format(&self) -> FileFormat;
-    fn search(
-        &self,
-        path: &Path,
-        criteria: &SearchCriteria,
-        pattern: &Regex,
-    ) -> Result<Vec<MatchResult>, String>;
-    /// [`FileSearcher::search`] に加え、結果を返したうえでの警告（スキップ一覧に載る）を返す。
-    /// 既定は警告なし。一部のページを読めなかったことを伝える PDF（`ARCHITECTURE.md`
-    /// DP-PDF-4）と、一部のパートを読めなかったことを伝える ZIP 系の形式
-    /// （同 DP-PARSER-16）が上書きする。
+    /// ファイルを検索し、結果と警告（スキップ一覧に載る）を返す。
+    ///
+    /// 警告は、読めなかったページやパート（`ARCHITECTURE.md` DP-PDF-4・DP-PARSER-16）と、
+    /// ヒットの合計の上限（同 DP-PARSER-21）を伝える。警告を捨てる実装を書き忘れで
+    /// 作れないように、既定の実装は持たない。
     fn search_with_warnings(
         &self,
         path: &Path,
         criteria: &SearchCriteria,
         pattern: &Regex,
-    ) -> Result<(Vec<MatchResult>, Vec<String>), String> {
-        self.search(path, criteria, pattern)
-            .map(|results| (results, Vec::new()))
-    }
+    ) -> Result<(Vec<MatchResult>, Vec<String>), String>;
 }
 
 /// 全パーサーの登録配列。新形式追加時はここに1行追加するだけでよい。
@@ -148,6 +141,19 @@ pub(crate) fn dispatch_with_warnings(
     criteria: &SearchCriteria,
     patterns: &PatternSet<'_>,
 ) -> Result<(Vec<MatchResult>, Vec<String>), FileSearchError> {
+    dispatch_with_fallback_limit(ext, path, criteria, patterns, MAX_HIT_BYTES)
+}
+
+/// [`dispatch_with_warnings`] の本体。`fallback_limit` は未知拡張子のテキスト検索の
+/// ヒットの上限で、テストで小さい値を渡せるように引数で受ける。登録済みのパーサーの
+/// 上限は変えない。
+fn dispatch_with_fallback_limit(
+    ext: &str,
+    path: &Path,
+    criteria: &SearchCriteria,
+    patterns: &PatternSet<'_>,
+    fallback_limit: usize,
+) -> Result<(Vec<MatchResult>, Vec<String>), FileSearchError> {
     match parser_for(ext) {
         Some(parser) => {
             let pattern = if parser.format() == crate::file_format::FileFormat::Pdf {
@@ -161,8 +167,7 @@ pub(crate) fn dispatch_with_warnings(
         }
         None => {
             // 未知拡張子: 先頭512バイトにNULLバイトがあればバイナリ判定
-            binary_or_text_fallback(path, criteria, patterns.general)
-                .map(|results| (results, Vec::new()))
+            binary_or_text_fallback(path, criteria, patterns.general, fallback_limit)
         }
     }
 }
@@ -189,13 +194,15 @@ fn binary_or_text_fallback(
     path: &Path,
     criteria: &SearchCriteria,
     pattern: &Regex,
-) -> Result<Vec<MatchResult>, FileSearchError> {
+    limit: usize,
+) -> Result<(Vec<MatchResult>, Vec<String>), FileSearchError> {
     let is_binary = head_looks_binary(path)
         .map_err(|e| FileSearchError::Skipped(format!("ファイルを開けませんでした: {}", e)))?;
     if is_binary {
         return Err(FileSearchError::Binary(BINARY_CONTENT_REASON.to_string()));
     }
-    crate::text::search_text_file(path, criteria, pattern).map_err(FileSearchError::Skipped)
+    crate::text::search_text_with_limit(path, criteria, pattern, limit)
+        .map_err(FileSearchError::Skipped)
 }
 
 #[cfg(test)]
@@ -321,5 +328,34 @@ mod tests {
     fn xlsb_remains_unsupported() {
         // .xlsb は中身が BIFF12 バイナリのため拡張子追加では動かない（意図的な対象外）
         assert_eq!(format_of("xlsb"), None);
+    }
+}
+
+/// 未知拡張子のテキスト検索でも、上限の警告が呼び出し元まで届くこと。
+#[cfg(test)]
+mod hit_limit_tests {
+    use super::*;
+    use crate::hits::testing::assert_cut_after;
+
+    #[test]
+    fn unknown_extension_text_hits_report_the_limit_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.unknownext");
+        std::fs::write(&path, "hit-one\nhit-two\nhit-three\n").unwrap();
+        let pattern = Regex::new("hit-").unwrap();
+        let patterns = PatternSet {
+            general: &pattern,
+            pdf: &pattern,
+        };
+        assert_cut_after(2, |limit| {
+            dispatch_with_fallback_limit(
+                "unknownext",
+                &path,
+                &SearchCriteria::default(),
+                &patterns,
+                limit,
+            )
+            .unwrap_or_else(|_| panic!("検索に失敗した"))
+        });
     }
 }

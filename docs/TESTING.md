@@ -539,7 +539,7 @@ curl -fsSL -o "$DEST/libreoffice/sc_TableEmptyHeaders.xlsx" "$LO_BASE/sc/qa/unit
   | S-10 | `app.rs`（`crates/gui/src/`内） |
   | S-15 | `app_logic.rs`（判定）、`shell_open.rs`（`src/`内。PIDL と開く前の検査）、`results_view.rs`（`crates/gui/src/`内。開き方） |
   | S-16 | `odf/mod.rs`・`odt.rs`・`ods.rs`・`odp.rs`（`src/`内） |
-  | S-17 | `excel/xlsx.rs`（`src/`内の `shared_hit_limit_tests`） |
+  | S-17 | `hits.rs`、`parser_registry.rs` と各形式のパーサー（`src/`内の `hit_limit_tests` ほか） |
   | S-18 | `xml_util.rs`（`src/`内の `run_xml_loop_stops_beyond_max_depth` ほか） |
   | S-19 | `session.rs`・`searcher.rs`・`result.rs`・`app_logic.rs`（`src/`内）、`app.rs`（`crates/gui/src/`内。検索を始める前に断る動作） |
   | S-20 | `zip_util.rs`・`xml_util.rs`・`searcher.rs`（`src/`内） |

@@ -6,7 +6,7 @@ use std::path::Path;
 
 use super::date_text::{cell_texts, first_match};
 use crate::criteria::SearchCriteria;
-use crate::matcher::{MATCH_CONTEXT_CHARS, highlight_match};
+use crate::hits::{HitList, MAX_HIT_BYTES};
 use crate::result::{ItemType, MatchResult};
 
 /// セルを照合用のテキストの候補にする。照合対象外のセルは `None`。
@@ -50,78 +50,86 @@ pub fn search_xls_file(
     criteria: &SearchCriteria,
     pattern: &Regex,
 ) -> Result<Vec<MatchResult>, String> {
-    let mut results = Vec::new();
-    let fname = file_path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
-    let fp = file_path.to_string_lossy().into_owned();
+    search_xls_file_with_warnings(file_path, criteria, pattern).map(|(results, _)| results)
+}
+
+/// [`search_xls_file`] と同じ検索に加え、結果を省いたときの警告を返す。
+pub fn search_xls_file_with_warnings(
+    file_path: &Path,
+    criteria: &SearchCriteria,
+    pattern: &Regex,
+) -> Result<(Vec<MatchResult>, Vec<String>), String> {
+    search_xls_with_limit(file_path, criteria, pattern, MAX_HIT_BYTES)
+}
+
+/// [`search_xls_file_with_warnings`] の本体。上限値はテストで小さい値を渡せるように
+/// 引数で受ける。
+fn search_xls_with_limit(
+    file_path: &Path,
+    criteria: &SearchCriteria,
+    pattern: &Regex,
+    limit: usize,
+) -> Result<(Vec<MatchResult>, Vec<String>), String> {
+    let mut hits = HitList::new(file_path, limit);
 
     let mut wb = open_xls(file_path).map_err(|e| format!("XLSを開けませんでした: {}", e))?;
 
     let is_1904 = wb.has_1904_epoch();
 
     for sheet_name in wb.sheet_names().to_vec() {
+        // 満杯の後は警告を出すものが残らないので、以降のシートは読まない
+        if hits.is_full() {
+            break;
+        }
         let range = match wb.worksheet_range(&sheet_name) {
             Ok(r) => r,
             Err(_) => continue,
         };
 
         // シート名検索
-        if let Some(h) = highlight_match(
-            &sheet_name,
-            pattern,
-            criteria.ignore_width(),
-            MATCH_CONTEXT_CHARS,
-        ) {
-            results.push(MatchResult {
-                file_path: fp.clone(),
-                file_name: fname.clone(),
-                sheet_or_section: sheet_name.clone(),
-                location: "(シート名)".to_string(),
-                item_type: ItemType::SheetName,
-                highlighted: h,
-                full_value: sheet_name.clone(),
-                matched_terms: Vec::new(),
-            });
+        if let Some(h) = hits.highlight(&sheet_name, pattern, criteria.ignore_width()) {
+            hits.push(
+                sheet_name.as_str(),
+                "(シート名)",
+                ItemType::SheetName,
+                h,
+                sheet_name.as_str(),
+            );
         }
 
-        for (location, highlighted, text) in
-            matching_cells(&range, is_1904, criteria.ignore_width(), pattern)
-        {
-            results.push(MatchResult {
-                file_path: fp.clone(),
-                file_name: fname.clone(),
-                sheet_or_section: sheet_name.clone(),
-                location,
-                item_type: ItemType::Cell,
-                highlighted,
-                full_value: text,
-                matched_terms: Vec::new(),
-            });
-        }
+        push_matching_cells(
+            &range,
+            is_1904,
+            criteria.ignore_width(),
+            pattern,
+            &sheet_name,
+            &mut hits,
+        );
     }
 
-    Ok(results)
+    Ok(hits.into_results(Vec::new()))
 }
 
-/// シートの範囲を走査し、ヒットしたセルの（位置, ハイライト付きテキスト, 全文）を返す。
+/// シートの範囲を走査し、ヒットしたセルを 1 件ずつ `hits` に加える。
 ///
 /// calamine の `Range` は、使われている最小の行・列（`start()`）から始まる。行・列の添字に
 /// その始点を足さないと、最初のデータが B3 にあるシートの B3 が「A1」と表示される。
-fn matching_cells(
+fn push_matching_cells(
     range: &calamine::Range<Data>,
     is_1904: bool,
     ignore_width: bool,
     pattern: &Regex,
-) -> Vec<(String, String, String)> {
-    let mut found = Vec::new();
+    sheet_name: &str,
+    hits: &mut HitList,
+) {
     let Some((start_row, start_col)) = range.start() else {
-        return found; // 空のシート
+        return; // 空のシート
     };
     for (row_idx, row) in range.rows().enumerate() {
         for (col_idx, cell) in row.iter().enumerate() {
+            if hits.is_full() {
+                return;
+            }
             let Some(texts) = cell_search_texts(cell, is_1904) else {
                 continue;
             };
@@ -131,11 +139,34 @@ fn matching_cells(
             if let Some((h, text)) = first_match(texts, pattern, ignore_width) {
                 let col_letter = col_num_to_letter(start_col as usize + col_idx);
                 let row_number = start_row as usize + row_idx + 1;
-                found.push((format!("{}{}", col_letter, row_number), h, text));
+                hits.push(
+                    sheet_name,
+                    format!("{}{}", col_letter, row_number),
+                    ItemType::Cell,
+                    h,
+                    text,
+                );
             }
         }
     }
-    found
+}
+
+/// [`push_matching_cells`] の結果を（位置, ハイライト付きテキスト, 全文）で受け取る
+/// （ユニットテスト用）
+#[cfg(test)]
+fn matching_cells(
+    range: &calamine::Range<Data>,
+    is_1904: bool,
+    ignore_width: bool,
+    pattern: &Regex,
+) -> Vec<(String, String, String)> {
+    let mut hits = HitList::new(Path::new(""), MAX_HIT_BYTES);
+    push_matching_cells(range, is_1904, ignore_width, pattern, "", &mut hits);
+    hits.into_results(Vec::new())
+        .0
+        .into_iter()
+        .map(|r| (r.location, r.highlighted, r.full_value))
+        .collect()
 }
 
 /// 列インデックス（0始まり）を Excel 列文字に変換する
@@ -161,13 +192,13 @@ impl crate::parser_registry::FileSearcher for ExcelXlsParser {
     fn format(&self) -> crate::file_format::FileFormat {
         crate::file_format::FileFormat::Excel
     }
-    fn search(
+    fn search_with_warnings(
         &self,
         path: &std::path::Path,
         criteria: &crate::criteria::SearchCriteria,
         pattern: &regex::Regex,
-    ) -> Result<Vec<crate::result::MatchResult>, String> {
-        search_xls_file(path, criteria, pattern)
+    ) -> Result<(Vec<crate::result::MatchResult>, Vec<String>), String> {
+        search_xls_file_with_warnings(path, criteria, pattern)
     }
 }
 
@@ -585,5 +616,37 @@ mod tests {
     fn col_num_to_letter_boundary() {
         // BA = 52
         assert_eq!(col_num_to_letter(52), "BA");
+    }
+}
+
+/// 1 ファイルのヒットの合計の上限（`hits.rs`）で、結果が途中で止まること。
+#[cfg(test)]
+mod hit_limit_tests {
+    use super::*;
+    use crate::hits::testing::assert_cut_after;
+
+    #[test]
+    fn registered_parser_returns_hits_without_warning_below_the_limit() {
+        use crate::parser_registry::FileSearcher as _;
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/test_sample.xls");
+        let pattern = Regex::new(".").unwrap();
+        let (results, warnings) = ExcelXlsParser
+            .search_with_warnings(&path, &SearchCriteria::default(), &pattern)
+            .unwrap();
+        assert_eq!(results[0].item_type, ItemType::SheetName);
+        assert!(results.iter().any(|r| r.item_type == ItemType::Cell));
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn hits_over_the_limit_are_omitted_with_one_warning() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/test_sample.xls");
+        // すべての文字に一致させて、シート名とセルの両方をヒットにする
+        let pattern = Regex::new(".").unwrap();
+        for kept in [1, 2] {
+            assert_cut_after(kept, |limit| {
+                search_xls_with_limit(&path, &SearchCriteria::default(), &pattern, limit).unwrap()
+            });
+        }
     }
 }

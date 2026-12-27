@@ -140,7 +140,7 @@ fn content_cell_by_cell() -> String {
 /// `search_pdf_file` は `dispatch()` を経由しない直接呼び出しのため、実際の検索経路
 /// （`searcher.rs::compile_patterns`）が fuzzy=true のとき `build_fuzzy_pdf_pattern` で
 /// 変換したパターンを渡す、という配線をここでも再現する必要がある
-/// （DP-PDF-5 修正前は `search_pdf_text` 内部で `criteria.search_pattern` から
+/// （DP-PDF-5 修正前は `pdf.rs` の内部で `criteria.search_pattern` から
 /// 独自に再構築していたため、ここで渡す `pattern` の中身は無視されていた。
 /// 修正後は渡した `pattern` がそのまま使われるため、意図的に追従する）。
 fn hit_count(content: &str, word: &str, fuzzy: bool) -> usize {

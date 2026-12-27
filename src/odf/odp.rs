@@ -3,8 +3,9 @@ use regex::Regex;
 use std::path::Path;
 
 use crate::criteria::SearchCriteria;
+use crate::hits::{HitList, MAX_HIT_BYTES};
 use crate::result::{ItemType, MatchResult};
-use crate::xml_util::{Truncated, XmlParseHandler, finish, map_partial, run_xml_loop};
+use crate::xml_util::{Truncated, XmlParseHandler, finish, run_xml_loop};
 
 use super::context::StrikeStack;
 use super::push_if_match;
@@ -25,26 +26,32 @@ pub fn search_odp_file_with_warnings(
     criteria: &SearchCriteria,
     pattern: &Regex,
 ) -> Result<(Vec<MatchResult>, Vec<String>), String> {
+    search_odp_with_limit(path, criteria, pattern, MAX_HIT_BYTES)
+}
+
+/// [`search_odp_file_with_warnings`] の本体。上限値はテストで小さい値を渡せるように引数で受ける。
+fn search_odp_with_limit(
+    path: &Path,
+    criteria: &SearchCriteria,
+    pattern: &Regex,
+    limit: usize,
+) -> Result<(Vec<MatchResult>, Vec<String>), String> {
     super::search_odf_file(
         "ODP",
         path,
         criteria,
-        |content, styles_xml, common, failures| {
-            let content_results = parse_odp_xml(content, criteria, pattern, common);
+        limit,
+        |content, styles_xml, common, failures, hits| {
+            let content_result = collect_odp_hits(content, criteria, pattern, common, hits);
             // マスタースライド（styles.xml の office:master-styles > style:master-page）。
             // 打ち切りは警告にして、読めた分で続ける
-            let masters = if styles_xml.is_empty() {
-                Vec::new()
-            } else {
+            if !styles_xml.is_empty() {
                 failures.absorb(
                     "styles.xml",
-                    parse_odp_masters(styles_xml, criteria, pattern),
-                )
-            };
-            map_partial(content_results, |mut results| {
-                results.extend(masters);
-                results
-            })
+                    collect_odp_masters_hits(styles_xml, criteria, pattern, hits),
+                );
+            }
+            content_result
         },
     )
 }
@@ -81,7 +88,7 @@ struct OdpXmlHandler<'a> {
     /// 入れ子のページに入る前の状態
     outer_pages: Vec<PageState>,
 
-    results: Vec<MatchResult>,
+    hits: &'a mut HitList,
 }
 
 /// `<draw:page>` ごとの状態
@@ -126,7 +133,12 @@ impl Default for PageState {
 }
 
 impl<'a> OdpXmlHandler<'a> {
-    fn new(criteria: &'a SearchCriteria, pattern: &'a Regex, common_styles: &'a StyleMap) -> Self {
+    fn new(
+        criteria: &'a SearchCriteria,
+        pattern: &'a Regex,
+        common_styles: &'a StyleMap,
+        hits: &'a mut HitList,
+    ) -> Self {
         Self {
             criteria,
             pattern,
@@ -139,7 +151,7 @@ impl<'a> OdpXmlHandler<'a> {
             annot_para: 0,
             page: PageState::default(),
             outer_pages: Vec::new(),
-            results: Vec::new(),
+            hits,
         }
     }
 }
@@ -244,7 +256,7 @@ impl XmlParseHandler for OdpXmlHandler<'_> {
                     page.inner_p_depth -= 1;
                     if page.inner_p_depth == 0 {
                         push_if_match(
-                            &mut self.results,
+                            self.hits,
                             &page.inner_buf,
                             self.pattern,
                             self.criteria,
@@ -257,7 +269,7 @@ impl XmlParseHandler for OdpXmlHandler<'_> {
                     page.outer_p_depth -= 1;
                     if page.outer_p_depth == 0 {
                         push_if_match(
-                            &mut self.results,
+                            self.hits,
                             &page.outer_buf,
                             self.pattern,
                             self.criteria,
@@ -273,16 +285,30 @@ impl XmlParseHandler for OdpXmlHandler<'_> {
     }
 }
 
-/// content.xml からスライド・ノート・コメントを抽出する
+/// content.xml からスライド・ノート・コメントを抽出し、`hits` に加える
+pub(crate) fn collect_odp_hits(
+    xml: &str,
+    criteria: &SearchCriteria,
+    pattern: &Regex,
+    common_styles: &StyleMap,
+    hits: &mut HitList,
+) -> Result<(), Truncated<()>> {
+    let mut handler = OdpXmlHandler::new(criteria, pattern, common_styles, hits);
+    let r = run_xml_loop(xml, &mut handler);
+    finish(r, ())
+}
+
+/// [`collect_odp_hits`] の結果を `Vec` で受け取る（ユニットテスト用）
+#[cfg(test)]
 pub(crate) fn parse_odp_xml(
     xml: &str,
     criteria: &SearchCriteria,
     pattern: &Regex,
     common_styles: &StyleMap,
 ) -> Result<Vec<MatchResult>, Truncated<Vec<MatchResult>>> {
-    let mut handler = OdpXmlHandler::new(criteria, pattern, common_styles);
-    let r = run_xml_loop(xml, &mut handler);
-    finish(r, handler.results)
+    let mut hits = HitList::new(Path::new(""), MAX_HIT_BYTES);
+    let r = collect_odp_hits(xml, criteria, pattern, common_styles, &mut hits);
+    crate::xml_util::map_partial(r, |()| hits.into_results(Vec::new()).0)
 }
 
 // 状態遷移:
@@ -305,11 +331,11 @@ struct OdpMasterHandler<'a> {
     para_num: usize,
     strike: StrikeStack,
 
-    results: Vec<MatchResult>,
+    hits: &'a mut HitList,
 }
 
 impl<'a> OdpMasterHandler<'a> {
-    fn new(criteria: &'a SearchCriteria, pattern: &'a Regex) -> Self {
+    fn new(criteria: &'a SearchCriteria, pattern: &'a Regex, hits: &'a mut HitList) -> Self {
         Self {
             criteria,
             pattern,
@@ -319,7 +345,7 @@ impl<'a> OdpMasterHandler<'a> {
             p_buf: String::new(),
             para_num: 0,
             strike: StrikeStack::default(),
-            results: Vec::new(),
+            hits,
         }
     }
 }
@@ -372,7 +398,7 @@ impl XmlParseHandler for OdpMasterHandler<'_> {
                 self.p_depth -= 1;
                 if self.p_depth == 0 {
                     push_if_match(
-                        &mut self.results,
+                        self.hits,
                         &self.p_buf,
                         self.pattern,
                         self.criteria,
@@ -387,15 +413,28 @@ impl XmlParseHandler for OdpMasterHandler<'_> {
     }
 }
 
-/// styles.xml のマスタースライドテキストを抽出する
+/// styles.xml のマスタースライドテキストを抽出し、`hits` に加える
+pub(crate) fn collect_odp_masters_hits(
+    xml: &str,
+    criteria: &SearchCriteria,
+    pattern: &Regex,
+    hits: &mut HitList,
+) -> Result<(), Truncated<()>> {
+    let mut handler = OdpMasterHandler::new(criteria, pattern, hits);
+    let r = run_xml_loop(xml, &mut handler);
+    finish(r, ())
+}
+
+/// [`collect_odp_masters_hits`] の結果を `Vec` で受け取る（ユニットテスト用）
+#[cfg(test)]
 pub(crate) fn parse_odp_masters(
     xml: &str,
     criteria: &SearchCriteria,
     pattern: &Regex,
 ) -> Result<Vec<MatchResult>, Truncated<Vec<MatchResult>>> {
-    let mut handler = OdpMasterHandler::new(criteria, pattern);
-    let r = run_xml_loop(xml, &mut handler);
-    finish(r, handler.results)
+    let mut hits = HitList::new(Path::new(""), MAX_HIT_BYTES);
+    let r = collect_odp_masters_hits(xml, criteria, pattern, &mut hits);
+    crate::xml_util::map_partial(r, |()| hits.into_results(Vec::new()).0)
 }
 
 pub(crate) struct OdpParser;
@@ -406,14 +445,6 @@ impl crate::parser_registry::FileSearcher for OdpParser {
     }
     fn format(&self) -> crate::file_format::FileFormat {
         crate::file_format::FileFormat::PowerPoint
-    }
-    fn search(
-        &self,
-        path: &std::path::Path,
-        criteria: &crate::criteria::SearchCriteria,
-        pattern: &regex::Regex,
-    ) -> Result<Vec<crate::result::MatchResult>, String> {
-        search_odp_file(path, criteria, pattern)
     }
     fn search_with_warnings(
         &self,
@@ -664,5 +695,35 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+/// 1 ファイルのヒットの合計の上限（`hits.rs`）で、結果が途中で止まること。
+#[cfg(test)]
+mod hit_limit_tests {
+    use super::*;
+    use crate::hits::testing::assert_cut_after;
+
+    #[test]
+    fn content_and_masters_share_one_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.odp");
+        crate::hits::testing::write_zip(
+            &path,
+            &[
+                (
+                    "content.xml",
+                    r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"><office:body><office:presentation><draw:page><draw:text-box><text:p>hit-one</text:p><text:p>hit-two</text:p></draw:text-box></draw:page></office:presentation></office:body></office:document-content>"#,
+                ),
+                (
+                    "styles.xml",
+                    r#"<office:document-styles xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"><office:master-styles><style:master-page><text:p>hit-master-one</text:p><text:p>hit-master-two</text:p></style:master-page></office:master-styles></office:document-styles>"#,
+                ),
+            ],
+        );
+        let pattern = regex::Regex::new("hit-").unwrap();
+        assert_cut_after(3, |limit| {
+            search_odp_with_limit(&path, &SearchCriteria::default(), &pattern, limit).unwrap()
+        });
     }
 }

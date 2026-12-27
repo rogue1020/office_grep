@@ -5,7 +5,7 @@ use std::path::Path;
 use zip::ZipArchive;
 
 use crate::criteria::SearchCriteria;
-use crate::matcher::{MATCH_CONTEXT_CHARS, highlight_match};
+use crate::hits::{HitList, MAX_HIT_BYTES};
 use crate::opc::{Package, kind};
 use crate::result::{ItemType, MatchResult};
 use crate::xml_util::{
@@ -572,14 +572,18 @@ pub fn search_docx_file_with_warnings(
     criteria: &SearchCriteria,
     pattern: &Regex,
 ) -> Result<(Vec<MatchResult>, Vec<String>), String> {
+    search_docx_with_limit(file_path, criteria, pattern, MAX_HIT_BYTES)
+}
+
+/// [`search_docx_file_with_warnings`] の本体。上限値はテストで小さい値を渡せるように引数で受ける。
+fn search_docx_with_limit(
+    file_path: &Path,
+    criteria: &SearchCriteria,
+    pattern: &Regex,
+    limit: usize,
+) -> Result<(Vec<MatchResult>, Vec<String>), String> {
     let mut failures = PartFailures::default();
-    let mut results = Vec::new();
-    let fname = file_path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
-    let fp = file_path.to_string_lossy().into_owned();
+    let mut hits = HitList::new(file_path, limit);
 
     let file =
         std::fs::File::open(file_path).map_err(|e| format!("ファイルを開けませんでした: {}", e))?;
@@ -598,19 +602,8 @@ pub fn search_docx_file_with_warnings(
         if text.is_empty() {
             return;
         }
-        if let Some(h) =
-            highlight_match(text, pattern, criteria.ignore_width(), MATCH_CONTEXT_CHARS)
-        {
-            results.push(MatchResult {
-                file_path: fp.clone(),
-                file_name: fname.clone(),
-                sheet_or_section: section.to_string(),
-                location: location.to_string(),
-                item_type,
-                highlighted: h,
-                full_value: text.to_string(),
-                matched_terms: Vec::new(),
-            });
+        if let Some(h) = hits.highlight(text, pattern, criteria.ignore_width()) {
+            hits.push(section, location, item_type, h, text);
         }
     };
 
@@ -890,7 +883,7 @@ pub fn search_docx_file_with_warnings(
         }
     }
 
-    Ok((results, failures.into_warnings()))
+    Ok(hits.into_results(failures.into_warnings()))
 }
 
 pub(crate) struct DocxParser;
@@ -901,14 +894,6 @@ impl crate::parser_registry::FileSearcher for DocxParser {
     }
     fn format(&self) -> crate::file_format::FileFormat {
         crate::file_format::FileFormat::Word
-    }
-    fn search(
-        &self,
-        path: &std::path::Path,
-        criteria: &crate::criteria::SearchCriteria,
-        pattern: &regex::Regex,
-    ) -> Result<Vec<crate::result::MatchResult>, String> {
-        search_docx_file(path, criteria, pattern)
     }
     fn search_with_warnings(
         &self,
@@ -1615,5 +1600,29 @@ mod truncation_tests {
                 && warnings[0].contains("XML が途中で壊れています"),
             "{warnings:?}"
         );
+    }
+}
+
+/// 1 ファイルのヒットの合計の上限（`hits.rs`）で、結果が途中で止まること。
+#[cfg(test)]
+mod hit_limit_tests {
+    use super::*;
+    use crate::hits::testing::assert_cut_after;
+
+    #[test]
+    fn hits_over_the_limit_are_omitted_with_one_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.docx");
+        crate::hits::testing::write_zip(
+            &path,
+            &[(
+                "word/document.xml",
+                r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>hit-one</w:t></w:r></w:p><w:p><w:r><w:t>hit-two</w:t></w:r></w:p><w:p><w:r><w:t>hit-three</w:t></w:r></w:p></w:body></w:document>"#,
+            )],
+        );
+        let pattern = regex::Regex::new("hit-").unwrap();
+        assert_cut_after(2, |limit| {
+            search_docx_with_limit(&path, &SearchCriteria::default(), &pattern, limit).unwrap()
+        });
     }
 }

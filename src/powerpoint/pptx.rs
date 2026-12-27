@@ -5,7 +5,7 @@ use std::path::Path;
 use zip::ZipArchive;
 
 use crate::criteria::SearchCriteria;
-use crate::matcher::{MATCH_CONTEXT_CHARS, highlight_match};
+use crate::hits::{HitList, MAX_HIT_BYTES};
 use crate::opc::{Kind, Package, Unreadable, kind};
 use crate::result::{ItemType, MatchResult};
 use crate::xml_util::{
@@ -502,51 +502,30 @@ pub fn search_pptx_file_with_warnings(
     criteria: &SearchCriteria,
     pattern: &Regex,
 ) -> Result<(Vec<MatchResult>, Vec<String>), String> {
+    search_pptx_with_limit(file_path, criteria, pattern, MAX_HIT_BYTES)
+}
+
+/// [`search_pptx_file_with_warnings`] の本体。上限値はテストで小さい値を渡せるように引数で受ける。
+fn search_pptx_with_limit(
+    file_path: &Path,
+    criteria: &SearchCriteria,
+    pattern: &Regex,
+    limit: usize,
+) -> Result<(Vec<MatchResult>, Vec<String>), String> {
     let mut failures = PartFailures::default();
-    let mut results = Vec::new();
+    let mut hits = HitList::new(file_path, limit);
 
     let file =
         std::fs::File::open(file_path).map_err(|e| format!("ファイルを開けませんでした: {}", e))?;
     let mut zf = ZipArchive::new(file).map_err(|e| format!("ZIP展開失敗: {}", e))?;
-
-    let file_path_str = file_path.to_string_lossy().into_owned();
-    let file_name = file_path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_string();
-
-    let add = |results: &mut Vec<MatchResult>,
-               sheet: &str,
-               loc: String,
-               item_type: ItemType,
-               h: String,
-               val: String| {
-        results.push(MatchResult {
-            file_path: file_path_str.clone(),
-            file_name: file_name.clone(),
-            sheet_or_section: sheet.to_string(),
-            location: loc,
-            item_type,
-            highlighted: h,
-            full_value: val,
-            matched_terms: Vec::new(),
-        });
-    };
 
     // パートの索引と `_rels/.rels`
     let package = Package::new(&mut zf, &mut failures);
 
     // --- ドキュメントプロパティ ---
     for (field, value) in read_package_doc_props(&package, &mut zf, &mut failures) {
-        if let Some(h) = highlight_match(
-            &value,
-            pattern,
-            criteria.ignore_width(),
-            MATCH_CONTEXT_CHARS,
-        ) {
-            add(
-                &mut results,
+        if let Some(h) = hits.highlight(&value, pattern, criteria.ignore_width()) {
+            hits.push(
                 "ドキュメントプロパティ",
                 field,
                 ItemType::Property,
@@ -564,11 +543,8 @@ pub fn search_pptx_file_with_warnings(
             &presentation,
             collect_attr_values(&pres_xml, &["section"], "name"),
         ) {
-            if let Some(h) =
-                highlight_match(&name, pattern, criteria.ignore_width(), MATCH_CONTEXT_CHARS)
-            {
-                add(
-                    &mut results,
+            if let Some(h) = hits.highlight(&name, pattern, criteria.ignore_width()) {
+                hits.push(
                     "プレゼンテーション",
                     "セクション名".to_string(),
                     ItemType::SectionName,
@@ -618,17 +594,8 @@ pub fn search_pptx_file_with_warnings(
                 slide_name,
                 extract_paragraphs(&xml, criteria.skip_strikethrough),
             ) {
-                if let Some(h) =
-                    highlight_match(&para, pattern, criteria.ignore_width(), MATCH_CONTEXT_CHARS)
-                {
-                    add(
-                        &mut results,
-                        &section,
-                        String::new(),
-                        ItemType::Text,
-                        h,
-                        para,
-                    );
+                if let Some(h) = hits.highlight(&para, pattern, criteria.ignore_width()) {
+                    hits.push(&section, String::new(), ItemType::Text, h, para);
                 }
             }
 
@@ -636,14 +603,8 @@ pub fn search_pptx_file_with_warnings(
                 slide_name,
                 collect_shape_attr_values(&xml, &["cNvPr"], "descr", criteria.exclude_hidden),
             ) {
-                if let Some(h) = highlight_match(
-                    &descr,
-                    pattern,
-                    criteria.ignore_width(),
-                    MATCH_CONTEXT_CHARS,
-                ) {
-                    add(
-                        &mut results,
+                if let Some(h) = hits.highlight(&descr, pattern, criteria.ignore_width()) {
+                    hits.push(
                         &section,
                         "図形(代替テキスト)".to_string(),
                         ItemType::AltText,
@@ -657,17 +618,8 @@ pub fn search_pptx_file_with_warnings(
                 slide_name,
                 collect_shape_attr_values(&xml, &["cNvPr"], "name", criteria.exclude_hidden),
             ) {
-                if let Some(h) =
-                    highlight_match(&name, pattern, criteria.ignore_width(), MATCH_CONTEXT_CHARS)
-                {
-                    add(
-                        &mut results,
-                        &section,
-                        "図形".to_string(),
-                        ItemType::ShapeName,
-                        h,
-                        name,
-                    );
+                if let Some(h) = hits.highlight(&name, pattern, criteria.ignore_width()) {
+                    hits.push(&section, "図形".to_string(), ItemType::ShapeName, h, name);
                 }
             }
         }
@@ -742,20 +694,8 @@ pub fn search_pptx_file_with_warnings(
                 && let Some(chart_xml) = failures.read(&mut zf, &chart_path)
             {
                 for text in failures.absorb(&chart_path, extract_chart_texts(&chart_xml)) {
-                    if let Some(h) = highlight_match(
-                        &text,
-                        pattern,
-                        criteria.ignore_width(),
-                        MATCH_CONTEXT_CHARS,
-                    ) {
-                        add(
-                            &mut results,
-                            &section,
-                            "グラフ".to_string(),
-                            ItemType::Chart,
-                            h,
-                            text,
-                        );
+                    if let Some(h) = hits.highlight(&text, pattern, criteria.ignore_width()) {
+                        hits.push(&section, "グラフ".to_string(), ItemType::Chart, h, text);
                     }
                 }
             }
@@ -764,20 +704,8 @@ pub fn search_pptx_file_with_warnings(
                 && let Some(diagram_xml) = failures.read(&mut zf, &diagram_path)
             {
                 for text in failures.absorb(&diagram_path, extract_diagram_texts(&diagram_xml)) {
-                    if let Some(h) = highlight_match(
-                        &text,
-                        pattern,
-                        criteria.ignore_width(),
-                        MATCH_CONTEXT_CHARS,
-                    ) {
-                        add(
-                            &mut results,
-                            &section,
-                            "図表".to_string(),
-                            ItemType::Diagram,
-                            h,
-                            text,
-                        );
+                    if let Some(h) = hits.highlight(&text, pattern, criteria.ignore_width()) {
+                        hits.push(&section, "図表".to_string(), ItemType::Diagram, h, text);
                     }
                 }
             }
@@ -787,20 +715,8 @@ pub fn search_pptx_file_with_warnings(
             {
                 for text in failures.absorb(&comment_path, extract_pptx_comment_texts(&comment_xml))
                 {
-                    if let Some(h) = highlight_match(
-                        &text,
-                        pattern,
-                        criteria.ignore_width(),
-                        MATCH_CONTEXT_CHARS,
-                    ) {
-                        add(
-                            &mut results,
-                            &section,
-                            "コメント".to_string(),
-                            ItemType::Comment,
-                            h,
-                            text,
-                        );
+                    if let Some(h) = hits.highlight(&text, pattern, criteria.ignore_width()) {
+                        hits.push(&section, "コメント".to_string(), ItemType::Comment, h, text);
                     }
                 }
             }
@@ -841,17 +757,8 @@ pub fn search_pptx_file_with_warnings(
         };
         let section = format!("スライド{number}");
         for para in failures.absorb(note, extract_paragraphs(&xml, criteria.skip_strikethrough)) {
-            if let Some(h) =
-                highlight_match(&para, pattern, criteria.ignore_width(), MATCH_CONTEXT_CHARS)
-            {
-                add(
-                    &mut results,
-                    &section,
-                    String::new(),
-                    ItemType::Note,
-                    h,
-                    para,
-                );
+            if let Some(h) = hits.highlight(&para, pattern, criteria.ignore_width()) {
+                hits.push(&section, String::new(), ItemType::Note, h, para);
             }
         }
     }
@@ -931,30 +838,19 @@ pub fn search_pptx_file_with_warnings(
             };
             for (label, text) in failures.absorb(part_name, extract_hf_placeholders(&xml, skip_st))
             {
-                if let Some(h) =
-                    highlight_match(&text, pattern, criteria.ignore_width(), MATCH_CONTEXT_CHARS)
-                {
-                    add(&mut results, section, String::new(), label, h, text);
+                if let Some(h) = hits.highlight(&text, pattern, criteria.ignore_width()) {
+                    hits.push(section, String::new(), label, h, text);
                 }
             }
             for para in failures.absorb(part_name, extract_non_hf_paragraphs(&xml, skip_st)) {
-                if let Some(h) =
-                    highlight_match(&para, pattern, criteria.ignore_width(), MATCH_CONTEXT_CHARS)
-                {
-                    add(
-                        &mut results,
-                        section,
-                        String::new(),
-                        ItemType::Text,
-                        h,
-                        para,
-                    );
+                if let Some(h) = hits.highlight(&para, pattern, criteria.ignore_width()) {
+                    hits.push(section, String::new(), ItemType::Text, h, para);
                 }
             }
         }
     }
 
-    Ok((results, failures.into_warnings()))
+    Ok(hits.into_results(failures.into_warnings()))
 }
 
 pub(crate) struct PptxParser;
@@ -965,14 +861,6 @@ impl crate::parser_registry::FileSearcher for PptxParser {
     }
     fn format(&self) -> crate::file_format::FileFormat {
         crate::file_format::FileFormat::PowerPoint
-    }
-    fn search(
-        &self,
-        path: &std::path::Path,
-        criteria: &crate::criteria::SearchCriteria,
-        pattern: &regex::Regex,
-    ) -> Result<Vec<crate::result::MatchResult>, String> {
-        search_pptx_file(path, criteria, pattern)
     }
     fn search_with_warnings(
         &self,
@@ -1596,5 +1484,39 @@ mod truncation_tests {
                 && warnings[0].contains("XML が途中で壊れています"),
             "{warnings:?}"
         );
+    }
+}
+
+/// 1 ファイルのヒットの合計の上限（`hits.rs`）で、結果が途中で止まること。
+#[cfg(test)]
+mod hit_limit_tests {
+    use super::*;
+    use crate::hits::testing::assert_cut_after;
+
+    #[test]
+    fn hits_over_the_limit_are_omitted_with_one_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.pptx");
+        crate::hits::testing::write_zip(
+            &path,
+            &[
+                (
+                    "ppt/presentation.xml",
+                    r#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>"#,
+                ),
+                (
+                    "ppt/_rels/presentation.xml.rels",
+                    r#"<Relationships><Relationship Id="rId1" Type="x/slide" Target="slides/slide1.xml"/></Relationships>"#,
+                ),
+                (
+                    "ppt/slides/slide1.xml",
+                    r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>hit-one</a:t></a:r></a:p><a:p><a:r><a:t>hit-two</a:t></a:r></a:p><a:p><a:r><a:t>hit-three</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+                ),
+            ],
+        );
+        let pattern = regex::Regex::new("hit-").unwrap();
+        assert_cut_after(2, |limit| {
+            search_pptx_with_limit(&path, &SearchCriteria::default(), &pattern, limit).unwrap()
+        });
     }
 }

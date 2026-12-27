@@ -25,12 +25,12 @@ impl crate::parser_registry::FileSearcher for DocParser {
     fn format(&self) -> crate::file_format::FileFormat {
         crate::file_format::FileFormat::LegacyUnsupported
     }
-    fn search(
+    fn search_with_warnings(
         &self,
         path: &std::path::Path,
         criteria: &crate::criteria::SearchCriteria,
         pattern: &regex::Regex,
-    ) -> Result<Vec<crate::result::MatchResult>, String> {
-        search_doc_file(path, criteria, pattern)
+    ) -> Result<(Vec<crate::result::MatchResult>, Vec<String>), String> {
+        search_doc_file(path, criteria, pattern).map(|results| (results, Vec::new()))
     }
 }

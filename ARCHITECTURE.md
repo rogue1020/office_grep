@@ -132,6 +132,7 @@ main.rs
        │         ├─ criteria.rs [SearchCriteria]
        │         ├─ matcher.rs [build_pattern(), highlight()]
        │         ├─ result.rs [MatchResult, save_targets(), existing_conflicts(), reject_link_targets(), save_results()]
+       │         ├─ hits.rs [HitList]（1 ファイルのヒットの合計の上限。DP-PARSER-21）← 全形式のパーサーが使う
        │         ├─ zip_util.rs [PartFailures, read_zip_entry_result(), zip_names(), read_doc_props(), parse_rels(), make_rels_path(), normalize_zip_path()]
        │         ├─ opc.rs [Package, kind]（rels の種類からパートを探す。DP-PARSER-18）← xlsx.rs・docx.rs・pptx.rs・zip_util.rs が使う
        │         ├─ xml_ns.rs [FilteringReader]                 ← xml_util.rs・xlsx_xml.rs・pptx.rs が XML を読むのに使う（DP-XML-14）
@@ -330,8 +331,8 @@ searcher.rs::search_file()
   → parser_registry::dispatch(ext, path, criteria, patterns: &PatternSet)
        → all_parsers() を線形スキャン → FileSearcher::extensions() で一致を探す
        一致した場合: parser.format() == Pdf なら patterns.pdf、それ以外は patterns.general を
-                     FileSearcher::search_with_warnings() に渡す（既定は search() を呼んで警告なし。
-                     各パーサーの search_*_file() に委譲。警告を返すのは PDF と ZIP 系の形式。
+                     FileSearcher::search_with_warnings() に渡す（各パーサーの search_*_file_with_warnings()
+                     などに委譲。警告は、読めなかったページやパートと、ヒットの合計の上限。
                      DP-PDF-4・DP-PDF-5・DP-PARSER-16）
        ※ searcher.rs が使うのは dispatch_with_warnings()。dispatch() は警告を捨てるラッパー
        一致しなかった場合: binary_or_text_fallback()（patterns.general を使う）
@@ -540,8 +541,8 @@ search_odt_file(path)        search_ods_file(path)         search_odp_file(path)
     （インデックス対象は要素の文字データ内容のみ）
   ※ スタイル（取り消し線・非表示スライド・非表示シート）は styles.rs が集める（DP-XML-15）。
     スパン・段落・セルの取り消し線は context.rs の StrikeStack が持ち、4 つのハンドラーで共用する
-  ※ 3形式とも ZIP を開く→content.xml/styles.xml 読み出し→styles.xml の office:styles 収集→
-    結果へのパス埋め込み までは search_odf_file()（mod.rs）が担い、各 search_od?_file() は
+  ※ 3形式とも ZIP を開く→content.xml/styles.xml 読み出し→styles.xml の office:styles 収集
+    までは search_odf_file()（mod.rs）が担い、各 search_od?_file() は
     形式別の解析クロージャを渡すだけ（DP-XML-7）
   ※ ods のシートに直接置いた図形（table:shapes）の段落は、中の表のセルも含めて
     ItemType::DrawingTextBox、図形のコメントは Comment（location はどちらも "図形"）
@@ -1115,7 +1116,7 @@ UI 再設計（2026-10）で、詳細設定をインラインで開閉する仕�
 
 #### DP-PARSER-1: **`parser_registry.rs`（OCP: 拡張に開き修正に閉じる／DIP 準拠）**
 
-`FileSearcher` trait（`extensions()` + `format()` + `search()`、既定の実装つきの `search_with_warnings()`。DP-PDF-4）と `all_parsers()` 静的配列、`dispatch_with_warnings()` / `dispatch()` 関数、`format_of(ext)` を定義。新形式追加時に既存コードを変更せず登録だけで拡張できる設計（OCP: 開放閉鎖の原則）を、`FileSearcher` trait を介した抽象への依存（DIP: 依存性逆転の原則）で実現している。`extensions()` が拡張子（ドットなし・小文字）の単一の真実源であり、`FileFormat` の分類は各パーサーの `format()` から `format_of()` が導出する。`searcher.rs::search_file()` は `dispatch_with_warnings()`（`file_not_contains` の第 2 パスは `dispatch()`）を呼ぶだけで、拡張子ごとの分岐を持たない。`file_format.rs` は `FileFormat` enum の定義のみを持つ葉モジュール（他モジュールへの依存なし）。**既存フォーマットへの拡張子追加**は該当パーサーの `extensions()` を1行変更するだけで完結する（`file_format.rs` / `searcher.rs` とも修正不要）。**新規フォーマット追加**時のみ、新パーサー実装（`extensions()` / `format()` / `search()`）+ `file_format.rs` の `FileFormat` enum に variant 追加 + `all_parsers()` 配列への登録が必要。
+`FileSearcher` trait（`extensions()` + `format()` + `search_with_warnings()`。DP-PDF-4）と `all_parsers()` 静的配列、`dispatch_with_warnings()` / `dispatch()` 関数、`format_of(ext)` を定義。新形式追加時に既存コードを変更せず登録だけで拡張できる設計（OCP: 開放閉鎖の原則）を、`FileSearcher` trait を介した抽象への依存（DIP: 依存性逆転の原則）で実現している。`extensions()` が拡張子（ドットなし・小文字）の単一の真実源であり、`FileFormat` の分類は各パーサーの `format()` から `format_of()` が導出する。`searcher.rs::search_file()` は `dispatch_with_warnings()`（`file_not_contains` の第 2 パスは `dispatch()`）を呼ぶだけで、拡張子ごとの分岐を持たない。`file_format.rs` は `FileFormat` enum の定義のみを持つ葉モジュール（他モジュールへの依存なし）。**既存フォーマットへの拡張子追加**は該当パーサーの `extensions()` を1行変更するだけで完結する（`file_format.rs` / `searcher.rs` とも修正不要）。**新規フォーマット追加**時のみ、新パーサー実装（`extensions()` / `format()` / `search_with_warnings()`）+ `file_format.rs` の `FileFormat` enum に variant 追加 + `all_parsers()` 配列への登録が必要。
 
 #### DP-PARSER-2: **`FileSearchError` enum** (`src/searcher.rs`)
 
@@ -1244,7 +1245,7 @@ ods は `<text:p>` の表示文字列を読むため、この項目の対象外�
 **xlsx のセルの番地**: 途中を省くと列番号を読めなくなるので、切らずに、番地が無いセルと同じく位置から決める（DP-XLSX-9）。
 **読めなかったシートの記録**: `PartFailures` のキーには切る前の名前を渡す。切った名前だと、中ほどだけが違うシートが 1 件にまとまる（キーの長さは `PartFailures` が抑える）。
 **対象外**: xls は形式の上で名前が 255 文字までなので切らない。名前付き範囲の参照先とカスタムプロパティの名前は上限なしで「場所」の列に出るが、1 つの要素から 1 回しか出力しないので切らない。
-**残る限界**: 1 件あたりの長さを抑えるだけなので、1 ファイルのヒットの合計は抑えない。
+**残る限界**: 1 件あたりの長さだけを抑える。1 ファイルのヒットの合計は DP-PARSER-21 で抑える。
 
 #### DP-PARSER-20: **同じパートは、参照元が違っても 1 ファイルで 1 回だけ読む**（`zip_util.rs::ReadParts`）
 
@@ -1252,10 +1253,21 @@ ods は `<text:p>` の表示文字列を読むため、この項目の対象外�
 **壊れ方**: 参照は数十バイトで増やせるので、上限（S-2）に近い大きさのパート 1 つを多数の箇所から参照すると、小さなファイルでも、参照の数だけ展開・解析・ヒットの複製を繰り返した。
 **1 つの rels の中の重複**: 種類と名前の部分一致の両方で同じパートに当たることがあるので、通知せずに除く（DP-PARSER-18）。通知するのは、別の rels からの参照（1 枚のシートの 2 つの図形が同じグラフを指す場合を含む）と、同じパートを指す 2 枚目以降のシート。サイズの上限や壊れた XML で失敗を記録済みのパートには、重ねて通知しない。
 **数え方**: 「非表示を除く」で飛ばしたシートやスライドの参照は、読んだことにしない。先に数えると、表示中のシートの内容が検索から漏れる。
-**rels のパート**: rels は参照元の名前から探し、大文字小文字と `%XX` の違いを区別しない（DP-PARSER-18）。そのため、名前の大文字小文字だけが違うパートを並べると、同じ rels に当たる。`Package::rels_of` は同じ rels を 1 回だけ読み、2 回目以降は空の rels を返す。該当するパートがあることは `Package::new` が通知する。この組の先のスライドが非表示だと、「非表示を除く」のときも rels は先のスライドで読んだことになり、後の表示中のスライドのコメント・グラフ・図表は検索しない。
+**rels のパート**: rels は参照元の名前から探し、大文字小文字と `%XX` の違いを区別しない（DP-PARSER-18）。そのため、名前の大文字小文字だけが違うパートを並べると、同じ rels に当たる。`Package::rels_of` は同じ rels を 1 回だけ読み、2 回目以降は空の rels を返す。該当するパートがあることは `Package::new` が通知する。この組の先のスライドが非表示だと、「非表示を除く」のときも rels は先のスライドで読んだことになり、後の表示中のスライドのコメント・グラフ・図表・ノートは検索しない。
 **通知しないもの**: pptx のスライド一覧で同じスライドを指す 2 つ目以降の `p:sldId` は、通知せずに除く。pptx のノート・レイアウト・マスターは、複数のスライドから同じものを指すのが普通なので、通知せずに 1 回だけ読む。docx は、対象のパートを参照する rels が本体の 1 つだけなので、`ReadParts` を使わない。
 **トレードオフ**: 正常なファイルでも、複数のシートやスライドがパートを共有していると、2 か所目以降のヒットは出ない。内容は最初の 1 か所で検索しているので、語がそのファイルにあることは分かる。
-**残る限界**: パート 1 つの中でのヒットの合計と、別々のパートの展開量の合計は抑えない。
+**残る限界**: 別々のパートの展開量の合計は抑えない。ヒットの合計は DP-PARSER-21 で抑える。
+
+#### DP-PARSER-21: **1 ファイルのヒットの合計に上限を設ける**（`hits.rs::HitList`）
+
+**結論**: どの形式のパーサーも、ヒットは `HitList` を通して結果に加える。1 件の大きさを「`MatchResult` の構造体 + 各欄の文字列のバイト数」と数え、1 ファイルの合計が `MAX_HIT_BYTES`（256MB）を超えるヒットは加えない（S-17）。一度超えたら、以降は小さいヒットも加えず、照合もしない。省いたときは、スキップ一覧に理由を 1 件載せる。
+**壊れ方**: 以前の上限は、xlsx の共有文字列のセルの `full_value` だけを数えていた。ほかの形式や種別では、短い段落や行を大量に並べた小さなファイルでも、ヒットごとに複製するパスと構造体で数 GB になった。
+**パスの数え方**: `file_name` は後で検索フォルダからの相対パスに置き換わる（DP-PARSER-4）ので、`file_path` と同じ長さとして数える。
+**最初の 1 件**: 大きさによらず加える。0 件にすると、ファイル除外パターンの判定（`searcher.rs::search_file` の第 2 パス）が「ヒットなし」とみなし、除外するはずのファイルの結果が出る。
+**警告**: `PartFailures` に入れず、独立した警告にする。`PartFailures` は理由を 5 件までしか載せないので、読めないパートが多いと埋もれるため。上限に達した後も、XML の抽出は最後まで行い、読めないパートの警告を集める（xls はパートごとの警告が無いので、残りのシートを読まない）。
+**トレードオフ**: 正常なファイルでも、ヒットが非常に多いと後半が出ない。1 件を 500 バイトとすると約 53 万件に当たる。検索全体の合計には上限を設けない（検索は途中でキャンセルできるため）。
+**残る限界**: (1) 次のものは合計に数えない: 照合の前に抽出した文字列、「ヒットした語」（`matched_terms`）、`Vec` の余分な容量。(2) 除外パターンは結果を集めた後に適用するので、除外される行も合計に数える。(3) ファイルを並列に検索するので、同時に使うメモリは、ファイルの数だけ増える。(4) ファイル除外パターンの判定（第 2 パス）は、第 1 パスの結果を持ったまま別に集めるので、1 ファイルで最大で上限の約 2 倍になる。(5) 生の `\x01`・`\x02` は、数えた後に 1 バイトから 3 バイトの U+FFFD に置き換える（DP-PARSER-7）ので、これらが大半を占めるファイルでは最大で約 3 倍になる。
+**回帰テスト**: `hits.rs` の単体テストと、各形式の `hit_limit_tests`。
 
 ### 非同期処理・スレッド
 
@@ -1272,7 +1284,7 @@ ods は `<text:p>` の表示文字列を読むため、この項目の対象外�
 
 ### PDF
 
-#### DP-PDF-1: **PDF の fuzzy モードはページ単位でマッチする**（`pdf.rs::search_pdf_text`）
+#### DP-PDF-1: **PDF の fuzzy モードはページ単位でマッチする**（`pdf.rs::collect_pdf_hits`）
 
 従来 PDF は行単位でマッチしていたが、`pdf_fuzzy_whitespace=true` かつ非正規表現モードのときだけ、`\x0C` で区切ったページ全体を1つの文字列としてマッチさせる。理由: `build_fuzzy_pdf_pattern` が挿入する `\s*` は改行にもマッチするが、先に行単位へ切ってしまうと改行が消えて跨げないため。pdf_oxide は視覚的に一続きの語を別行として出力することがあり（実ファイルで確認。`extract_text_lines()` は同じ入力を1行にまとめる）、行単位のままではその語がヒットしない。マッチ位置は `matcher::highlight_match_from`（元テキストの char インデックスを返す）で取得する。`location` の行番号を逆算するのは `\x0C` を含まない**単一ページのときのみ**で、複数ページ時は従来どおり `sheet_or_section` に `ページN` を入れ `location` は空にする。1ページ内の複数マッチは行範囲ごとに1件。同一行範囲内の2件目以降は報告しない（行モードと同じ粒度。A2 で複数語が同じ行にあるとき1行にまとめるため。次の検索開始位置はマッチ末尾ではなく `pdf.rs::line_range_end`（`spanning_lines` と共有）が返す行範囲の末尾まで進める。Important 2, 2026-09-20）。別の行にある複数出現は引き続き別々の行として報告される。`highlighted` / `full_value` は改行を空白に潰す（該当箇所列が1行ラベル、`full_value` が CSV の1セルのため）。**正規表現モードは対象外** — `build_fuzzy_pdf_pattern` が `\s*` を挿入しないためページ単位にする利点がなく、`^` `$` がページ先頭/末尾を指して行アンカーが壊れる副作用だけが残る。
 
@@ -1283,7 +1295,7 @@ ods は `<text:p>` の表示文字列を読むため、この項目の対象外�
 **トレードオフ**: タグなし PDF の分岐で上流の並び順ゲートの第2項が死に、「多段組シグナルの出所が表だけ」のページで row-aware ソートが走らない可能性がある。再現ファイルは入手できず未再現。
 **回帰テスト**: `tests/integration/pdf_table_duplicate.rs`
 
-`pdf_oxide` の `extract_text()` は `extract_tables: true` を内部で固定しており、検出した表領域を `Table::render_text()` で再出力する。二重出力を防ぐ「表セルに属する span を本文フローから除去する」判定は **セル bbox への包含（±0.1pt）** と **セルテキストとの完全一致** の2段しかないため、**1個の `Tj` が複数セルにまたがる span** はどちらの網にもかからず本文にも表にも出て、同じ語が2件ヒットしていた（固定幅フォントで1行を空白整列して描く帳票系 PDF が該当。1つの `TJ` 配列でオフセット指定する場合は span が分割されるので発生しない）。**これは「コストなし」ではなく受容したトレードオフである**。タグ付き PDF（`/MarkInfo /Marked true` か `/StructTreeRoot` あり、かつ `/MarkInfo /Suspects true` でない）では構造ツリー側の分岐に入り `tables` は計算後に捨てられるため元から無影響。一方タグなし（および Suspects=true）分岐では、上流の並び順選択が `!is_multi_column_page(&spans) || (!tables.is_empty() && multicol_signal_is_tabular(&spans, &tables))` というゲートを持ち（0.3.77 時点。行番号は `cargo update` で腐るので `multicol_signal_is_tabular` の名前で辿ること）、`tables` が常に空になることで**第2項が死ぬ**。「多段組シグナルの出所が表だけ」のページで row-aware ソートが走らず content-stream 順のまま残る可能性があり、その場合は語の間にセルテキストが割り込んで fuzzy パスでも取りこぼしうる。上流コメントが挙げる再現ファイル（PMC8078162）は入手できず、4列12行の表が支配的な合成ページでは劣化を再現できなかった。**未再現のリスクを承知のうえで、確実に発生する重複ヒットの方を優先して無効化している**。なお通常のページで観測できる差は行間の空行が増えることだけで、検索結果には影響しない（行単位パスは `search_pdf_text` が `line.trim()` で空行を捨てる。既定の fuzzy パスは行で切らないが、増えるのは空白文字なので `build_fuzzy_pdf_pattern` の `\s*` が吸収する）。回帰テスト: `tests/integration/pdf_table_duplicate.rs`（合成 PDF。実ファイルでの発生頻度の証拠ではない点はテスト冒頭のコメント参照）。
+`pdf_oxide` の `extract_text()` は `extract_tables: true` を内部で固定しており、検出した表領域を `Table::render_text()` で再出力する。二重出力を防ぐ「表セルに属する span を本文フローから除去する」判定は **セル bbox への包含（±0.1pt）** と **セルテキストとの完全一致** の2段しかないため、**1個の `Tj` が複数セルにまたがる span** はどちらの網にもかからず本文にも表にも出て、同じ語が2件ヒットしていた（固定幅フォントで1行を空白整列して描く帳票系 PDF が該当。1つの `TJ` 配列でオフセット指定する場合は span が分割されるので発生しない）。**これは「コストなし」ではなく受容したトレードオフである**。タグ付き PDF（`/MarkInfo /Marked true` か `/StructTreeRoot` あり、かつ `/MarkInfo /Suspects true` でない）では構造ツリー側の分岐に入り `tables` は計算後に捨てられるため元から無影響。一方タグなし（および Suspects=true）分岐では、上流の並び順選択が `!is_multi_column_page(&spans) || (!tables.is_empty() && multicol_signal_is_tabular(&spans, &tables))` というゲートを持ち（0.3.77 時点。行番号は `cargo update` で腐るので `multicol_signal_is_tabular` の名前で辿ること）、`tables` が常に空になることで**第2項が死ぬ**。「多段組シグナルの出所が表だけ」のページで row-aware ソートが走らず content-stream 順のまま残る可能性があり、その場合は語の間にセルテキストが割り込んで fuzzy パスでも取りこぼしうる。上流コメントが挙げる再現ファイル（PMC8078162）は入手できず、4列12行の表が支配的な合成ページでは劣化を再現できなかった。**未再現のリスクを承知のうえで、確実に発生する重複ヒットの方を優先して無効化している**。なお通常のページで観測できる差は行間の空行が増えることだけで、検索結果には影響しない（行単位パスは `collect_pdf_hits` が `line.trim()` で空行を捨てる。既定の fuzzy パスは行で切らないが、増えるのは空白文字なので `build_fuzzy_pdf_pattern` の `\s*` が吸収する）。回帰テスト: `tests/integration/pdf_table_duplicate.rs`（合成 PDF。実ファイルでの発生頻度の証拠ではない点はテスト冒頭のコメント参照）。
 
 #### DP-PDF-3: **`pdf_fuzzy_whitespace` の既定値は `true`**（`session.rs::FormState::default`）
 
@@ -1291,18 +1303,18 @@ ods は `<text:p>` の表示文字列を読むため、この項目の対象外�
 
 #### DP-PDF-4: **ページ抽出の失敗はファイル全体を落とさず、失敗ページを空スロットとして読み飛ばす**（`pdf.rs::assemble_pages_text` / `resolve_extraction_result`）
 
-ページループは純粋関数 `assemble_pages_text(page_count, extract)` に切り出してあり、失敗ページは空文字列のまま `\x0C` 区切りのスロットを維持する（詰めない）。`search_pdf_text` は `split('\x0C')` の位置でページ番号を復元するため、スロットを詰めると後続ページの「ページN」がずれる。戻り値は `(連結テキスト, 最初の失敗理由)` で、全ページ失敗時のみ `Err`。
+ページループは純粋関数 `assemble_pages_text(page_count, extract)` に切り出してあり、失敗ページは空文字列のまま `\x0C` 区切りのスロットを維持する（詰めない）。`collect_pdf_hits` は `split('\x0C')` の位置でページ番号を復元するため、スロットを詰めると後続ページの「ページN」がずれる。戻り値は `(連結テキスト, 最初の失敗理由)` で、全ページ失敗時のみ `Err`。
 
 `resolve_extraction_result` はスキャン PDF 判定（`is_scan_pdf`）と部分失敗の優先順位を決める: 成功ページに文字が無く、かつ失敗ページがある場合は「スキャンPDF（テキスト未検出）」ではなく抽出失敗理由を返す（破損ページを画像 PDF と誤診断しない）。失敗ページがあっても成功ページに文字があれば通常どおり検索し、失敗したページ番号を警告としてスキップ一覧（「エラー」タブ）に載せる（2026-10-13。以前は上位へ伝わらなかった）。
 
-**警告の経路**: ページ番号はページごとの抽出のクロージャが記録し（`assemble_pages_text` の戻り値は変えていない）、`partial_failure_warning` が文にする（6 ページ以上は先頭 5 ページと残りの数）。`search_pdf_file_with_warnings` → `FileSearcher::search_with_warnings`（既定の実装は警告なしで、PDF と ZIP 系の形式が上書きする。DP-PARSER-16）→ `parser_registry::dispatch_with_warnings` → `searcher::search_file`（`Ok((results, warnings))`）→ `process_files` が結果を送ったあと `send_file_warnings` で `SearchMsg::Skipped` にする。**警告はヒットの有無にかかわらず送る**（探している語が読めなかったページにあるかもしれないので、0 件のときこそ必要）。`file_not_contains` でファイルごと除外したときは警告も出さない。`dispatch`・`search_pdf_file` は警告を捨てる薄いラッパーとして残す（テストと `file_not_contains` の第 2 パス用）。スキップ一覧に載るので、同じファイルが結果と「エラー」タブの両方に出ることがある。
+**警告の経路**: ページ番号はページごとの抽出のクロージャが記録し（`assemble_pages_text` の戻り値は変えていない）、`partial_failure_warning` が文にする（6 ページ以上は先頭 5 ページと残りの数）。`search_pdf_file_with_warnings` → `FileSearcher::search_with_warnings`（全形式が実装する。DP-PARSER-16・DP-PARSER-21）→ `parser_registry::dispatch_with_warnings` → `searcher::search_file`（`Ok((results, warnings))`）→ `process_files` が結果を送ったあと `send_file_warnings` で `SearchMsg::Skipped` にする。**警告はヒットの有無にかかわらず送る**（探している語が読めなかったページにあるかもしれないので、0 件のときこそ必要）。`file_not_contains` でファイルごと除外したときは警告も出さない。`dispatch`・`search_pdf_file` は警告を捨てる薄いラッパーとして残す（テストと `file_not_contains` の第 2 パス用）。スキップ一覧に載るので、同じファイルが結果と「エラー」タブの両方に出ることがある。
 **未検証の限界**: (1) 通知されるのは pdf_oxide がそのページで `Err` を返したときだけ。内容ストリームが壊れた（不正な FlateDecode）ページと、存在しないオブジェクトを `/Contents` で参照するページを合成して試したところ、どちらも `Err` ではなく空文字列を返した（2026-10-13、pdf_oxide 0.3.77）。このように空として返るページは、文字の無いページと区別できず通知されない。(2) 上の理由で一部のページだけが `Err` になる PDF を作れず、PDF の上書き（`search_with_warnings`）から検索ループまでの配線は端から端までのテストで守っていない。単体テストは `partial_failure_warning_*`（文）と `searcher::tests::file_warnings_are_sent_to_the_skipped_list_with_the_relative_path`（送信）。
 
 #### DP-PDF-5: **「照合するパターン」は `parser_registry::PatternSet` に一本化し、PDF fuzzy 変換は呼び出し側（`compile_patterns`）が行う**（解消済み、2026-09-19）
 
-**旧設計の問題**: `pdf_fuzzy_whitespace` 有効時、`pdf.rs::search_pdf_text` は `dispatch()` から渡された `Regex` 引数を無視し、`criteria.search_pattern`（生文字列）から `matcher::build_fuzzy_pdf_pattern()` で独自にパターンを再構築していた。「照合するパターン」は `dispatch()` の引数 `pattern` と `criteria.search_pattern` の2経路に分かれていた。そのため `file_not_contains` の第2パス（`searcher.rs::search_file` が除外パターンを `dispatch()` に渡す経路）でも、常に主検索語（`criteria.search_pattern`）で照合されてしまっていた。結果として、主検索にヒットした PDF はファイル除外パターンが非空なら常に除外されていた。
+**旧設計の問題**: `pdf_fuzzy_whitespace` 有効時、`pdf.rs::search_pdf_text`（今の `collect_pdf_hits`）は `dispatch()` から渡された `Regex` 引数を無視し、`criteria.search_pattern`（生文字列）から `matcher::build_fuzzy_pdf_pattern()` で独自にパターンを再構築していた。「照合するパターン」は `dispatch()` の引数 `pattern` と `criteria.search_pattern` の2経路に分かれていた。そのため `file_not_contains` の第2パス（`searcher.rs::search_file` が除外パターンを `dispatch()` に渡す経路）でも、常に主検索語（`criteria.search_pattern`）で照合されてしまっていた。結果として、主検索にヒットした PDF はファイル除外パターンが非空なら常に除外されていた。
 
-**解消した設計**: パターンを渡す経路を `parser_registry::PatternSet<'a> { general: &'a Regex, pdf: &'a Regex }` の1本に統一した。`searcher.rs::compile_patterns()` が主検索・`file_not_contains` それぞれについて「通常版」と「PDF fuzzy 変換版」の組を事前に構築し（`pdf_fuzzy_whitespace` が有効なら `matcher::build_fuzzy_pdf_pattern()` / `build_combined_fuzzy_pdf_pattern()` で変換、無効なら通常版のクローン）、`CompiledPatterns` に両方保持する。保持には所有型 `parser_registry::OwnedPatternSet { general, pdf }` を使い（`as_ref()` で借用版 `PatternSet` に変換）、`file_not_contains: Option<OwnedPatternSet>` とすることで「通常版だけあって PDF 版が無い」状態を型で作れなくしている（フォールバック分岐を持たない）。`dispatch()` は `parser.format() == FileFormat::Pdf` のときだけ `patterns.pdf` を、それ以外は `patterns.general` を `FileSearcher::search()` に渡す（`FileSearcher` trait 自体・PDF 以外の11パーサーは無変更）。`pdf.rs::search_pdf_text` は渡された `pattern` 引数をそのまま `effective_pattern` として使い、`criteria.search_pattern` からの再構築は行わない。
+**解消した設計**: パターンを渡す経路を `parser_registry::PatternSet<'a> { general: &'a Regex, pdf: &'a Regex }` の1本に統一した。`searcher.rs::compile_patterns()` が主検索・`file_not_contains` それぞれについて「通常版」と「PDF fuzzy 変換版」の組を事前に構築し（`pdf_fuzzy_whitespace` が有効なら `matcher::build_fuzzy_pdf_pattern()` / `build_combined_fuzzy_pdf_pattern()` で変換、無効なら通常版のクローン）、`CompiledPatterns` に両方保持する。保持には所有型 `parser_registry::OwnedPatternSet { general, pdf }` を使い（`as_ref()` で借用版 `PatternSet` に変換）、`file_not_contains: Option<OwnedPatternSet>` とすることで「通常版だけあって PDF 版が無い」状態を型で作れなくしている（フォールバック分岐を持たない）。`dispatch()` は `parser.format() == FileFormat::Pdf` のときだけ `patterns.pdf` を、それ以外は `patterns.general` を `FileSearcher::search_with_warnings()` に渡す。`pdf.rs::collect_pdf_hits` は渡された `pattern` 引数をそのまま `effective_pattern` として使い、`criteria.search_pattern` からの再構築は行わない。
 
 **PDF 版を選ぶ場所**（2026-10-13 時点で 3 か所）: `parser_registry::dispatch_with_warnings`（照合）、`searcher.rs::search_file` の語ごとの後判定（DP-SEARCH-1）、`SearchController::full_text_markup`（詳細ペインの全文の印。DP-UI-7）。後の 2 か所は拡張子から `parser_registry::format_of` で判定し、`dispatch` と同じく PDF なら `pdf`、それ以外と未知の拡張子は `general` を使う。判定を変えるときは 3 か所をそろえる。
 
@@ -1341,7 +1353,7 @@ ST_OnOff 属性判定（`wml_is_on()` — `<w:strike>` / `<w:vanish>` 共通の 
 
 #### DP-XML-3: **ODF `push_if_match`** (`src/odf/mod.rs`)
 
-ODF 3パーサー共通の「trim → `highlight_match` → `results.push`」ヘルパー。`pub(super)` で `odf/` サブモジュール内公開。コンテキストウィンドウ幅は ODF 慣例の 50 を使用。
+ODF 3パーサー共通の「trim → `HitList::highlight` → `HitList::push`」ヘルパー（DP-PARSER-21）。`pub(super)` で `odf/` サブモジュール内公開。コンテキストウィンドウ幅は ODF 慣例の 50 を使用。
 
 #### DP-XML-4: **ODF インライン脚注の退避/復元**
 
@@ -1359,7 +1371,7 @@ ODF 3パーサー共通の「trim → `highlight_match` → `results.push`」ヘ
 
 #### DP-XML-7: **ODF 3形式の入口処理は `odf/mod.rs::search_odf_file()` に集約**
 
-`search_odt_file` / `search_ods_file` / `search_odp_file` は、ZIP オープン → `content.xml`（必須）/ `styles.xml`（任意）読み出し → `collect_common_styles()`（DP-XML-15）→ 結果への `file_path`/`file_name` 埋め込み、までが完全に同一だった。共通部を `search_odf_file(kind, path, criteria, parse)` に寄せ、各形式は `parse` クロージャ（`(content, styles_xml, common_styles, failures) -> Result<Vec<MatchResult>, Truncated<_>>`）だけを渡す。`kind` は `"ODT"` 等のエラーメッセージ用ラベルで、既存のメッセージ文言を保つために引数化した。`styles_xml` をクロージャにも渡すのは、odp だけが `parse_odp_masters()` でマスタースライドを追加走査するため。スタイルの収集と `style-name` の参照は `odf/styles.rs` が持つ（DP-XML-15）。
+`search_odt_file` / `search_ods_file` / `search_odp_file` は、ZIP オープン → `content.xml`（必須）/ `styles.xml`（任意）読み出し → `collect_common_styles()`（DP-XML-15）、までが完全に同一だった。共通部を `search_odf_file(kind, path, criteria, limit, parse)` に寄せ、各形式は `parse` クロージャ（`(content, styles_xml, common_styles, failures, hits) -> Result<(), Truncated<()>>`）だけを渡す。ヒットは `hits`（`HitList`）に加え、`file_path`/`file_name` も `HitList` が付ける（DP-PARSER-21）。`kind` は `"ODT"` 等のエラーメッセージ用ラベルで、既存のメッセージ文言を保つために引数化した。`styles_xml` をクロージャにも渡すのは、odp だけが `collect_odp_masters_hits()` でマスタースライドを追加走査するため。スタイルの収集と `style-name` の参照は `odf/styles.rs` が持つ（DP-XML-15）。
 
 #### DP-XML-8: **docProps のハンドラーは、要素境界ごとのまとまりで両端をトリムする**
 
@@ -1487,14 +1499,13 @@ sharedStrings が `</si>` で run を連結するのと粒度を揃えないと�
 
 手元の実 fixture（`tests/fixtures/GIF/` の xlsx 5件）には `xl/pivotCache/` が1件も存在せず、実データなしに設計すると憶測実装になるため見送っていた。2026-09-14 に LibreOffice core の qa fixture（`tests/fixtures/external_corpus/libreoffice/sc_PivotTable_CachedDefinitionAndDataInSync.xlsx`。出典・ライセンス・取得方法は `docs/TESTING.md`「外部OSS実ファイル fixture（external_corpus/）」参照）で実ファイルを確保し、中身を確認した。その結果、`cacheSource` は `worksheetSource ref="A1:K5" sheet="Sheet1"` を指しており、`cacheField` のフィールド名（`"A"`〜`"K"`）は由来ワークシートの見出しセルと同一だった。`pivotCacheRecords1.xml` の各レコードは、11フィールド中10個が直接の数値（`<n v="..."/>`）である。残る1個も `<x v="0"/>`/`<x v="1"/>` という形で `cacheField name="K"` の `sharedItems`（`<n v="1"/><n v="2"/>`、これも数値）へのインデックス参照にすぎない。いずれの経路でも文字列は登場しない。この実データ確認（2026-09-14）をもって、対応見送りを判断した。
 
-#### DP-XLSX-8: **共有文字列はセルの間で共有し、ヒットで作る複製には合計の上限を設ける**（`excel/xlsx_xml.rs::SheetCell` / `excel/xlsx.rs::SharedHitBudget`）
+#### DP-XLSX-8: **共有文字列はセルの間で共有し、本文はヒットしたときだけ複製する**（`excel/xlsx_xml.rs::SheetCell`）
 
-**結論**: 共有文字列テーブルと `SheetCell.text` は `Rc<str>` で本文を共有し、照合も借用で行う（`date_text::cell_texts` は `Cow` を返す）。本文を複製するのはヒットしたセルの `full_value` を作るときだけで、共有文字列のセルの分は 1 ファイルの合計を `MAX_SHARED_HIT_BYTES`（256MB）までにする。
+**結論**: 共有文字列テーブルと `SheetCell.text` は `Rc<str>` で本文を共有し、照合も借用で行う（`date_text::cell_texts` は `Cow` を返す）。本文を複製するのはヒットしたセルの `full_value` を作るときだけで、複製する前に 1 ファイルのヒットの合計の上限を判定する（DP-PARSER-21）。
 **壊れ方**: 以前はセルごとに複製し、シート全体の分をためてから照合していた。S-2 はパートごとの大きさしか抑えないので、約 49MB の共有文字列 1 つを多数のセルから参照すると「セル数 × 文字列長」のメモリを使った。
-**上限を超えたとき**: それ以降の共有文字列のセルは、短いものも含めて結果に加えず、`PartFailures` で 1 回だけ警告する。共有文字列でないセルや、数式・コメントなどの検索は続ける（文字列がシートの XML に直接書かれているので、シート 1 枚の中では共有文字列のような増え方をしない）。
-**トレードオフ**: `full_value` も共有すれば上限は要らないが、`MatchResult` を使う GUI・CSV・後判定まで型の変更が及ぶので見送った。
-**残る限界**: (1) 照合の一時メモリと時間は抑えていない。長い共有文字列を多数のセルが参照すると、セルごとに文字列全体を照合する。`highlighted`（抜粋）の大きさも合計に数えない。(2) 上限の対象は、共有文字列のセルの `full_value` だけ。S-2 の上限はパートごとなので、それ以外の文字列の複製の合計は抑えない。
-**回帰テスト**: `xlsx.rs` の `shared_hit_limit_tests`、`xlsx_xml.rs` の `cells_referring_to_the_same_shared_string_share_one_allocation`。
+**トレードオフ**: `full_value` も共有すればヒットのメモリは増えないが、`MatchResult` を使う GUI・CSV・後判定まで型の変更が及ぶので見送った。
+**残る限界**: 照合の一時メモリと時間は抑えていない。長い共有文字列を多数のセルが参照すると、上限に達するまでは、セルごとに文字列全体を照合する。
+**回帰テスト**: `xlsx_xml.rs` の `cells_referring_to_the_same_shared_string_share_one_allocation`。
 
 #### DP-XLSX-9: **番号や名前を省いた行・セル・シートも検索する**（`excel/xlsx_xml.rs::CellContext` / `excel/xlsx.rs`）
 

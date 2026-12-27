@@ -10,7 +10,7 @@ use std::path::Path;
 use zip::ZipArchive;
 
 use crate::criteria::SearchCriteria;
-use crate::matcher::{MATCH_CONTEXT_CHARS, highlight_match};
+use crate::hits::HitList;
 use crate::result::{ItemType, MatchResult};
 use crate::xml_util::Truncated;
 use crate::zip_util::{PartFailures, require};
@@ -23,19 +23,21 @@ pub(super) use crate::xml_util::attr_str;
 /// content.xml（必須）と styles.xml（任意）を読み、styles.xml の `office:styles` を
 /// 集めてから `parse` に渡す。content.xml のスタイルは `parse` が読みながら集める。
 /// `kind` は "ODT" 等のエラーメッセージ用ラベル。
-/// `parse` は `content.xml` の結果を返す（打ち切りならファイル全体の `Err`）。
+/// `parse` は結果を `HitList` に加え、`content.xml` が打ち切られていたら `Err` を返す
+/// （ファイル全体の `Err` になる）。
 /// `styles.xml` を読む形式（ODP のマスター）は、渡される `failures` に `absorb` する。
-/// 結果の `file_name` は searcher.rs がルートからの相対パスへ上書きする（DP-PARSER-4）。
 pub(super) fn search_odf_file(
     kind: &str,
     path: &Path,
     criteria: &SearchCriteria,
+    limit: usize,
     parse: impl FnOnce(
         &str,
         &str,
         &StyleMap,
         &mut PartFailures,
-    ) -> Result<Vec<MatchResult>, Truncated<Vec<MatchResult>>>,
+        &mut HitList,
+    ) -> Result<(), Truncated<()>>,
 ) -> Result<(Vec<MatchResult>, Vec<String>), String> {
     let file = std::fs::File::open(path).map_err(|e| format!("{kind} オープンエラー: {e}"))?;
     let mut zf = ZipArchive::new(file).map_err(|e| format!("{kind} ZIP エラー: {e}"))?;
@@ -62,53 +64,38 @@ pub(super) fn search_odf_file(
     };
 
     // content.xml は本体なので、打ち切りはファイル全体の Err にする
-    let mut results = require(
+    let mut hits = HitList::new(path, limit);
+    require(
         "content.xml",
-        parse(&content_xml, &styles_xml, &common_styles, &mut failures),
+        parse(
+            &content_xml,
+            &styles_xml,
+            &common_styles,
+            &mut failures,
+            &mut hits,
+        ),
     )?;
 
-    let abs_path = path.to_string_lossy().to_string();
-    let basename = path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_string();
-    for r in &mut results {
-        r.file_path = abs_path.clone();
-        r.file_name = basename.clone();
-    }
-    Ok((results, failures.into_warnings()))
+    Ok(hits.into_results(failures.into_warnings()))
 }
 
 /// ODF パーサー共通の「マッチしたら結果に追加」ヘルパー。
 /// `buf` を trim して空なら何もしない。マッチしない場合も何もしない。
-/// `file_path`/`file_name` は searcher.rs 側で後から上書きするため空文字列で初期化する。
 pub(super) fn push_if_match(
-    results: &mut Vec<MatchResult>,
+    hits: &mut HitList,
     buf: &str,
     pattern: &Regex,
     criteria: &SearchCriteria,
-    section: impl Into<String>,
+    section: impl AsRef<str> + Into<String>,
     item_type: ItemType,
-    location: impl Into<String>,
+    location: impl AsRef<str> + Into<String>,
 ) {
-    let text = buf.trim().to_string();
+    let text = buf.trim();
     if text.is_empty() {
         return;
     }
-    if let Some(highlighted) =
-        highlight_match(&text, pattern, criteria.ignore_width(), MATCH_CONTEXT_CHARS)
-    {
-        results.push(MatchResult {
-            file_path: String::new(),
-            file_name: String::new(),
-            sheet_or_section: section.into(),
-            location: location.into(),
-            item_type,
-            highlighted,
-            full_value: text,
-            matched_terms: Vec::new(),
-        });
+    if let Some(highlighted) = hits.highlight(text, pattern, criteria.ignore_width()) {
+        hits.push(section, location, item_type, highlighted, text);
     }
 }
 

@@ -12,7 +12,7 @@ use super::xlsx_xml::{
     parse_strike_xf_indices, parse_table_name, parse_workbook_sheets, split_hf_sections,
 };
 use crate::criteria::SearchCriteria;
-use crate::matcher::{MATCH_CONTEXT_CHARS, highlight_match};
+use crate::hits::{HitList, MAX_HIT_BYTES};
 use crate::opc::{Package, Unreadable, kind};
 use crate::result::{ItemType, MatchResult};
 use crate::xml_util::{collect_shape_attr_values, extract_chart_texts};
@@ -20,34 +20,6 @@ use crate::zip_util::{
     PartFailures, ReadParts, make_rels_path, parse_rels, read_package_doc_props,
     read_zip_entry_result, require, shorten_name,
 };
-
-/// 共有文字列のセルのヒットで作る `full_value` の、1 ファイル（全シート）の合計の上限。
-///
-/// 共有文字列テーブルは S-2 で大きさが抑えられるが、多数のセルが同じ長い文字列を
-/// 参照すると、結果はセル数に比例して大きくなる。
-const MAX_SHARED_HIT_BYTES: usize = 256 * 1024 * 1024;
-
-/// 共有文字列のヒットの残り容量。一度超えたら、以降はすべて省く。
-struct SharedHitBudget {
-    remaining: usize,
-    exhausted: bool,
-}
-
-impl SharedHitBudget {
-    /// `len` バイトの結果を作ってよければ残りから差し引いて `true` を返す。
-    fn take(&mut self, len: usize) -> bool {
-        match self.remaining.checked_sub(len) {
-            Some(rest) if !self.exhausted => {
-                self.remaining = rest;
-                true
-            }
-            _ => {
-                self.exhausted = true;
-                false
-            }
-        }
-    }
-}
 
 const HF_KINDS: [&str; 2] = ["ヘッダー", "フッター"];
 const HF_PAGES: [&str; 3] = ["", "偶数ページ・", "最初のページ・"];
@@ -99,43 +71,19 @@ pub fn search_xlsx_file_with_warnings(
     criteria: &SearchCriteria,
     pattern: &Regex,
 ) -> Result<(Vec<MatchResult>, Vec<String>), String> {
-    search_xlsx_with_shared_hit_limit(file_path, criteria, pattern, MAX_SHARED_HIT_BYTES)
+    search_xlsx_with_limit(file_path, criteria, pattern, MAX_HIT_BYTES)
 }
 
 /// [`search_xlsx_file_with_warnings`] の本体。上限値はテストで小さい値を渡せるように
 /// 引数で受ける。
-fn search_xlsx_with_shared_hit_limit(
+fn search_xlsx_with_limit(
     file_path: &Path,
     criteria: &SearchCriteria,
     pattern: &Regex,
-    shared_hit_limit: usize,
+    limit: usize,
 ) -> Result<(Vec<MatchResult>, Vec<String>), String> {
     let mut failures = PartFailures::default();
-    let mut results = Vec::new();
-    let fname = file_path
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
-    let fp = file_path.to_string_lossy().into_owned();
-
-    let add = |results: &mut Vec<MatchResult>,
-               sheet: &str,
-               loc: String,
-               item_type: ItemType,
-               h: String,
-               val: String| {
-        results.push(MatchResult {
-            file_path: fp.clone(),
-            file_name: fname.clone(),
-            sheet_or_section: sheet.to_string(),
-            location: loc,
-            item_type,
-            highlighted: h,
-            full_value: val,
-            matched_terms: Vec::new(),
-        });
-    };
+    let mut hits = HitList::new(file_path, limit);
 
     let file =
         std::fs::File::open(file_path).map_err(|e| format!("ファイルを開けませんでした: {}", e))?;
@@ -146,14 +94,8 @@ fn search_xlsx_with_shared_hit_limit(
 
     // --- ドキュメントプロパティ ---
     for (field, value) in read_package_doc_props(&package, &mut zf, &mut failures) {
-        if let Some(h) = highlight_match(
-            &value,
-            pattern,
-            criteria.ignore_width(),
-            MATCH_CONTEXT_CHARS,
-        ) {
-            add(
-                &mut results,
+        if let Some(h) = hits.highlight(&value, pattern, criteria.ignore_width()) {
+            hits.push(
                 "ドキュメントプロパティ",
                 field,
                 ItemType::Property,
@@ -242,21 +184,12 @@ fn search_xlsx_with_shared_hit_limit(
         for (refers_to, name, local_sheet_id) in
             require(&workbook, parse_defined_names(&workbook_xml))?
         {
-            if let Some(h) =
-                highlight_match(&name, pattern, criteria.ignore_width(), MATCH_CONTEXT_CHARS)
-            {
+            if let Some(h) = hits.highlight(&name, pattern, criteria.ignore_width()) {
                 let sheet_label = local_sheet_id
                     .and_then(|id| sheet_labels.get(id as usize))
                     .map(String::as_str)
                     .unwrap_or("(ブック全体)");
-                add(
-                    &mut results,
-                    sheet_label,
-                    refers_to,
-                    ItemType::NamedRange,
-                    h,
-                    name,
-                );
+                hits.push(sheet_label, refers_to, ItemType::NamedRange, h, name);
             }
         }
     }
@@ -270,10 +203,6 @@ fn search_xlsx_with_shared_hit_limit(
     };
 
     // --- 各シートを処理 ---
-    let mut shared_hits = SharedHitBudget {
-        remaining: shared_hit_limit,
-        exhausted: false,
-    };
     // シート・図形などのパートは、複数の箇所から参照されていても 1 回だけ読む（S-22）
     let mut read_parts = ReadParts::default();
     for ((name, rid, state), sheet_name) in sheets.iter().zip(&sheet_labels) {
@@ -284,11 +213,9 @@ fn search_xlsx_with_shared_hit_limit(
 
         // シート名検索（代わりに付けた名前は対象にしない）
         if !name.is_empty()
-            && let Some(h) =
-                highlight_match(name, pattern, criteria.ignore_width(), MATCH_CONTEXT_CHARS)
+            && let Some(h) = hits.highlight(name, pattern, criteria.ignore_width())
         {
-            add(
-                &mut results,
+            hits.push(
                 sheet_name,
                 "(シート名)".to_string(),
                 ItemType::SheetName,
@@ -359,34 +286,12 @@ fn search_xlsx_with_shared_hit_limit(
             ),
         );
         for cell in cells {
-            let is_shared = cell.cell_type == "s";
-            // 上限を超えた後の共有文字列のセルは、結果に加えないので照合もしない
-            if is_shared && shared_hits.exhausted {
-                continue;
+            if hits.is_full() {
+                break;
             }
             let texts = cell_texts(&cell.text, cell.is_date, is_1904);
             if let Some((h, text)) = first_match(texts, pattern, criteria.ignore_width()) {
-                // 本文を複製する前に上限を判定する
-                if is_shared && !shared_hits.take(text.len()) {
-                    // 警告は 1 ファイルにつき 1 回。同じパートの別の失敗（XML の打ち切り）に
-                    // 上書きされないよう、専用のキーにする
-                    failures.record(
-                        "xl/sharedStrings.xml のヒット",
-                        format!(
-                            "ヒットしたセルの文字列の合計が上限（{}MB）を超えたため、以降の文字列セルの結果を省きました",
-                            MAX_SHARED_HIT_BYTES / (1024 * 1024)
-                        ),
-                    );
-                    continue;
-                }
-                add(
-                    &mut results,
-                    sheet_name,
-                    cell.cell_ref,
-                    ItemType::Cell,
-                    h,
-                    text.into_owned(),
-                );
+                hits.push(sheet_name, cell.cell_ref, ItemType::Cell, h, text);
             }
         }
 
@@ -397,20 +302,8 @@ fn search_xlsx_with_shared_hit_limit(
                 &sheet_path,
                 parse_cell_formulas(&sheet_xml, criteria.exclude_hidden, &strike_xf_indices),
             ) {
-                if let Some(h) = highlight_match(
-                    &formula,
-                    pattern,
-                    criteria.ignore_width(),
-                    MATCH_CONTEXT_CHARS,
-                ) {
-                    add(
-                        &mut results,
-                        sheet_name,
-                        cell_ref,
-                        ItemType::Formula,
-                        h,
-                        formula,
-                    );
+                if let Some(h) = hits.highlight(&formula, pattern, criteria.ignore_width()) {
+                    hits.push(sheet_name, cell_ref, ItemType::Formula, h, formula);
                 }
             }
 
@@ -418,40 +311,16 @@ fn search_xlsx_with_shared_hit_limit(
             for (sqref, formula) in
                 failures.absorb(&sheet_path, parse_conditional_formats(&sheet_xml))
             {
-                if let Some(h) = highlight_match(
-                    &formula,
-                    pattern,
-                    criteria.ignore_width(),
-                    MATCH_CONTEXT_CHARS,
-                ) {
-                    add(
-                        &mut results,
-                        sheet_name,
-                        sqref,
-                        ItemType::ConditionalFormat,
-                        h,
-                        formula,
-                    );
+                if let Some(h) = hits.highlight(&formula, pattern, criteria.ignore_width()) {
+                    hits.push(sheet_name, sqref, ItemType::ConditionalFormat, h, formula);
                 }
             }
 
             // 入力規則
             for (sqref, formula) in failures.absorb(&sheet_path, parse_data_validations(&sheet_xml))
             {
-                if let Some(h) = highlight_match(
-                    &formula,
-                    pattern,
-                    criteria.ignore_width(),
-                    MATCH_CONTEXT_CHARS,
-                ) {
-                    add(
-                        &mut results,
-                        sheet_name,
-                        sqref,
-                        ItemType::DataValidation,
-                        h,
-                        formula,
-                    );
+                if let Some(h) = hits.highlight(&formula, pattern, criteria.ignore_width()) {
+                    hits.push(sheet_name, sqref, ItemType::DataValidation, h, formula);
                 }
             }
         }
@@ -469,13 +338,10 @@ fn search_xlsx_with_shared_hit_limit(
                 continue;
             };
             for (section, text) in split_hf_sections(&raw) {
-                let Some(h) =
-                    highlight_match(&text, pattern, criteria.ignore_width(), MATCH_CONTEXT_CHARS)
-                else {
+                let Some(h) = hits.highlight(&text, pattern, criteria.ignore_width()) else {
                     continue;
                 };
-                add(
-                    &mut results,
+                hits.push(
                     sheet_name,
                     hf_location_label(kind, page, section),
                     ItemType::HeaderFooter,
@@ -537,20 +403,8 @@ fn search_xlsx_with_shared_hit_limit(
                 && let Some(cmt_xml) = failures.read(&mut zf, &abs_path)
             {
                 for (cell_ref, text) in failures.absorb(&abs_path, parse_comments_xml(&cmt_xml)) {
-                    if let Some(h) = highlight_match(
-                        &text,
-                        pattern,
-                        criteria.ignore_width(),
-                        MATCH_CONTEXT_CHARS,
-                    ) {
-                        add(
-                            &mut results,
-                            sheet_name,
-                            cell_ref,
-                            ItemType::Comment,
-                            h,
-                            text,
-                        );
+                    if let Some(h) = hits.highlight(&text, pattern, criteria.ignore_width()) {
+                        hits.push(sheet_name, cell_ref, ItemType::Comment, h, text);
                     }
                 }
             }
@@ -560,14 +414,8 @@ fn search_xlsx_with_shared_hit_limit(
                         &abs_path,
                         extract_drawing_texts(&drw_xml, criteria.skip_strikethrough),
                     ) {
-                        if let Some(h) = highlight_match(
-                            &text,
-                            pattern,
-                            criteria.ignore_width(),
-                            MATCH_CONTEXT_CHARS,
-                        ) {
-                            add(
-                                &mut results,
+                        if let Some(h) = hits.highlight(&text, pattern, criteria.ignore_width()) {
+                            hits.push(
                                 sheet_name,
                                 "図形".to_string(),
                                 ItemType::DrawingTextBox,
@@ -586,14 +434,8 @@ fn search_xlsx_with_shared_hit_limit(
                             criteria.exclude_hidden,
                         ),
                     ) {
-                        if let Some(h) = highlight_match(
-                            &descr,
-                            pattern,
-                            criteria.ignore_width(),
-                            MATCH_CONTEXT_CHARS,
-                        ) {
-                            add(
-                                &mut results,
+                        if let Some(h) = hits.highlight(&descr, pattern, criteria.ignore_width()) {
+                            hits.push(
                                 sheet_name,
                                 "図形(代替テキスト)".to_string(),
                                 ItemType::AltText,
@@ -612,20 +454,8 @@ fn search_xlsx_with_shared_hit_limit(
                             criteria.exclude_hidden,
                         ),
                     ) {
-                        if let Some(h) = highlight_match(
-                            &name,
-                            pattern,
-                            criteria.ignore_width(),
-                            MATCH_CONTEXT_CHARS,
-                        ) {
-                            add(
-                                &mut results,
-                                sheet_name,
-                                "図形".to_string(),
-                                ItemType::ShapeName,
-                                h,
-                                name,
-                            );
+                        if let Some(h) = hits.highlight(&name, pattern, criteria.ignore_width()) {
+                            hits.push(sheet_name, "図形".to_string(), ItemType::ShapeName, h, name);
                         }
                     }
                 }
@@ -655,14 +485,9 @@ fn search_xlsx_with_shared_hit_limit(
                     }
                     if let Some(chart_xml) = failures.read(&mut zf, &chart_path) {
                         for text in failures.absorb(&chart_path, extract_chart_texts(&chart_xml)) {
-                            if let Some(h) = highlight_match(
-                                &text,
-                                pattern,
-                                criteria.ignore_width(),
-                                MATCH_CONTEXT_CHARS,
-                            ) {
-                                add(
-                                    &mut results,
+                            if let Some(h) = hits.highlight(&text, pattern, criteria.ignore_width())
+                            {
+                                hits.push(
                                     sheet_name,
                                     "グラフ".to_string(),
                                     ItemType::Chart,
@@ -677,11 +502,9 @@ fn search_xlsx_with_shared_hit_limit(
             if let Some(table_path) = table
                 && let Some(table_xml) = failures.read(&mut zf, &table_path)
                 && let Some(name) = failures.absorb(&table_path, parse_table_name(&table_xml))
-                && let Some(h) =
-                    highlight_match(&name, pattern, criteria.ignore_width(), MATCH_CONTEXT_CHARS)
+                && let Some(h) = hits.highlight(&name, pattern, criteria.ignore_width())
             {
-                add(
-                    &mut results,
+                hits.push(
                     sheet_name,
                     "(テーブル名)".to_string(),
                     ItemType::TableName,
@@ -693,14 +516,8 @@ fn search_xlsx_with_shared_hit_limit(
                 && let Some(slicer_xml) = failures.read(&mut zf, &slicer_path)
             {
                 for name in failures.absorb(&slicer_path, parse_slicer_names(&slicer_xml)) {
-                    if let Some(h) = highlight_match(
-                        &name,
-                        pattern,
-                        criteria.ignore_width(),
-                        MATCH_CONTEXT_CHARS,
-                    ) {
-                        add(
-                            &mut results,
+                    if let Some(h) = hits.highlight(&name, pattern, criteria.ignore_width()) {
+                        hits.push(
                             sheet_name,
                             "(スライサー名)".to_string(),
                             ItemType::Slicer,
@@ -713,7 +530,7 @@ fn search_xlsx_with_shared_hit_limit(
         }
     }
 
-    Ok((results, failures.into_warnings()))
+    Ok(hits.into_results(failures.into_warnings()))
 }
 
 pub(crate) struct ExcelXlsxParser;
@@ -725,14 +542,6 @@ impl crate::parser_registry::FileSearcher for ExcelXlsxParser {
     fn format(&self) -> crate::file_format::FileFormat {
         crate::file_format::FileFormat::Excel
     }
-    fn search(
-        &self,
-        path: &std::path::Path,
-        criteria: &crate::criteria::SearchCriteria,
-        pattern: &regex::Regex,
-    ) -> Result<Vec<crate::result::MatchResult>, String> {
-        search_xlsx_file(path, criteria, pattern)
-    }
     fn search_with_warnings(
         &self,
         path: &std::path::Path,
@@ -743,9 +552,9 @@ impl crate::parser_registry::FileSearcher for ExcelXlsxParser {
     }
 }
 
-/// 共有文字列のセルのヒットの合計に上限があること（[`MAX_SHARED_HIT_BYTES`]）。
+/// 1 ファイルのヒットの合計の上限（`hits.rs`）が、xlsx の全種別に掛かること。
 #[cfg(test)]
-mod shared_hit_limit_tests {
+mod hit_limit_tests {
     use super::*;
     use std::io::Write;
     use zip::write::{SimpleFileOptions, ZipWriter};
@@ -757,14 +566,6 @@ mod shared_hit_limit_tests {
     const SHEET1: &str = r#"<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>0</v></c><c r="C1" t="s"><v>0</v></c><c r="D1" t="inlineStr"><is><t>hit-inline</t></is></c></row></sheetData></worksheet>"#;
     const SHEET2: &str = r#"<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1"><f>hit-formula</f><v>1</v></c><c r="C1" t="str"><v>hit-str</v></c></row></sheetData></worksheet>"#;
 
-    fn run(limit: usize) -> (Vec<(String, String, String)>, Vec<String>) {
-        run_with_sheet1(limit, SHEET1)
-    }
-
-    fn run_with_sheet1(limit: usize, sheet1: &str) -> (Vec<(String, String, String)>, Vec<String>) {
-        run_with(limit, WORKBOOK, sheet1)
-    }
-
     fn run_with(
         limit: usize,
         workbook: &str,
@@ -772,30 +573,34 @@ mod shared_hit_limit_tests {
     ) -> (Vec<(String, String, String)>, Vec<String>) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.xlsx");
-        let mut zip = ZipWriter::new(std::fs::File::create(&path).unwrap());
-        for (name, body) in [
-            ("xl/workbook.xml", workbook),
-            ("xl/_rels/workbook.xml.rels", RELS),
-            ("xl/sharedStrings.xml", SHARED),
-            ("xl/worksheets/sheet1.xml", sheet1),
-            ("xl/worksheets/sheet2.xml", SHEET2),
-        ] {
-            zip.start_file(name, SimpleFileOptions::default()).unwrap();
-            zip.write_all(body.as_bytes()).unwrap();
-        }
-        zip.finish().unwrap();
+        write_xlsx(&path, workbook, sheet1, SHEET2);
         let criteria = SearchCriteria {
             include_formulas: true,
             ..Default::default()
         };
         let pattern = Regex::new("hit-").unwrap();
         let (results, warnings) =
-            search_xlsx_with_shared_hit_limit(&path, &criteria, &pattern, limit).unwrap();
+            search_xlsx_with_limit(&path, &criteria, &pattern, limit).unwrap();
         let hits = results
             .into_iter()
             .map(|r| (r.sheet_or_section, r.location, r.full_value))
             .collect();
         (hits, warnings)
+    }
+
+    fn write_xlsx(path: &Path, workbook: &str, sheet1: &str, sheet2: &str) {
+        let mut zip = ZipWriter::new(std::fs::File::create(path).unwrap());
+        for (name, body) in [
+            ("xl/workbook.xml", workbook),
+            ("xl/_rels/workbook.xml.rels", RELS),
+            ("xl/sharedStrings.xml", SHARED),
+            ("xl/worksheets/sheet1.xml", sheet1),
+            ("xl/worksheets/sheet2.xml", sheet2),
+        ] {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
     }
 
     fn hit(sheet: &str, cell: &str, value: &str) -> (String, String, String) {
@@ -808,7 +613,7 @@ mod shared_hit_limit_tests {
         let long = format!("{}hit-name{}", "あ".repeat(500), "い".repeat(500));
         let label = format!("{}…{}", "あ".repeat(127), "い".repeat(127));
         let workbook = WORKBOOK.replace("\"S1\"", &format!("\"{long}\""));
-        let (hits, warnings) = run_with(1_000, &workbook, SHEET1);
+        let (hits, warnings) = run_with(MAX_HIT_BYTES, &workbook, SHEET1);
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(hits[0], hit(&label, "(シート名)", &long));
         assert_eq!(hits[1], hit(&label, "A1", "hit-shared"));
@@ -822,7 +627,7 @@ mod shared_hit_limit_tests {
             .replace("\"S2\"", &format!("\"{}\"", name("y")))
             .replace("rId1", "none1")
             .replace("rId2", "none2");
-        let (_, warnings) = run_with(1_000, &workbook, SHEET1);
+        let (_, warnings) = run_with(MAX_HIT_BYTES, &workbook, SHEET1);
         assert_eq!(
             warnings[0].matches("の参照先がありません").count(),
             2,
@@ -830,57 +635,50 @@ mod shared_hit_limit_tests {
         );
     }
 
-    #[test]
-    fn shared_hits_over_the_limit_are_omitted_with_one_warning() {
-        // 25 バイトでは 2 件まで。3 件目以降は、別のシートの分も省く
-        let (hits, warnings) = run(25);
-        assert_eq!(
-            hits,
-            vec![
-                hit("S1", "A1", "hit-shared"),
-                hit("S1", "B1", "hit-shared"),
-                hit("S1", "D1", "hit-inline"),
-                hit("S2", "C1", "hit-str"),
-                hit("S2", "B1", "hit-formula"),
-            ]
-        );
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert_eq!(
-            warnings[0].matches("上限（256MB）を超えた").count(),
-            1,
-            "{warnings:?}"
-        );
-    }
-
-    #[test]
-    fn budget_stays_exhausted_after_the_first_overflow() {
-        // 超えた後は、残りに収まる短い文字列も加えない（警告の「以降のセル」と合わせる）
-        let mut budget = SharedHitBudget {
-            remaining: 10,
-            exhausted: false,
+    /// `dir` に作ったファイルを、`limit` を渡して検索した結果
+    fn search(dir: &Path, limit: usize, sheet2: &str) -> (Vec<MatchResult>, Vec<String>) {
+        let path = dir.join("test.xlsx");
+        write_xlsx(&path, WORKBOOK, SHEET1, sheet2);
+        let criteria = SearchCriteria {
+            include_formulas: true,
+            ..Default::default()
         };
-        assert!(budget.take(8));
-        assert!(!budget.take(5));
-        assert!(!budget.take(1));
+        let pattern = Regex::new("hit-").unwrap();
+        search_xlsx_with_limit(&path, &criteria, &pattern, limit).unwrap()
     }
 
     #[test]
-    fn limit_warning_is_not_overwritten_by_truncation_warning() {
-        let cut = SHEET1.trim_end_matches("</sheetData></worksheet>");
-        let (_, warnings) = run_with_sheet1(25, cut);
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
+    fn hits_of_different_kinds_share_one_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        // 結果は S1 のセル 4 件、S2 のセル 2 件、S2 の数式 1 件の順
+        let (all, _) = search(dir.path(), MAX_HIT_BYTES, SHEET2);
+        assert_eq!(all.len(), 7, "{all:?}");
+        assert_eq!(all[6].item_type, ItemType::Formula);
+        for kept in [2, 6] {
+            crate::hits::testing::assert_cut_after(kept, |limit| search(dir.path(), limit, SHEET2));
+        }
+    }
+
+    #[test]
+    fn hits_up_to_the_limit_are_all_kept_without_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let (all, warnings) = search(dir.path(), MAX_HIT_BYTES, SHEET2);
+        assert_eq!(all.len(), 7, "{all:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn unreadable_parts_are_still_reported_after_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let cut = SHEET2.trim_end_matches("</sheetData></worksheet>");
+        let (hits, warnings) = search(dir.path(), 0, cut);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
         assert!(
-            warnings[0].contains("上限（256MB）を超えた")
-                && warnings[0].contains("XML が途中で壊れています"),
+            warnings[0].contains("sheet2.xml: XML が途中で壊れています"),
             "{warnings:?}"
         );
-    }
-
-    #[test]
-    fn shared_hits_up_to_the_limit_are_all_kept_without_warning() {
-        let (hits, warnings) = run(40);
-        assert_eq!(hits.len(), 7, "{hits:?}");
-        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(warnings[1], crate::hits::limit_warning());
     }
 }
 

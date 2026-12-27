@@ -148,7 +148,7 @@ fn gif_real_pdf_fuzzy_matches_a_word_split_across_lines() {
     );
 
     // fuzzy ON: 改行を跨いでヒットする
-    // DP-PDF-5 対応により search_pdf_file/search_pdf_text は pattern 引数をそのまま使うので、
+    // DP-PDF-5 対応により search_pdf_file は pattern 引数をそのまま使うので、
     // fuzzy 変換（文字間 \s* 挿入）は呼び出し側でここで行う
     // （実際の呼び出し経路である searcher.rs::compile_patterns と同じ構築方法）。
     let on = SearchCriteria {

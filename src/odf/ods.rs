@@ -3,6 +3,7 @@ use regex::Regex;
 use std::path::Path;
 
 use crate::criteria::SearchCriteria;
+use crate::hits::{HitList, MAX_HIT_BYTES};
 use crate::result::{ItemType, MatchResult};
 use crate::xml_util::{Truncated, XmlParseHandler, finish, run_xml_loop};
 use crate::zip_util::shorten_name;
@@ -26,11 +27,24 @@ pub fn search_ods_file_with_warnings(
     criteria: &SearchCriteria,
     pattern: &Regex,
 ) -> Result<(Vec<MatchResult>, Vec<String>), String> {
+    search_ods_with_limit(path, criteria, pattern, MAX_HIT_BYTES)
+}
+
+/// [`search_ods_file_with_warnings`] の本体。上限値はテストで小さい値を渡せるように引数で受ける。
+fn search_ods_with_limit(
+    path: &Path,
+    criteria: &SearchCriteria,
+    pattern: &Regex,
+    limit: usize,
+) -> Result<(Vec<MatchResult>, Vec<String>), String> {
     super::search_odf_file(
         "ODS",
         path,
         criteria,
-        |content, _styles_xml, common, _failures| parse_ods_xml(content, criteria, pattern, common),
+        limit,
+        |content, _styles_xml, common, _failures, hits| {
+            collect_ods_hits(content, criteria, pattern, common, hits)
+        },
     )
 }
 
@@ -148,11 +162,16 @@ struct OdsXmlHandler<'a> {
 
     strike: StrikeStack,
 
-    results: Vec<MatchResult>,
+    hits: &'a mut HitList,
 }
 
 impl<'a> OdsXmlHandler<'a> {
-    fn new(criteria: &'a SearchCriteria, pattern: &'a Regex, common_styles: &'a StyleMap) -> Self {
+    fn new(
+        criteria: &'a SearchCriteria,
+        pattern: &'a Regex,
+        common_styles: &'a StyleMap,
+        hits: &'a mut HitList,
+    ) -> Self {
         Self {
             criteria,
             pattern,
@@ -183,7 +202,7 @@ impl<'a> OdsXmlHandler<'a> {
             inner_row: 0,
             inner_sheet: String::new(),
             strike: StrikeStack::default(),
-            results: Vec::new(),
+            hits,
         }
     }
 }
@@ -239,7 +258,7 @@ impl OdsXmlHandler<'_> {
             format!("{}{row}", col_to_label(col))
         };
         push_if_match(
-            &mut self.results,
+            self.hits,
             buf,
             self.pattern,
             self.criteria,
@@ -298,7 +317,7 @@ impl XmlParseHandler for OdsXmlHandler<'_> {
                         && !is_external_reference_cache(&name)
                     {
                         push_if_match(
-                            &mut self.results,
+                            self.hits,
                             &name,
                             self.pattern,
                             self.criteria,
@@ -513,15 +532,30 @@ impl XmlParseHandler for OdsXmlHandler<'_> {
     }
 }
 
+/// content.xml を解析して、ヒットを `hits` に加える
+pub(crate) fn collect_ods_hits(
+    xml: &str,
+    criteria: &SearchCriteria,
+    pattern: &Regex,
+    common_styles: &StyleMap,
+    hits: &mut HitList,
+) -> Result<(), Truncated<()>> {
+    let mut handler = OdsXmlHandler::new(criteria, pattern, common_styles, hits);
+    let r = run_xml_loop(xml, &mut handler);
+    finish(r, ())
+}
+
+/// [`collect_ods_hits`] の結果を `Vec` で受け取る（ユニットテスト用）
+#[cfg(test)]
 pub(crate) fn parse_ods_xml(
     xml: &str,
     criteria: &SearchCriteria,
     pattern: &Regex,
     common_styles: &StyleMap,
 ) -> Result<Vec<MatchResult>, Truncated<Vec<MatchResult>>> {
-    let mut handler = OdsXmlHandler::new(criteria, pattern, common_styles);
-    let r = run_xml_loop(xml, &mut handler);
-    finish(r, handler.results)
+    let mut hits = HitList::new(Path::new(""), MAX_HIT_BYTES);
+    let r = collect_ods_hits(xml, criteria, pattern, common_styles, &mut hits);
+    crate::xml_util::map_partial(r, |()| hits.into_results(Vec::new()).0)
 }
 
 pub(crate) struct OdsParser;
@@ -532,14 +566,6 @@ impl crate::parser_registry::FileSearcher for OdsParser {
     }
     fn format(&self) -> crate::file_format::FileFormat {
         crate::file_format::FileFormat::Excel
-    }
-    fn search(
-        &self,
-        path: &std::path::Path,
-        criteria: &crate::criteria::SearchCriteria,
-        pattern: &regex::Regex,
-    ) -> Result<Vec<crate::result::MatchResult>, String> {
-        search_ods_file(path, criteria, pattern)
     }
     fn search_with_warnings(
         &self,
@@ -1125,5 +1151,29 @@ mod tests {
         assert_eq!(ranges.0, [(1, 5), (7, 8)]);
         let inside: Vec<usize> = (0..10).filter(|&col| ranges.contains(col)).collect();
         assert_eq!(inside, [1, 2, 3, 4, 5, 7, 8]);
+    }
+}
+
+/// 1 ファイルのヒットの合計の上限（`hits.rs`）で、結果が途中で止まること。
+#[cfg(test)]
+mod hit_limit_tests {
+    use super::*;
+    use crate::hits::testing::assert_cut_after;
+
+    #[test]
+    fn hits_over_the_limit_are_omitted_with_one_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.ods");
+        crate::hits::testing::write_zip(
+            &path,
+            &[(
+                "content.xml",
+                r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"><office:body><office:spreadsheet><table:table table:name="hit-sheet"><table:table-row><table:table-cell><text:p>hit-one</text:p></table:table-cell><table:table-cell><text:p>hit-two</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"#,
+            )],
+        );
+        let pattern = regex::Regex::new("hit-").unwrap();
+        assert_cut_after(2, |limit| {
+            search_ods_with_limit(&path, &SearchCriteria::default(), &pattern, limit).unwrap()
+        });
     }
 }
