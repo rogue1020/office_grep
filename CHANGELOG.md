@@ -2,6 +2,14 @@
 
 ---
 
+## 2026-12-28 semver 互換の依存更新をまとめて取り込んだ
+
+**変更:** `cargo update` を実行した。直接依存は chrono 0.4.45 → 0.4.46 と zip 9.9.0 → 9.10.0 で、残りは間接依存の更新。変わったのは `Cargo.lock` だけ。間接依存の `walkdir`・`same-file`・`winapi-util`・`combine`・`android-properties` が依存ツリーから外れ、`windows-link` 0.100.0 が加わった。
+
+**確認済み:** `cargo test`（失敗 0 件）、`cargo lint`、`cargo deny --all-features --workspace check`。`cargo audit` の指摘は、既知の chrono と ttf-parser のメンテナンス終了だけ。
+
+---
+
 ## 2026-12-27 検索しなかったファイルの一覧を見やすくし、`~$` で始まるファイルも載せた
 
 - **対象外の一覧を、理由ごとの見出しでまとめた。** 見出しに件数が出て、押すとファイルが開く。最初は閉じていて、理由が 1 種類だけなら開いている（`ARCHITECTURE.md` DP-UI-16）。
