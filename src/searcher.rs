@@ -1686,7 +1686,7 @@ mod tests {
 
     /// Important 1（レビュー指摘・2026-09-20）: 後判定の正規化がパーサーと不一致だった
     /// バグの回帰テスト。後判定（`compute_matched_terms`）はパーサー側の照合
-    /// （`highlight_match_from` → `normalize_text_with_map`）と同じ正規化で行を照合する。
+    /// （`highlight_match_from`）と同じ正規化で行を照合する。
     /// 本文は分解形（"cafe" + 結合アクセント U+0301）、検索語は合成済みの "café"。
     /// 正規化すると両方 "café" になるので主検索はヒットし、後判定が正規化を省くと
     /// `matched_terms` が空になる（2026-10-20 に本文側の正規化が結合文字を合成するよう

@@ -5,10 +5,12 @@
 統合テストは **`tests/integration/` 配下の 1 テストバイナリ**に束ねてある。
 `tests/integration/main.rs` が各ファイルを `mod` で宣言する。**束ねている理由・
 cargo のターゲット認識の仕組み・実測値は `tests/integration/main.rs` の
-冒頭コメントが正典**（ここには再掲しない）。
+冒頭コメントが正典**（ここには再掲しない）。例外は `tests/match_memory.rs` で、確保量を数えるために
+メモリの割り当て（`#[global_allocator]`）を差し替えるので、別のバイナリにしている。
 
 ```
 tests/
+├── match_memory.rs         # 照合で確保するメモリの量（DP-SEARCH-1）。単独のテストバイナリ
 ├── fixtures/               # テスト用 Office ファイル（既定は git 管理外。詳細は本ファイル末尾「fixtures ファイルの追加方法」）
 │   ├── GIF/                # 実ファイルスモークテスト用（git 管理外、手動配置）
 │   ├── external_corpus/    # Apache POI/LibreOffice core 由来の実ファイル（git 管理外、手動配置。詳細: 本ファイル末尾「外部OSS実ファイル fixture」）

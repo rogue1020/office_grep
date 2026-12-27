@@ -1,5 +1,6 @@
 use regex::{Regex, RegexBuilder};
-use unicode_normalization::UnicodeNormalization;
+use std::borrow::Cow;
+use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfkc_quick};
 
 /// パターン正規化用（NFKC）。
 /// カタカナは半角→全角方向で統一される。
@@ -8,82 +9,152 @@ pub fn normalize_pattern(s: &str) -> String {
     s.chars().nfkc().collect()
 }
 
-/// テキスト正規化の結果。正規化文字列と元テキストへの位置対応表を保持する。
-struct NormalizedWithMap {
-    text: String,
-    /// char_map[正規化後のcharインデックス] = 元テキストのcharインデックス（最初の寄与文字）
-    /// 複数の元文字をまとめて正規化した場合（ｶ+ﾞ→ガ、か+U+3099→が）は、
-    /// まとまりの先頭の元文字のインデックスを格納する。
-    char_map: Vec<usize>,
+/// 本文を照合用に正規化する（文字列全体への NFKC。`normalize_pattern` と同じ結果）。
+///
+/// 正規化しても変わらない本文は借用のまま返し、確保しない。ASCII と、NFKC の Quick Check
+/// （Unicode UAX #15）で「正規化済み」と分かる文字列が当たる。
+fn normalize_text(s: &str) -> Cow<'_, str> {
+    if s.is_ascii() || is_nfkc_quick(s.chars()) == IsNormalized::Yes {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(s.nfkc().collect())
+    }
 }
 
-/// テキスト正規化用（NFKC + 位置マップ付き）。
-/// highlight_match でマッチ位置を元テキストに逆引きするために使用する。
+/// 元テキストを「一緒に正規化しないと結果が変わる文字のまとまり」に区切り、前から順に返す。
 ///
-/// 正規化後のテキストは文字列全体への NFKC（`normalize_pattern`）と一致する。
-/// 元テキストを「一緒に正規化しないと結果が変わる文字のまとまり」に区切り、
-/// まとまりごとに NFKC する。まとまりになるのは、結合文字・半角濁点など
-/// （NFKD の先頭が非スターター）と、前の文字と合成されるスターター（ハングル字母など）。
-/// まとまりから出た正規化後の文字は、すべてまとまりの先頭の元文字を指す。
-fn normalize_text_with_map(s: &str) -> NormalizedWithMap {
-    // ASCII は NFKC で変わらず、前後の文字と合成されることもない
-    if s.is_ascii() {
-        return NormalizedWithMap {
-            text: s.to_string(),
-            char_map: (0..s.len()).collect(),
-        };
-    }
-    let mut text = String::with_capacity(s.len());
-    let mut char_map: Vec<usize> = Vec::with_capacity(s.len());
+/// まとまりになるのは、結合文字・半角濁点など（NFKD の先頭が非スターター）と、前の文字と
+/// 合成されるスターター（ハングル字母など）。まとまりごとの NFKC をつなぐと、文字列全体への
+/// NFKC と一致する。返すのは、元テキストでの長さと、正規化後の長さ（どちらもバイト）。
+struct Clusters<'a> {
+    rest: &'a str,
+    /// 区切っている途中のまとまりのうち、`rest` の先頭から `done` バイトまでの NFKC。
+    /// 1 文字ごとの確保を避けて使い回す
+    norm: String,
+    done: usize,
+}
 
-    // 未確定のまとまり: 先頭の元文字のインデックスと元の文字列。
-    // まとまりの NFKC は、スターターが来て「確定するか」を決めるときにだけ計算する。
-    // 非スターターのたびに計算し直すと、結合文字が k 個続く入力で O(k²) になる
-    let mut start = 0;
-    let mut cluster = String::new();
-    // まとまりの NFKC を入れるバッファ（1 文字ごとの確保を避けて使い回す）
-    let mut norm = String::new();
-    fn nfkc_into(norm: &mut String, cluster: &str) {
-        norm.clear();
-        if cluster.is_ascii() {
-            norm.push_str(cluster);
-        } else {
-            norm.extend(cluster.chars().nfkc());
+impl<'a> Clusters<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            rest: text,
+            norm: String::new(),
+            done: 0,
         }
     }
-    let mut emit = |norm: &str, start: usize| {
-        for nc in norm.chars() {
-            text.push(nc);
-            char_map.push(start);
+
+    /// `norm` を、`rest` の先頭から `end` バイトまでの NFKC にする。
+    ///
+    /// まとまりが続くのは、`norm` の最後の文字がスターターで、次の文字と合成されるときだけ。
+    /// それより前の文字は変わらないので、最後の文字と、加わった文字だけを正規化する。
+    /// 毎回まとまり全体を計算し直すと、合成が続く文字（U+16D67 の後ろに並べた U+16D68 など）で
+    /// 長さの 2 乗の時間がかかる。
+    fn normalize_up_to(&mut self, end: usize) {
+        let added = &self.rest[self.done..end];
+        if added.is_empty() {
+            return;
         }
-    };
-    for (i, c) in s.chars().enumerate() {
-        // ASCII の NFKD は自分自身で、スターター
-        let first = if c.is_ascii() {
-            c
+        let last = self.norm.pop();
+        if last.is_none() && added.is_ascii() {
+            self.norm.push_str(added);
         } else {
-            std::iter::once(c).nfkd().next().unwrap_or(c)
-        };
-        if !cluster.is_empty() && !is_non_starter(first) {
-            nfkc_into(&mut norm, &cluster);
-            if !norm
-                .chars()
-                .last()
-                .is_some_and(|last| composes_with(last, first))
-            {
-                emit(&norm, start);
-                cluster.clear();
+            self.norm
+                .extend(last.into_iter().chain(added.chars()).nfkc());
+        }
+        self.done = end;
+    }
+}
+
+impl Iterator for Clusters<'_> {
+    type Item = (usize, usize);
+
+    fn next(&mut self) -> Option<(usize, usize)> {
+        let rest = self.rest;
+        let mut end = rest.chars().next()?.len_utf8();
+        self.norm.clear();
+        self.done = 0;
+        // まとまりの NFKC は、スターターが来て「確定するか」を決めるときにだけ計算する。
+        // 非スターターのたびに計算し直すと、結合文字が k 個続く入力で O(k²) になる
+        for c in rest[end..].chars() {
+            // ASCII はスターターで、前の文字と合成されることもない
+            if c.is_ascii() {
+                break;
             }
+            let first = std::iter::once(c).nfkd().next().unwrap_or(c);
+            if !is_non_starter(first) {
+                self.normalize_up_to(end);
+                let last = self.norm.chars().next_back();
+                if !last.is_some_and(|last| composes_with(last, first)) {
+                    break;
+                }
+            }
+            end += c.len_utf8();
         }
-        if cluster.is_empty() {
-            start = i;
-        }
-        cluster.push(c);
+        self.normalize_up_to(end);
+        self.rest = &rest[end..];
+        Some((end, self.norm.len()))
     }
-    nfkc_into(&mut norm, &cluster);
-    emit(&norm, start);
+}
 
-    NormalizedWithMap { text, char_map }
+/// 正規化後の位置を、元テキストの位置に戻す（どちらもバイト）。
+///
+/// 全文字ぶんの対応表は作らず、問い合わせに合わせて元テキストを前から 1 回だけたどる。
+/// 対応表は本文の何倍ものメモリを使い、細工した文書でアプリが異常終了していた
+/// （`ARCHITECTURE.md` DP-SEARCH-1「位置の戻し方」）。そのため、問い合わせる位置は
+/// 前回以上でなければならない（`start(s)`、`end(e)` を一致の順に呼べば満たす）。
+struct Locator<'a> {
+    /// `None` は、正規化で何も変わらない（位置がそのまま同じ）とき
+    clusters: Option<Clusters<'a>>,
+    /// いま見ているまとまりの範囲。末尾まで進んだ後は、末尾の空の範囲
+    norm: std::ops::Range<usize>,
+    orig: std::ops::Range<usize>,
+}
+
+impl<'a> Locator<'a> {
+    fn new(text: &'a str, ignore_width: bool) -> Self {
+        let mut locator = Self {
+            clusters: (ignore_width && !text.is_ascii()).then(|| Clusters::new(text)),
+            norm: 0..0,
+            orig: 0..0,
+        };
+        locator.advance();
+        locator
+    }
+
+    /// 次のまとまりへ進む。末尾にいるときは `false`。
+    fn advance(&mut self) -> bool {
+        let next = self.clusters.as_mut().and_then(Iterator::next);
+        let (orig_len, norm_len) = next.unwrap_or((0, 0));
+        self.orig = self.orig.end..self.orig.end + orig_len;
+        self.norm = self.norm.end..self.norm.end + norm_len;
+        next.is_some()
+    }
+
+    /// 正規化後の位置 `pos` から始まる一致の、元テキストでの開始位置。
+    /// まとまりの途中なら、まとまりの先頭まで広げる。
+    fn start(&mut self, pos: usize) -> usize {
+        if self.clusters.is_none() {
+            return pos;
+        }
+        while self.norm.end <= pos && self.advance() {}
+        self.orig.start
+    }
+
+    /// 正規化後の位置 `pos`（排他）で終わる一致の、元テキストでの終了位置。
+    ///
+    /// まとまりの途中で終わる一致（`à` + U+0301 の `à`、`㍻` → `平成` の `平`）は、まとまりの
+    /// 終わりまで広げる。先頭に戻すと、印が空になったり短くなったりする。
+    fn end(&mut self, pos: usize) -> usize {
+        if self.clusters.is_none() {
+            return pos;
+        }
+        while self.norm.end < pos && self.advance() {}
+        if pos <= self.norm.start {
+            self.orig.start
+        } else {
+            self.orig.end
+        }
+    }
 }
 
 /// NFKD の先頭の文字 `first` が非スターターか（結合文字、U+3099 に分解される半角濁点など）。
@@ -102,51 +173,20 @@ fn composes_with(last: char, first: char) -> bool {
     unicode_normalization::char::compose(last, first).is_some()
 }
 
-/// 正規化後の終端位置 `e`（char インデックス、排他）を元テキストの位置に戻す。
-///
-/// 1 つのまとまりから出た正規化後の文字は、すべてまとまりの先頭の元文字を指す
-/// （`normalize_text_with_map`）。`char_map[e]` をそのまま使うと、まとまりの途中で終わる一致
-/// （`à` + U+0301 の `à`、`㍻` → `平成` の `平`）の終端がまとまりの先頭に戻り、印が空や
-/// 短くなる。そこで、まとまりの途中なら次のまとまりの先頭（無ければテキスト末尾）まで広げる。
-/// 走査はまとまりの長さに比例する。一致の数に上限がない呼び出し側は `end_map` を使う。
-fn orig_end_of(char_map: &[usize], e: usize, orig_len: usize) -> usize {
-    let Some(&last) = e.checked_sub(1).and_then(|p| char_map.get(p)) else {
-        return char_map.first().copied().unwrap_or(orig_len);
-    };
-    char_map
-        .get(e..)
-        .and_then(|rest| rest.iter().copied().find(|&o| o != last))
-        .unwrap_or(orig_len)
-}
-
-/// `orig_end_of` を全位置（0..=char_map.len()）について後ろから 1 回で求めた表。
-fn end_map(char_map: &[usize], orig_len: usize) -> Vec<usize> {
-    let mut ends = vec![orig_len; char_map.len() + 1];
-    for e in (1..char_map.len()).rev() {
-        ends[e] = if char_map[e] != char_map[e - 1] {
-            char_map[e]
-        } else {
-            ends[e + 1]
-        };
-    }
-    ends[0] = char_map.first().copied().unwrap_or(orig_len);
-    ends
-}
-
 /// 結果行のテキストを、パーサー側の照合（`highlight_match_from`）と同じ正規化で
 /// 「後判定用」に整える。戻り値に対して各パターンの `is_match` を呼ぶ。
 ///
-/// `ignore_width` のときは `normalize_text_with_map` で正規化した所有文字列を返す
-/// （パーサー側と同じ関数を通すことで判定を揃える。結果は文字列全体への NFKC と一致する。
-/// 詳細: `ARCHITECTURE.md` DP-SEARCH-1）。`ignore_width` でなければ借用のまま返す。
+/// `ignore_width` のときは `normalize_text` で正規化する（パーサー側と同じ関数を通すことで
+/// 判定を揃える。詳細: `ARCHITECTURE.md` DP-SEARCH-1）。`ignore_width` でないときと、
+/// 正規化しても変わらないときは、借用のまま返す。
 ///
 /// 正規化は 1 行につき 1 回で済ませ、N 語の後判定・M 本の除外パターンは
 /// 同じ戻り値に対して照合する（語ごとに正規化し直すと行あたり N 回のコピーになる）。
-pub fn normalize_for_match(text: &str, ignore_width: bool) -> std::borrow::Cow<'_, str> {
+pub fn normalize_for_match(text: &str, ignore_width: bool) -> Cow<'_, str> {
     if ignore_width {
-        std::borrow::Cow::Owned(normalize_text_with_map(text).text)
+        normalize_text(text)
     } else {
-        std::borrow::Cow::Borrowed(text)
+        Cow::Borrowed(text)
     }
 }
 
@@ -379,11 +419,11 @@ pub const MATCH_DISPLAY_MAX_CHARS: usize = 120;
 /// マッチの印（`\x01…\x02`）と区別できなくなる。1 文字を 1 文字に置き換えるので char
 /// インデックスは変わらない。含まないとき（ほぼ全部）は借用のまま返し、確保しない
 /// （DP-PARSER-7）。
-pub fn escape_marker_chars(text: &str) -> std::borrow::Cow<'_, str> {
+pub fn escape_marker_chars(text: &str) -> Cow<'_, str> {
     if text.contains(['\x01', '\x02']) {
-        std::borrow::Cow::Owned(text.replace(['\x01', '\x02'], "\u{FFFD}"))
+        Cow::Owned(text.replace(['\x01', '\x02'], "\u{FFFD}"))
     } else {
-        std::borrow::Cow::Borrowed(text)
+        Cow::Borrowed(text)
     }
 }
 
@@ -400,69 +440,33 @@ pub fn highlight_match(
 
 /// テキスト全体の一致すべてを `\x01…\x02` で囲む（詳細ペインの全文用）。
 ///
-/// 照合は `highlight_match_from` と同じく正規化後のテキストで行い、位置は `char_map` で
+/// 照合は `highlight_match_from` と同じく正規化後のテキストで行い、位置は `Locator` で
 /// 元テキストに戻す。0 幅の一致には印を付けない。抜粋と違い範囲で切らず、省略もしない。
 /// 正規化のまとまり（`㍻` → `平成`、`à` + U+0301）の途中で一致が終わると、印はまとまりの
-/// 終わりまで広げる（`end_map`。抜粋と同じ挙動。DP-PARSER-15）。前の印に含まれる一致には
+/// 終わりまで広げる（`Locator::end`。抜粋と同じ挙動。DP-PARSER-15）。前の印に含まれる一致には
 /// 印を付けない。
 pub fn mark_all_matches(text: &str, pattern: &Regex, ignore_width: bool) -> String {
     let escaped = escape_marker_chars(text);
     let text: &str = &escaped;
-    let normalized = if ignore_width {
-        normalize_text_with_map(text)
-    } else {
-        NormalizedWithMap {
-            text: text.to_string(),
-            char_map: (0..text.chars().count()).collect(),
-        }
-    };
-    let orig: Vec<char> = text.chars().collect();
-    let to_orig = |norm_char: usize| {
-        normalized
-            .char_map
-            .get(norm_char)
-            .copied()
-            .unwrap_or(orig.len())
-    };
-    // 終端用の対応表（一致の数に上限がないので、まとまりの終わりの走査を一致ごとにしない）
-    let end_map = end_map(&normalized.char_map, orig.len());
-    let to_orig_end = |norm_char: usize| end_map.get(norm_char).copied().unwrap_or(orig.len());
+    let normalized = normalize_for_match(text, ignore_width);
+    let mut locator = Locator::new(text, ignore_width);
     let mut out = String::with_capacity(text.len() + 16);
-    let (mut cursor, mut pos, mut pos_char) = (0usize, 0usize, 0usize);
-    while pos <= normalized.text.len() {
-        let Some(m) = pattern.find_at(&normalized.text, pos) else {
-            break;
-        };
-        let s_char = pos_char + normalized.text[pos..m.start()].chars().count();
-        if m.is_empty() {
-            // 0 幅の一致は次の文字へ進める
-            match normalized.text[m.end()..].chars().next() {
-                Some(c) => {
-                    pos = m.end() + c.len_utf8();
-                    pos_char = s_char + 1;
-                }
-                None => break,
-            }
-            continue;
-        }
-        let e_char = s_char + m.as_str().chars().count();
-        let (os, oe) = (
-            to_orig(s_char).max(cursor),
-            to_orig_end(e_char).min(orig.len()),
-        );
-        pos = m.end();
-        pos_char = e_char;
+    let mut cursor = 0;
+    // `find_iter` は 0 幅の一致の次へも進む
+    for m in pattern.find_iter(&normalized).filter(|m| !m.is_empty()) {
+        let start = locator.start(m.start()).max(cursor);
+        let end = locator.end(m.end());
         // 前の印に含まれる一致（同じまとまりの中）には印を付けない（highlight_match_from と同じ）
-        if oe <= os {
+        if end <= start {
             continue;
         }
-        out.extend(&orig[cursor..os]);
+        out.push_str(&text[cursor..start]);
         out.push('\x01');
-        out.extend(&orig[os..oe]);
+        out.push_str(&text[start..end]);
         out.push('\x02');
-        cursor = oe;
+        cursor = end;
     }
-    out.extend(&orig[cursor..]);
+    out.push_str(&text[cursor..]);
     out
 }
 
@@ -478,23 +482,39 @@ pub struct HighlightedMatch {
 
 /// `max` 文字を超える場合に中央を省略する（両端は残して何にマッチしたか分かるようにする）。
 /// 戻り値は省略記号込みで `max` 文字以内に収まる。
-fn elide_middle(s: &str, max: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= max {
-        return s.to_string();
+fn elide_middle(s: &str, max: usize) -> Cow<'_, str> {
+    if s.chars().nth(max).is_none() {
+        return Cow::Borrowed(s);
     }
     // max == 0 では省略記号すら入らない（入れると max を超える）
     if max == 0 {
-        return String::new();
+        return Cow::Borrowed("");
     }
     // 省略記号1文字分を差し引いて前後に配分する
-    let keep = max.saturating_sub(1);
+    let keep = max - 1;
     let head = keep.div_ceil(2);
     let tail = keep - head;
-    let mut out: String = chars[..head].iter().collect();
-    out.push('…');
-    out.extend(chars[chars.len() - tail..].iter());
-    out
+    Cow::Owned(format!(
+        "{}…{}",
+        &s[..forward(s, 0, head)],
+        &s[back(s, s.len(), tail)..]
+    ))
+}
+
+/// `pos` から `n` 文字進んだバイト位置。足りなければ末尾。
+fn forward(s: &str, pos: usize, n: usize) -> usize {
+    s[pos..]
+        .char_indices()
+        .nth(n)
+        .map_or(s.len(), |(i, _)| pos + i)
+}
+
+/// `pos` から `n` 文字戻ったバイト位置。足りなければ先頭。
+fn back(s: &str, pos: usize, n: usize) -> usize {
+    match n.checked_sub(1) {
+        Some(k) => s[..pos].char_indices().rev().nth(k).map_or(0, |(i, _)| i),
+        None => pos,
+    }
 }
 
 /// `highlight_match` と同じ処理に加え、元テキスト内のマッチ位置を返す。
@@ -527,118 +547,70 @@ pub fn highlight_match_from(
         }
     };
 
-    let normalized = if ignore_width {
-        normalize_text_with_map(text)
-    } else {
-        // ignore_width=false のとき位置マップは 1:1 の恒等写像
-        NormalizedWithMap {
-            text: text.to_string(),
-            char_map: (0..text.chars().count()).collect(),
-        }
+    let normalized = normalize_for_match(text, ignore_width);
+    let m = pattern.find(&normalized)?;
+
+    // 抜粋の範囲（前後 context 文字）。正規化後の文字で数える
+    let ctx_start = back(&normalized, m.start(), context);
+    let ctx_end = forward(&normalized, m.end(), context);
+
+    // ここから先は、元テキストのバイト位置。`Locator` には前から順に問い合わせる
+    let mut locator = Locator::new(text, ignore_width);
+    let orig_ctx_start = locator.start(ctx_start);
+    let orig_start = locator.start(m.start());
+    let orig_end = locator.end(m.end());
+
+    let mut result = String::new();
+    let push_mark = |result: &mut String, from: usize, to: usize| {
+        result.push('\x01');
+        result.push_str(&elide_middle(&text[from..to], MATCH_DISPLAY_MAX_CHARS));
+        result.push('\x02');
     };
+    // from_char > 0 のときは切り出しより前にも本文があるので省略記号を付ける
+    if orig_ctx_start > 0 || from_char > 0 {
+        result.push_str("...");
+    }
+    result.push_str(&text[orig_ctx_start..orig_start]);
+    push_mark(&mut result, orig_start, orig_end);
 
-    let m = pattern.find(&normalized.text)?;
-    let (s, e) = (m.start(), m.end());
-
-    // 正規化後テキストのバイトオフセット → charインデックス
-    let s_char_norm = normalized.text[..s].chars().count();
-    let e_char_norm = normalized.text[..e].chars().count();
-
-    // charインデックス → 元テキストのcharインデックスへ逆引き
-    let orig_chars: Vec<char> = text.chars().collect();
-    // マッチがテキスト末尾から始まる場合（s_char_norm == char_map.len()）、
-    // char_map にその添字は無い。空文字列（char_map が空 Vec）はその特殊ケースに
-    // すぎず、非空テキストでも `$` 等の0幅マッチで同じ経路を踏む（例:
-    // 正規表現 `$` を "abc" に当てると s_char_norm == 3 == char_map.len()）。
-    // orig_end と同じ get+unwrap_or に揃えて panic を避ける
-    // （2026-09-09 発見の回帰。ユーザー入力の正規表現 `$` 等で到達可能だった）。
-    let orig_start = normalized
-        .char_map
-        .get(s_char_norm)
-        .copied()
-        .unwrap_or(orig_chars.len());
-    // e_char_norm == char_map.len() はテキスト末尾でマッチが終わるケース。
-    // まとまりの途中で終わる一致は、まとまりの終わりまで広げる（orig_end_of）
-    let orig_end = orig_end_of(&normalized.char_map, e_char_norm, orig_chars.len());
-
-    // コンテキスト範囲（前後 context 文字）を正規化後文字インデックスで計算
-    let cs_norm = s_char_norm.saturating_sub(context);
-    let ce_norm = (e_char_norm + context).min(normalized.char_map.len());
-
-    let orig_cs = normalized.char_map.get(cs_norm).copied().unwrap_or(0);
-    let orig_ce = orig_end_of(&normalized.char_map, ce_norm, orig_chars.len());
-
-    // 抜粋の範囲（最初の一致で決まる）の中にある 2 つ目以降の一致（元テキストの char 範囲）。
-    // 範囲の端にかかる一致・0 幅の一致には印を付けない
-    let mut more: Vec<(usize, usize)> = Vec::new();
-    let ce_byte = normalized
-        .text
-        .char_indices()
-        .nth(ce_norm)
-        .map_or(normalized.text.len(), |(b, _)| b);
-    let mut pos = e;
-    while pos <= ce_byte {
-        let Some(m2) = pattern.find_at(&normalized.text, pos) else {
+    // 抜粋の範囲（最初の一致で決まる）の中にある 2 つ目以降の一致にも印を付ける。
+    // 範囲の端にかかる一致・0 幅の一致には付けない
+    let mut cursor = orig_end;
+    let mut pos = m.end();
+    while pos <= ctx_end {
+        let Some(m2) = pattern.find_at(&normalized, pos) else {
             break;
         };
-        if m2.start() >= ce_byte || m2.end() > ce_byte {
+        if m2.start() >= ctx_end || m2.end() > ctx_end {
             break;
         }
         if m2.is_empty() {
-            // 0 幅の一致は次の文字へ進める
-            pos = normalized.text[m2.end()..]
-                .chars()
-                .next()
-                .map_or(normalized.text.len() + 1, |c| m2.end() + c.len_utf8());
+            // 0 幅の一致は次の文字へ進める（範囲の終わりより前なので、次の文字は必ずある）
+            pos = forward(&normalized, m2.end(), 1);
             continue;
         }
-        let s2 = e_char_norm + normalized.text[e..m2.start()].chars().count();
-        let e2 = s2 + normalized.text[m2.start()..m2.end()].chars().count();
-        let o2s = normalized
-            .char_map
-            .get(s2)
-            .copied()
-            .unwrap_or(orig_chars.len());
-        let o2e = orig_end_of(&normalized.char_map, e2, orig_chars.len());
-        more.push((o2s, o2e.min(orig_chars.len())));
         pos = m2.end();
-    }
-
-    // 元テキストからスライスして結果文字列を構築
-    let mark = |from: usize, to: usize| {
-        let matched: String = orig_chars[from..to].iter().collect();
-        format!(
-            "\x01{}\x02",
-            elide_middle(&matched, MATCH_DISPLAY_MAX_CHARS)
-        )
-    };
-    let mut result = String::new();
-    // from_char > 0 のときは切り出しより前にも本文があるので省略記号を付ける
-    if orig_cs > 0 || from_char > 0 {
-        result.push_str("...");
-    }
-    result.extend(&orig_chars[orig_cs..orig_start]);
-    result.push_str(&mark(orig_start, orig_end.min(orig_chars.len())));
-    let mut cursor = orig_end.min(orig_chars.len());
-    for (o2s, o2e) in more {
         // 前の印はまとまりの終わりまで広がっているので、同じまとまりの中の一致は
         // その印に含まれている。重なる部分は切り詰め、何も残らなければ印を付けない
-        let o2s = o2s.max(cursor);
-        if o2e <= o2s {
+        let start = locator.start(m2.start()).max(cursor);
+        let end = locator.end(m2.end());
+        if end <= start {
             continue;
         }
-        result.extend(&orig_chars[cursor..o2s]);
-        result.push_str(&mark(o2s, o2e));
-        cursor = o2e;
+        result.push_str(&text[cursor..start]);
+        push_mark(&mut result, start, end);
+        cursor = end;
     }
-    result.extend(&orig_chars[cursor..orig_ce.min(orig_chars.len()).max(cursor)]);
-    if orig_ce < orig_chars.len() {
+    let orig_ctx_end = locator.end(ctx_end).max(cursor);
+    result.push_str(&text[cursor..orig_ctx_end]);
+    if orig_ctx_end < text.len() {
         result.push_str("...");
     }
 
+    let start = from_char + text[..orig_start].chars().count();
     Some(HighlightedMatch {
-        start: from_char + orig_start,
-        end: from_char + orig_end.min(orig_chars.len()),
+        start,
+        end: start + text[orig_start..orig_end].chars().count(),
         highlighted: result,
     })
 }
@@ -646,6 +618,25 @@ pub fn highlight_match_from(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// まとまりごとの正規化をつないだ文字列と、正規化後の文字ごとの元の位置（char）。
+    /// 本番のコードはこの表を作らない（`Locator`）。区切り方を確かめるために組み立てる。
+    pub(super) struct ClustersWithMap {
+        pub(super) text: String,
+        pub(super) char_map: Vec<usize>,
+    }
+
+    pub(super) fn clusters_with_map(s: &str) -> ClustersWithMap {
+        let (mut text, mut char_map) = (String::new(), Vec::new());
+        let (mut clusters, mut pos) = (Clusters::new(s), 0);
+        while let Some((len, _)) = clusters.next() {
+            text.push_str(&clusters.norm);
+            let start = s[..pos].chars().count();
+            char_map.extend(clusters.norm.chars().map(|_| start));
+            pos += len;
+        }
+        ClustersWithMap { text, char_map }
+    }
 
     // ─── normalize_pattern ───
 
@@ -990,12 +981,37 @@ mod tests {
         assert!(s.contains('\x01') && s.contains('\x02'));
     }
 
-    // ─── normalize_text_with_map ───
+    #[test]
+    fn text_already_normalized_is_matched_without_copying() {
+        for text in ["abc", "かな漢字", "가"] {
+            assert!(
+                matches!(normalize_for_match(text, true), Cow::Borrowed(_)),
+                "{text}"
+            );
+        }
+        assert_eq!(normalize_for_match("ｶﾞ１", true), "ガ1");
+        assert_eq!(normalize_for_match("ｶﾞ１", false), "ｶﾞ１");
+    }
+
+    /// U+16D68 は U+16D67 を 2 つ並べた文字に分解されるので、いくつ並べても 1 つのまとまりに
+    /// なる。文字が加わるたびにまとまり全体を正規化し直すと、長さの 2 乗の時間がかかる。
+    #[test]
+    fn a_long_cluster_of_composing_starters_is_located_in_linear_time() {
+        let chain = format!("\u{16D67}{}", "\u{16D68}".repeat(20_000));
+        let text = format!("needle{chain}needle");
+        let re = build_pattern("needle", false, false, true).unwrap();
+        let start = std::time::Instant::now();
+        let marked = mark_all_matches(&text, &re, true);
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+        assert_eq!(marked, format!("\x01needle\x02{chain}\x01needle\x02"));
+    }
+
+    // ─── まとまりの区切り方（Clusters） ───
 
     #[test]
     fn normalized_with_map_identity() {
         // 1:1 変換のみ: char_map は連番
-        let n = normalize_text_with_map("カタカナ");
+        let n = clusters_with_map("カタカナ");
         assert_eq!(n.text, "カタカナ");
         assert_eq!(n.char_map, vec![0usize, 1, 2, 3]);
     }
@@ -1003,7 +1019,7 @@ mod tests {
     #[test]
     fn normalized_with_map_dakuten_halfwidth() {
         // ｶﾞ（半角2文字）→ ガ（全角1文字）: char_map長は1
-        let n = normalize_text_with_map("ｶﾞ");
+        let n = clusters_with_map("ｶﾞ");
         assert_eq!(n.text, "ガ");
         assert_eq!(n.char_map, vec![0usize]); // ガはｶ（原インデックス0）から
     }
@@ -1013,7 +1029,7 @@ mod tests {
         // "Xｶﾞｲ" → "Xガイ": char_map = [0, 1, 3]
         // 原: X=0 ｶ=1 ﾞ=2 ｲ=3
         // 正: X=0 ガ=1       イ=2
-        let n = normalize_text_with_map("Xｶﾞｲ");
+        let n = clusters_with_map("Xｶﾞｲ");
         assert_eq!(n.text, "Xガイ");
         assert_eq!(n.char_map, vec![0usize, 1, 3]);
     }
@@ -1021,7 +1037,7 @@ mod tests {
     #[test]
     fn normalized_with_map_fullwidth_dakuten() {
         // ガ（全角1文字）→ ガ（1:1）
-        let n = normalize_text_with_map("ガ");
+        let n = clusters_with_map("ガ");
         assert_eq!(n.text, "ガ");
         assert_eq!(n.char_map, vec![0usize]);
     }
@@ -1029,7 +1045,7 @@ mod tests {
     #[test]
     fn normalized_with_map_composes_nfd_kana() {
         // 分解形（NFD）の か + 結合濁点 U+3099 → が: 2 元文字が 1 正規化文字になる
-        let n = normalize_text_with_map("か\u{3099}き");
+        let n = clusters_with_map("か\u{3099}き");
         assert_eq!(n.text, "がき");
         assert_eq!(n.char_map, vec![0usize, 2]);
     }
@@ -1038,7 +1054,7 @@ mod tests {
     fn normalized_with_map_reorders_combining_marks() {
         // 合成されない結合文字（U+0315、結合クラス 232）が先にあっても、後ろの U+0300
         // （230）は並べ替えで前に出て a と合成される。結合文字ごとに区切ると à にならない
-        let n = normalize_text_with_map("a\u{0315}\u{0300}b");
+        let n = clusters_with_map("a\u{0315}\u{0300}b");
         assert_eq!(n.text, "\u{E0}\u{0315}b");
         assert_eq!(n.char_map, vec![0usize, 0, 3]);
     }
@@ -1047,7 +1063,7 @@ mod tests {
     fn normalized_with_map_composes_hangul_jamo() {
         // スターター同士の合成: 字母 ᄀ + ᅡ + ᆨ → 각。
         // 半角字母（U+FFA1 + U+FFC2）は NFKC で字母に戻ってから 가 に合成される
-        let n = normalize_text_with_map("\u{1100}\u{1161}\u{11A8}\u{FFA1}\u{FFC2}");
+        let n = clusters_with_map("\u{1100}\u{1161}\u{11A8}\u{FFA1}\u{FFC2}");
         assert_eq!(n.text, "\u{AC01}\u{AC00}");
         assert_eq!(n.char_map, vec![0usize, 3]);
     }
@@ -1291,8 +1307,7 @@ mod tests {
         assert!(matched.ends_with('B'), "got: {matched:?}");
     }
 
-    /// 0幅マッチ（`x*` 等）が空テキストにマッチする場合、`char_map` が空 Vec になり
-    /// `normalized.char_map[s_char_norm]` の添字アクセスが index out of bounds で
+    /// 0幅マッチ（`x*` 等）が空テキストにマッチする場合に、範囲外の添字アクセスで
     /// panic していた実バグの回帰テスト（2026-09-09 発見）。
     #[test]
     fn highlight_match_zero_width_match_on_empty_text_does_not_panic() {
@@ -1302,11 +1317,8 @@ mod tests {
     }
 
     /// 空文字列は「マッチがテキスト末尾から始まる」ケースの特殊例にすぎない。
-    /// 非空テキストでも `$`（0幅マッチ）がテキスト末尾から始まれば同じ
-    /// フォールバック経路（`.unwrap_or(orig_chars.len())`）を通る。この値を
-    /// `.unwrap_or(0)` に書き換えても上のpanic回帰テストは空文字列側でしか
-    /// フォールバックに到達しない（`orig_chars.len() == 0` で両者が同値になる）ため
-    /// 通り続けてしまう。非空テキストで弁別する（レビュー指摘 C-1、2026-09-09）。
+    /// 末尾の位置を誤って 0 にしても、上の空文字列のテストでは末尾と 0 が同じ値なので
+    /// 通ってしまう。非空テキストの `$`（0幅マッチ）で区別する（レビュー指摘 C-1、2026-09-09）。
     #[test]
     fn highlight_match_from_zero_width_match_at_text_end_with_nonempty_text() {
         let re = build_pattern("$", true, true, false).unwrap();
@@ -1325,7 +1337,7 @@ mod tests {
     #[test]
     fn normalized_with_map_handakuten_halfwidth() {
         // ﾌ（半角）+ ﾟ（半角半濁点）→ プ（全角、1文字合成）
-        let n = normalize_text_with_map("ﾌﾟ");
+        let n = clusters_with_map("ﾌﾟ");
         assert_eq!(n.text, "プ");
         assert_eq!(n.char_map, vec![0usize]);
     }
@@ -1633,6 +1645,7 @@ mod tests {
 /// 性質テスト（proptest）。手書きの例では試さない入力を機械に生成させる。
 #[cfg(test)]
 mod property_tests {
+    use super::tests::clusters_with_map;
     use super::*;
     use proptest::prelude::*;
 
@@ -1651,6 +1664,9 @@ mod property_tests {
             // スターター同士で合成する組（オリヤ文字 U+0B47 + U+0B3E → U+0B4B）と、
             // 合成されない結合記号を使う文字（タイ文字の母音・声調記号、デーヴァナーガリーのヴィラーマ）
             1 => prop::sample::select(vec!['\u{0B47}', '\u{0B3E}', 'ก', '\u{0E39}', '\u{0E48}', 'क', '\u{094D}', 'ष']),
+            // いくつ並べても 1 つのまとまりになるスターター（キラト・ライ文字の母音記号）
+            1 => prop::char::range('\u{16D67}', '\u{16D6A}'),
+            1 => prop::sample::select(vec!['\u{16D63}', '\u{16D67}', '\u{16D68}']),
             // 結合文字（並べ替えの起きる組み合わせを含む: U+0315 は U+0300 より後ろに並ぶ）
             2 => prop::sample::select(vec!['\u{0300}', '\u{0301}', '\u{0302}', '\u{0315}', '\u{0323}', '\u{3099}', '\u{309A}']),
             // 印の制御文字（DP-PARSER-7）が本文にあると、印の取り出しが本物の印と取り違える
@@ -1671,8 +1687,9 @@ mod property_tests {
             chars in prop::collection::vec(text_char(), 0..40),
         ) {
             let text: String = chars.iter().collect();
-            let n = normalize_text_with_map(&text);
+            let n = clusters_with_map(&text);
             prop_assert_eq!(&n.text, &nfkc(&chars));
+            prop_assert_eq!(normalize_text(&text), nfkc(&chars));
             prop_assert_eq!(n.char_map.len(), n.text.chars().count());
             prop_assert!(n.char_map.windows(2).all(|w| w[0] <= w[1]));
             prop_assert!(n.char_map.iter().all(|&i| i < chars.len()));
