@@ -1267,7 +1267,7 @@ fn pptx_misplaced_comment_text_does_not_drop_comment() {
         let body = if inner.contains("p:text") {
             format!("<p:text>KE{inner}Y</p:text>")
         } else {
-            format!("<a:t>KE{inner}Y</a:t>")
+            format!("<a:p><a:r><a:t>KE{inner}Y</a:t></a:r></a:p>")
         };
         parts.push((
             "ppt/comments/comment1.xml",
@@ -1641,7 +1641,7 @@ fn shared_part_does_not_read_format_specific_elements() {
     // 図形やグラフのように、根が 3 形式で共通の名前空間のパート
     for ns in [WML, SML, PML] {
         let chart = format!(
-            r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="{DML}" xmlns:x="{ns}"><a:t>K<x:t/>EY</a:t></c:chartSpace>"#
+            r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="{DML}" xmlns:x="{ns}"><a:p><a:r><a:t>K<x:t/>EY</a:t></a:r></a:p></c:chartSpace>"#
         );
         let mut parts = docx(&para("other"));
         parts.push(("word/charts/chart1.xml", chart));
@@ -2114,4 +2114,35 @@ fn pptx_shape_inside_paragraph_does_not_split_text() {
         search("pptx", &pptx(&shape(body)), "KEY", &plain()),
         vec![hit("スライド1", "", "KEY")]
     );
+}
+
+/// DrawingML 以外の名前空間の `fld` は、`a:fld` と同じ run としては扱わない。
+/// run の中に置いても取り消し線の除外は解けず、段落の直下に置いても書式は効かない
+#[test]
+fn pptx_fld_of_other_namespace_is_not_treated_as_run() {
+    let math = format!(r#"xmlns:m="{MATH}""#);
+    for (name, declare) in [
+        ("p:fld", ""),
+        ("fld", ""),
+        ("m:fld", math.as_str()),
+        ("x:fld", r#"xmlns:x="urn:x""#),
+    ] {
+        let inside_run =
+            format!(r#"<a:r><a:rPr strike="sngStrike"/><{name} {declare}/><a:t>KEY</a:t></a:r>"#);
+        let parts = pptx(&shape(&format!("<a:p>{inside_run}</a:p>")));
+        assert_eq!(
+            search("pptx", &parts, "KEY", &skip_strike()),
+            vec![],
+            "{name}"
+        );
+
+        let wrapper =
+            format!(r#"<{name} {declare}><a:rPr strike="sngStrike"/><a:t>KEY</a:t></{name}>"#);
+        let parts = pptx(&shape(&format!("<a:p>{wrapper}</a:p>")));
+        assert_eq!(
+            search("pptx", &parts, "KEY", &skip_strike()),
+            vec![hit("スライド1", "", "KEY")],
+            "{name}"
+        );
+    }
 }

@@ -1049,7 +1049,7 @@ mod truncation_tests {
                 ),
                 (
                     "xl/charts/chart1.xml",
-                    r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:t>charttitle</a:t></c:chartSpace>"#,
+                    r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:p><a:r><a:t>charttitle</a:t></a:r></a:p></c:chartSpace>"#,
                 ),
             ],
             &SearchCriteria::default(),

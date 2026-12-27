@@ -208,6 +208,7 @@ fn is_read_element(local_name: &str) -> bool {
             | "f"
             | "firstFooter"
             | "firstHeader"
+            | "fld"
             | "font"
             | "fonts"
             | "formula"
@@ -359,7 +360,16 @@ fn vocabulary_of(uri: &str) -> (Vocabulary, Names) {
             Names::Except(|n| {
                 matches!(
                     n,
-                    "p" | "r" | "t" | "rPr" | "br" | "ctrlPr" | "tbl" | "tr" | "tc" | "Fallback"
+                    "p" | "r"
+                        | "fld"
+                        | "t"
+                        | "rPr"
+                        | "br"
+                        | "ctrlPr"
+                        | "tbl"
+                        | "tr"
+                        | "tc"
+                        | "Fallback"
                 )
             }),
         ),
@@ -409,6 +419,7 @@ fn vocabulary_of(uri: &str) -> (Vocabulary, Names) {
                 matches!(
                     n,
                     "p" | "r"
+                        | "fld"
                         | "t"
                         | "rPr"
                         | "br"
@@ -1169,8 +1180,9 @@ fn rule(rules: Rules, local_name: &str) -> Option<Rule> {
         (Rules::Other, "p") => rule(P, P | R | T | RPR | PPT_COMMENT_TEXT),
         // 描画キャンバスの `a:sp` は `p:graphicFrame` の中にあり、図形の中にはない
         (Rules::Other, "sp") => rule(SP, SP | P | R | T | RPR | PPT_COMMENT_TEXT),
-        // DrawingML の run は入れ子にならない（数式の `m:r` は `a:p` の中の `a14:m` に入る）
-        (Rules::Other, "r") => rule(R, R | T | RPR | PPT_COMMENT_TEXT),
+        // DrawingML の run は入れ子にならない（数式の `m:r` は `a:p` の中の `a14:m` に入る）。
+        // `a:fld` は `a:r` と並ぶ run の一種
+        (Rules::Other, "r" | "fld") => rule(R, R | T | RPR | PPT_COMMENT_TEXT),
         // 数式の制御文字の書式。run の中の `rPr` を書き換えないように落とす
         (Rules::Other, "ctrlPr") => rule(0, R | T | RPR),
         (Rules::Other, "t") => rule(T, T | RPR),
@@ -1545,21 +1557,22 @@ mod tests {
 
     #[test]
     fn presentation_and_drawing_elements_are_dropped_under_unexpected_parents() {
-        const PARAGRAPH: &[&str] = &["p", "r", "t", "rPr", "p:text"];
+        const PARAGRAPH: &[&str] = &["p", "r", "fld", "t", "rPr", "p:text"];
         check_rules(
             (
                 "p:root",
                 r#"xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns="http://schemas.openxmlformats.org/drawingml/2006/main""#,
             ),
-            &["p", "r", "t", "rPr", "p:text", "p:sp"],
+            &["p", "r", "fld", "t", "rPr", "p:text", "p:sp"],
             &[
                 (
                     "p:sp",
-                    Err(&["p", "r", "t", "rPr", "p:text", "p:sp"]),
+                    Err(&["p", "r", "fld", "t", "rPr", "p:text", "p:sp"]),
                     false,
                 ),
                 ("p", Err(PARAGRAPH), false),
-                ("r", Err(&["r", "t", "rPr", "p:text"]), false),
+                ("r", Err(&["r", "fld", "t", "rPr", "p:text"]), false),
+                ("fld", Err(&["r", "fld", "t", "rPr", "p:text"]), false),
                 ("t", Err(&["t", "rPr", "p:text"]), false),
                 ("rPr", Err(&["t", "p:text"]), true),
                 ("p:text", Err(PARAGRAPH), false),
@@ -1745,7 +1758,7 @@ mod tests {
                 &pml,
                 pml.clone(),
                 &["sp", "ph", "text", "sld", "notes", "style"],
-                &["p", "r", "t", "rPr", "br"],
+                &["p", "r", "fld", "t", "rPr", "br"],
             ),
             (
                 &wml,
@@ -1807,7 +1820,8 @@ mod tests {
                 &pml,
                 format!("{OOXML}/drawingml/2006/main"),
                 &[
-                    "p", "r", "t", "rPr", "br", "sp", "tbl", "tr", "tc", "tab", "style", "font",
+                    "p", "r", "fld", "t", "rPr", "br", "sp", "tbl", "tr", "tc", "tab", "style",
+                    "font",
                 ],
                 &["si", "col", "row", "docPr", "title"],
             ),
@@ -2063,7 +2077,7 @@ mod tests {
     fn control_properties_inside_run_and_text_are_dropped() {
         let dml = format!("{OOXML}/drawingml/2006/main");
         let math = format!("{OOXML}/officeDocument/2006/math");
-        for parent in ["r", "t", "rPr", "p"] {
+        for parent in ["r", "fld", "t", "rPr", "p"] {
             let xml = format!(
                 r#"<root xmlns="{dml}" xmlns:m="{math}"><{parent}><m:ctrlPr k="1"/></{parent}></root>"#
             );

@@ -8,8 +8,7 @@ use super::xls::col_num_to_letter;
 use crate::xml_ns::FilteringReader;
 use crate::xml_util::{
     RunFilter, TextBuffer, Truncated, WmlRunState, XmlParseHandler, XmlTruncated,
-    collect_tag_texts, dml_is_strike, finish, map_partial, run_xml_loop, run_xml_loop_with,
-    wml_is_on,
+    extract_dml_paragraphs, finish, map_partial, run_xml_loop, run_xml_loop_with, wml_is_on,
 };
 
 struct ExtractHfTextHandler<'a> {
@@ -1145,77 +1144,13 @@ pub(crate) fn parse_comments_xml(
     finish(r, handler.results)
 }
 
-/// `extract_drawing_texts` 用ハンドラー（skip_strikethrough=true のとき使用）
-struct ExtractDrawingTextsHandler {
-    results: Vec<String>,
-    in_r: bool,
-    run_strike: bool,
-    in_t: bool,
-    t_buf: TextBuffer,
-}
-
-impl XmlParseHandler for ExtractDrawingTextsHandler {
-    fn on_start(&mut self, e: &BytesStart<'_>) {
-        match e.local_name().as_ref() {
-            "r" => {
-                self.in_r = true;
-                self.run_strike = false;
-            }
-            "rPr" if self.in_r => {
-                self.run_strike = dml_is_strike(e);
-            }
-            "t" => {
-                self.in_t = true;
-                self.t_buf.clear();
-            }
-            _ => {}
-        }
-    }
-    fn on_text(&mut self, text: &str) {
-        if self.in_t {
-            self.t_buf.push(text);
-        }
-    }
-    fn on_end(&mut self, e: &BytesEnd<'_>) {
-        match e.local_name().as_ref() {
-            "t" => {
-                self.in_t = false;
-                if !self.run_strike {
-                    if let Some(s) = self.t_buf.take() {
-                        self.results.push(s);
-                    }
-                } else {
-                    self.t_buf.clear();
-                }
-            }
-            "r" => {
-                self.in_r = false;
-            }
-            _ => {}
-        }
-    }
-}
-
-/// drawing XML から図形テキストを抽出する (DrawingML <a:r>/<a:t>)
+/// drawing XML から図形テキストを `<a:p>` 単位で抽出する
 /// skip_strikethrough=true のとき <a:rPr strike="sngStrike/dblStrike"> を持つ run を除外する
 pub(crate) fn extract_drawing_texts(
     xml: &str,
     skip_strikethrough: bool,
 ) -> Result<Vec<String>, Truncated<Vec<String>>> {
-    if !skip_strikethrough {
-        return map_partial(collect_tag_texts(xml, "t"), |v| {
-            v.into_iter().filter(|s| !s.is_empty()).collect()
-        });
-    }
-    let mut handler = ExtractDrawingTextsHandler {
-        results: Vec::new(),
-        in_r: false,
-        run_strike: false,
-        in_t: false,
-        t_buf: TextBuffer::default(),
-    };
-    let r = run_xml_loop(xml, &mut handler);
-    finish(r, handler.results)
+    extract_dml_paragraphs(xml, skip_strikethrough)
 }
 
 /// styles.xml を解析して取り消し線フォントを持つ cellXfs インデックス集合を返す
@@ -2973,10 +2908,48 @@ mod xml_loop_migration_characterization {
 
     #[test]
     fn drawing_texts_without_strike_filter_drop_empty_strings() {
-        let xml = "<d><a:t>keep</a:t><a:t></a:t><a:t>two</a:t></d>";
+        let xml = "<d><a:p><a:r><a:t>keep</a:t></a:r></a:p><a:p><a:r><a:t></a:t></a:r></a:p><a:p><a:r><a:t>two</a:t></a:r></a:p></d>";
         assert_eq!(
             extract_drawing_texts(xml, false).unwrap(),
             vec!["keep", "two"]
         );
+    }
+
+    fn drawing_xml(body: &str) -> String {
+        format!(
+            r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><xdr:sp><xdr:txBody>{body}"#
+        )
+    }
+
+    const DRAWING_END: &str = "</xdr:txBody></xdr:sp></xdr:wsDr>";
+
+    #[test]
+    fn drawing_texts_join_runs_by_paragraph() {
+        use crate::xml_util::dml_test_xml::{EXPECTED, PARAGRAPHS};
+        let xml = drawing_xml(PARAGRAPHS) + DRAWING_END;
+        for skip in [false, true] {
+            assert_eq!(extract_drawing_texts(&xml, skip).unwrap(), EXPECTED);
+        }
+    }
+
+    #[test]
+    fn drawing_texts_keep_unclosed_paragraph_on_truncation() {
+        use crate::xml_util::dml_test_xml::{CUT, CUT_EXPECTED};
+        for skip in [false, true] {
+            let t = extract_drawing_texts(&drawing_xml(CUT), skip).unwrap_err();
+            assert_eq!(t.partial, CUT_EXPECTED);
+        }
+    }
+
+    #[test]
+    fn drawing_texts_drop_only_struck_runs_of_a_split_word() {
+        let body = concat!(
+            "<a:p><a:r><a:t>検</a:t></a:r>",
+            r#"<a:r><a:rPr strike="sngStrike"/><a:t>XX</a:t></a:r>"#,
+            "<a:r><a:t>索</a:t></a:r></a:p>",
+        );
+        let xml = drawing_xml(body) + DRAWING_END;
+        assert_eq!(extract_drawing_texts(&xml, true).unwrap(), vec!["検索"]);
+        assert_eq!(extract_drawing_texts(&xml, false).unwrap(), vec!["検XX索"]);
     }
 }

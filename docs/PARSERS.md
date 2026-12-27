@@ -42,6 +42,7 @@
 - docx・pptx・xlsx で、あるはずのない位置の要素（セルの中のセル、段落の中の段落など）は中身も検索せず、扱わない種類の要素の直下に書かれた文字も検索しない（仕組みと限界: `ARCHITECTURE.md` DP-XML-14）。
 - xlsx で名前が空のシートは、場所の欄に `シート1` のように workbook.xml での順番を表示する。この代わりの名前は、シート名の検索の対象にしない（`ARCHITECTURE.md` DP-XLSX-9）。
 - PDF はテキストベースのみ（スキャン PDF の扱いは上表参照）。一部ページの抽出に失敗した場合は読み飛ばして残りを検索し、読み飛ばしたページ番号をスキップ一覧に出す。壊れ方によっては空のページとして扱われ通知されない（`docs/KNOWN_LIMITATIONS.md`、仕組み: `ARCHITECTURE.md` DP-PDF-4）。
+- xlsx の図形、グラフのタイトル、SmartArt、pptx のコメントは、段落ごとに照合する。取り消し線スキップは、グラフ、SmartArt、pptx のコメントには効かない（仕組みと限界: `ARCHITECTURE.md` DP-XML-16）。
 - xlsx の H&F は書式コードを除き、左・中央・右の区画ごとに照合する（仕組みと未検証の限界: `ARCHITECTURE.md` DP-XLSX-5）。
 - xlsx の数式・条件付き書式・名前付き範囲・入力規則検索は `include_formulas` オプションが ON のときのみ有効。`.xls` は非対応（calamine の制約）。条件付き書式・入力規則の場所列は `sqref` 形式（例: `A1:A10`）で表示される。
 - docx のフィールドコード検索は HYPERLINK/XE のみ対象（TOC/PAGEREF/SEQ/REF 等は対象外）。詳細: `ARCHITECTURE.md`「DOCX（docx.rs）」。

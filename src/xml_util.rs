@@ -204,7 +204,8 @@ impl WmlRunState {
     }
 }
 
-/// DML run-level テキスト収集ヘルパー（`<a:r>` / `<a:rPr>` / `<a:t>`）。
+/// DML run-level テキスト収集ヘルパー（`<a:r>` `<a:fld>` / `<a:rPr>` / `<a:t>`）。
+/// `<a:fld>`（日付・スライド番号などのフィールド）は `<a:r>` と同じく run として扱う。
 ///
 /// WML と異なり、取り消し線フラグは `<a:rPr>` の `strike` 属性で直接判定する
 /// (`in_rpr` フィールド不要)。
@@ -222,7 +223,7 @@ pub(crate) struct DmlRunState {
 impl DmlRunState {
     pub fn on_start(&mut self, e: &BytesStart, in_container: bool) {
         match e.local_name().as_ref() {
-            "r" if in_container => {
+            "r" | "fld" if in_container => {
                 self.in_r = true;
                 self.run_strike = false;
             }
@@ -249,13 +250,115 @@ impl DmlRunState {
                 let text = std::mem::take(&mut self.t_buf);
                 (!(skip_strikethrough && self.run_strike)).then_some(text)
             }
-            "r" if self.in_r => {
+            "r" | "fld" if self.in_r => {
                 self.in_r = false;
                 None
             }
             _ => None,
         }
     }
+}
+
+// 状態遷移:
+// <a:p>          → in_para=true, para_buf.clear()
+//   <a:br>       → para_buf に "\n" を追加
+//   <a:r>/<a:t>  → DmlRunState が管理（in_t, run_strike）
+//   text          → run.in_t のとき DmlRunState に蓄積
+// </a:p>         → para_buf を paragraphs に push して in_para=false
+struct DmlParagraphHandler {
+    skip_strikethrough: bool,
+    paragraphs: Vec<String>,
+    in_para: bool,
+    run: DmlRunState,
+    para_buf: TextBuffer,
+}
+
+impl DmlParagraphHandler {
+    fn new(skip_strikethrough: bool) -> Self {
+        Self {
+            skip_strikethrough,
+            paragraphs: Vec::new(),
+            in_para: false,
+            run: DmlRunState::default(),
+            para_buf: TextBuffer::default(),
+        }
+    }
+
+    /// 開いている段落を閉じ、空でなければ結果に加える
+    fn end_paragraph(&mut self) {
+        if let Some(para) = self.para_buf.take() {
+            self.paragraphs.push(para);
+        }
+        self.in_para = false;
+    }
+}
+
+impl XmlParseHandler for DmlParagraphHandler {
+    fn on_start(&mut self, e: &BytesStart<'_>) {
+        match e.local_name().as_ref() {
+            "p" => {
+                self.in_para = true;
+                self.para_buf.clear();
+            }
+            "br" if self.in_para => {
+                self.para_buf.push("\n");
+            }
+            _ => {
+                self.run.on_start(e, self.in_para);
+            }
+        }
+    }
+    fn on_text(&mut self, text: &str) {
+        if self.run.in_t {
+            self.run.on_text(text);
+        }
+    }
+    fn on_end(&mut self, e: &BytesEnd<'_>) {
+        match e.local_name().as_ref() {
+            "p" if self.in_para => self.end_paragraph(),
+            _ => {
+                if let Some(t) = self.run.on_end(e, self.skip_strikethrough) {
+                    self.para_buf.push(&t);
+                }
+            }
+        }
+    }
+}
+
+/// DrawingML の文字列を `<a:p>` 単位で取り出す。run に分かれた `<a:t>` は連結し、
+/// `<a:br>` は改行にする。空の段落は返さない。
+/// skip_strikethrough=true のとき `<a:rPr strike="sngStrike/dblStrike">` を持つ run を除外する。
+///
+/// 打ち切られた場合の `partial` には、閉じていない最後の段落も、閉じた `<a:t>` の分まで含める。
+pub(crate) fn extract_dml_paragraphs(
+    xml: &str,
+    skip_strikethrough: bool,
+) -> Result<Vec<String>, Truncated<Vec<String>>> {
+    let mut handler = DmlParagraphHandler::new(skip_strikethrough);
+    let r = run_xml_loop(xml, &mut handler);
+    if r.is_err() {
+        handler.end_paragraph();
+    }
+    finish(r, handler.paragraphs)
+}
+
+/// DrawingML の段落を読む 4 か所（図形・グラフ・SmartArt・モダンコメント）のテストで使う段落
+#[cfg(test)]
+pub(crate) mod dml_test_xml {
+    /// 2 つの run に分かれた語、空の段落 2 種、改行を含む段落
+    pub(crate) const PARAGRAPHS: &str = concat!(
+        "<a:p><a:r><a:t>検</a:t></a:r><a:r><a:t>索</a:t></a:r></a:p>",
+        "<a:p/>",
+        "<a:p><a:r><a:t></a:t></a:r></a:p>",
+        "<a:p><a:r><a:t>line1</a:t></a:r><a:br/><a:r><a:t>line2</a:t></a:r></a:p>",
+    );
+    pub(crate) const EXPECTED: [&str; 2] = ["検索", "line1\nline2"];
+    /// 閉じた段落の後、2 つの `a:t` を閉じ、3 つ目の `a:t` の途中で切れる
+    pub(crate) const CUT: &str = concat!(
+        "<a:p><a:r><a:t>done</a:t></a:r></a:p>",
+        "<a:p><a:r><a:t>AB</a:t></a:r><a:r><a:t>CD</a:t></a:r><a:r><a:t>part",
+    );
+    pub(crate) const CUT_EXPECTED: [&str; 2] = ["done", "ABCD"];
 }
 
 #[cfg(test)]
@@ -602,7 +705,7 @@ mod tests {
     // ─── DmlRunState ────────────────────────────────────
 
     /// `<a:p>` を段落コンテナとして `DmlRunState` を駆動する。
-    /// `pptx::ParagraphHandler` と同じ形（`in_container` = 段落内かどうか）。
+    /// `DmlParagraphHandler` と同じ形（`in_container` = 段落内かどうか）。
     fn run_dml_para(xml: &str, skip_st: bool) -> Vec<String> {
         let mut reader = Reader::from_str(xml);
         reader.config_mut().trim_text(false);
@@ -665,22 +768,91 @@ mod tests {
     }
 
     #[test]
-    fn dml_fld_rpr_is_not_run_formatting() {
-        // <a:fld>（スライド番号などのフィールド）は <a:r> を挟まずに
-        // <a:rPr> と <a:t> を直接持つ。現在の実装は `"rPr" if self.in_r` で
-        // ガードしているため、この rPr は取り消し線判定に使われない。
-        //
-        // 現挙動の固定であり、意図した仕様ではない: DrawingML の EG_TextRun は
-        // a:r / a:br / a:fld の 3 つで、a:fld も text run なので strike が付けば
-        // PowerPoint 上では取り消し線が表示される。つまり skip_strikethrough の
-        // 取りこぼしにあたる。修正するならこのテストの期待値も変わる。
+    fn dml_fld_rpr_is_run_formatting() {
+        // <a:fld>（日付・スライド番号などのフィールド）は <a:r> と並ぶ run の一種で、
+        // <a:rPr> と <a:t> を直接持つ。fld 自身の取り消し線も除外の対象
         let xml = r#"<a:txBody xmlns:a="...">
           <a:p>
             <a:r><a:t>本文</a:t></a:r>
             <a:fld id="{1}" type="slidenum"><a:rPr strike="sngStrike"/><a:t>3</a:t></a:fld>
           </a:p>
         </a:txBody>"#;
-        assert_eq!(run_dml_para(xml, true), vec!["本文3"]);
+        assert_eq!(run_dml_para(xml, true), vec!["本文"]);
+    }
+
+    #[test]
+    fn dml_fld_after_struck_run_is_not_struck() {
+        // 直前の run の取り消し線は、後ろの fld に引き継がない
+        let xml = r#"<a:txBody xmlns:a="...">
+          <a:p>
+            <a:r><a:rPr strike="sngStrike"/><a:t>削除</a:t></a:r>
+            <a:fld id="{1}" type="slidenum"><a:t>3</a:t></a:fld>
+          </a:p>
+        </a:txBody>"#;
+        assert_eq!(run_dml_para(xml, true), vec!["3"]);
+    }
+
+    /// run が閉じた後の `<a:rPr>` は、どの run の書式でもない
+    #[test]
+    fn dml_rpr_after_closed_run_is_ignored() {
+        for name in ["r", "fld"] {
+            let xml =
+                format!(r#"<p><{name}><t>A</t></{name}><rPr strike="sngStrike"/><t>B</t></p>"#);
+            assert_eq!(run_dml_para(&xml, true), vec!["AB"], "{name}");
+        }
+    }
+
+    /// 段落の外に並んだ `<a:t></a:t>` で、直前の文字列がバッファに積まれないこと。
+    /// この分は結果に出ないので、バッファを直接見る
+    #[test]
+    fn stray_end_tags_do_not_fill_slide_paragraph_buffer() {
+        let mut handler = DmlParagraphHandler::new(false);
+        let xml = "<sld><p><r><t>X</t></r></p><t></t><t></t></sld>";
+        run_xml_loop(xml, &mut handler).unwrap();
+        assert_eq!(handler.paragraphs, vec!["X".to_string()]);
+        assert_eq!(handler.para_buf.take(), None);
+    }
+
+    // ─── 図形以外の段落の連結（グラフ・SmartArt） ────────
+
+    fn chart_xml(body: &str) -> String {
+        format!(
+            r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:title><c:tx><c:rich>{body}"#
+        )
+    }
+
+    fn diagram_xml(body: &str) -> String {
+        format!(
+            r#"<dgm:dataModel xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><dgm:ptLst><dgm:pt><dgm:t><a:bodyPr/>{body}"#
+        )
+    }
+
+    #[test]
+    fn extract_chart_texts_joins_runs_by_paragraph() {
+        let xml = chart_xml(dml_test_xml::PARAGRAPHS)
+            + "</c:rich></c:tx></c:title><c:v>12</c:v><c:v>cat</c:v></c:chartSpace>";
+        let mut expected = dml_test_xml::EXPECTED.to_vec();
+        expected.push("cat");
+        assert_eq!(extract_chart_texts(&xml).unwrap(), expected);
+    }
+
+    #[test]
+    fn extract_chart_texts_keeps_unclosed_paragraph_on_truncation() {
+        let t = extract_chart_texts(&chart_xml(dml_test_xml::CUT)).unwrap_err();
+        assert_eq!(t.partial, dml_test_xml::CUT_EXPECTED);
+    }
+
+    #[test]
+    fn extract_diagram_texts_joins_runs_by_paragraph() {
+        let xml =
+            diagram_xml(dml_test_xml::PARAGRAPHS) + "</dgm:t></dgm:pt></dgm:ptLst></dgm:dataModel>";
+        assert_eq!(extract_diagram_texts(&xml).unwrap(), dml_test_xml::EXPECTED);
+    }
+
+    #[test]
+    fn extract_diagram_texts_keeps_unclosed_paragraph_on_truncation() {
+        let t = extract_diagram_texts(&diagram_xml(dml_test_xml::CUT)).unwrap_err();
+        assert_eq!(t.partial, dml_test_xml::CUT_EXPECTED);
     }
 
     #[test]
@@ -930,14 +1102,12 @@ pub(crate) fn collect_tag_texts(
 }
 
 /// グラフ XML からテキストを抽出する
-/// - DrawingML テキスト (a:t): グラフタイトル・軸タイトル
+/// - DrawingML テキスト (a:t): グラフタイトル・軸タイトル（段落単位で連結）
 /// - 値テキスト (c:v): 系列名・カテゴリラベル（数値は除外）
 ///
 /// xlsx / docx / pptx が共通で使う（Excel 固有ではない）。
 pub(crate) fn extract_chart_texts(xml: &str) -> Result<Vec<String>, Truncated<Vec<String>>> {
-    let texts = map_partial(collect_tag_texts(xml, "t"), |v| {
-        v.into_iter().filter(|s| !s.is_empty()).collect()
-    });
+    let texts = extract_dml_paragraphs(xml, false);
     let values = map_partial(collect_tag_texts(xml, "v"), |v| {
         v.into_iter()
             .filter(|s| !s.is_empty() && s.parse::<f64>().is_err())
@@ -947,15 +1117,13 @@ pub(crate) fn extract_chart_texts(xml: &str) -> Result<Vec<String>, Truncated<Ve
 }
 
 /// SmartArt データモデル XML（diagrams/data*.xml）からテキストを抽出する
-/// - DrawingML テキスト (a:t) のみ対象
+/// - DrawingML テキスト (a:t) のみ対象（段落単位で連結）
 /// - diagrams/drawing*.xml（プリレンダ済みフォールバック）は data*.xml と完全に重複するデータのため、
 ///   呼び出し側で対象外にすること（実ファイルで <a:t> 件数の完全一致を確認済み）
 ///
 /// docx / pptx が使う（xlsx は SmartArt 非対応）。
 pub(crate) fn extract_diagram_texts(xml: &str) -> Result<Vec<String>, Truncated<Vec<String>>> {
-    map_partial(collect_tag_texts(xml, "t"), |v| {
-        v.into_iter().filter(|s| !s.is_empty()).collect()
-    })
+    extract_dml_paragraphs(xml, false)
 }
 
 /// 要素の入れ子の上限。ハンドラーは入れ子ごとに状態を退避するので、上限がないと
@@ -1559,8 +1727,8 @@ mod text_buffer_tests {
     #[test]
     fn extract_diagram_texts_skips_empty() {
         let xml = r#"<root xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
-          <a:t></a:t>
-          <a:t>値</a:t>
+          <a:p><a:r><a:t></a:t></a:r></a:p>
+          <a:p><a:r><a:t>値</a:t></a:r></a:p>
         </root>"#;
         let texts = extract_diagram_texts(xml).unwrap();
         assert_eq!(texts, vec!["値".to_string()]);
@@ -1768,14 +1936,18 @@ mod truncation_tests {
     #[test]
     fn extract_chart_texts_reads_both_collectors_even_when_truncated() {
         // `t` と `v` の両方を最後まで読み、部分結果を連結する（前者の Err で後者を捨てない）
-        let t = extract_chart_texts("<c><t>title</t><v>cat</v><v>12</v>").unwrap_err();
+        let t =
+            extract_chart_texts("<c><p><r><t>title</t></r></p><v>cat</v><v>12</v>").unwrap_err();
         assert_eq!(t.partial, vec!["title", "cat"]);
         assert_eq!(t.cause, eof(1));
     }
 
     #[test]
     fn extract_diagram_texts_keeps_partial_on_truncation() {
-        let t = extract_diagram_texts("<d><t>x</t><t></t><t>y</t>").unwrap_err();
+        let t = extract_diagram_texts(
+            "<d><p><r><t>x</t></r></p><p><r><t></t></r></p><p><r><t>y</t></r></p>",
+        )
+        .unwrap_err();
         assert_eq!(t.partial, vec!["x", "y"]);
     }
 

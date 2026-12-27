@@ -1483,3 +1483,167 @@ fn docx_glossary_paragraph_is_searchable() {
     assert_eq!(results[0].location, "段落1");
     drop(dir);
 }
+
+// ─── 複数の run に分かれた語（図形・グラフ・SmartArt・モダンコメント）───
+
+/// 語 `splitword` を 2 つの run に分けた段落
+const SPLIT_PARAGRAPH: &str = "<a:p><a:r><a:t>split</a:t></a:r><a:r><a:t>word</a:t></a:r></a:p>";
+
+const DML_NS: &str = r#"xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main""#;
+
+fn split_part(root: &str, ns: &str, wrapper: &str) -> String {
+    format!(r#"<{root} {ns} {DML_NS}><{wrapper}>{SPLIT_PARAGRAPH}</{wrapper}></{root}>"#)
+}
+
+fn split_drawing() -> String {
+    split_part(
+        "xdr:wsDr",
+        r#"xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing""#,
+        "xdr:sp",
+    )
+}
+
+fn split_chart() -> String {
+    split_part(
+        "c:chartSpace",
+        r#"xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart""#,
+        "c:rich",
+    )
+}
+
+fn split_diagram() -> String {
+    split_part(
+        "dgm:dataModel",
+        r#"xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram""#,
+        "dgm:t",
+    )
+}
+
+fn split_comment() -> String {
+    split_part(
+        "p188:cmLst",
+        r#"xmlns:p188="http://schemas.microsoft.com/office/powerpoint/2018/8/main""#,
+        "p188:txBody",
+    )
+}
+
+fn one_rel(kind: &str, target: &str) -> String {
+    format!(
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="x/{kind}" Target="{target}"/></Relationships>"#
+    )
+}
+
+/// `splitword` を検索し、ヒットがその 1 件だけであることを確かめる
+#[track_caller]
+fn assert_split_word_hit(ext: &str, parts: &[(&str, &str)], location: &str) {
+    let (_dir, path) = write_tempfile(build_zip(parts), ext);
+    let criteria = make_criteria(false);
+    let pattern = build_pattern("splitword", false, false, false).unwrap();
+    let results = match ext {
+        "xlsx" => search_xlsx_file(&path, &criteria, &pattern),
+        "docx" => search_docx_file(&path, &criteria, &pattern),
+        _ => search_pptx_file(&path, &criteria, &pattern),
+    }
+    .unwrap();
+    let hits: Vec<_> = results
+        .iter()
+        .map(|r| (r.location.as_str(), r.full_value.as_str()))
+        .collect();
+    assert_eq!(hits, vec![(location, "splitword")], "{ext}");
+}
+
+#[test]
+fn xlsx_drawing_and_chart_words_split_into_runs_are_found() {
+    const SML: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    let workbook = format!(
+        r#"<workbook xmlns="{SML}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+    );
+    let workbook_rels = one_rel("worksheet", "worksheets/sheet1.xml");
+    let sheet = format!(r#"<worksheet xmlns="{SML}"><sheetData/></worksheet>"#);
+    let sheet_rels = one_rel("drawing", "../drawings/drawing1.xml");
+    let base = [
+        ("xl/workbook.xml", workbook.as_str()),
+        ("xl/_rels/workbook.xml.rels", &workbook_rels),
+        ("xl/worksheets/sheet1.xml", &sheet),
+        ("xl/worksheets/_rels/sheet1.xml.rels", &sheet_rels),
+    ];
+
+    let drawing = split_drawing();
+    let mut parts = base.to_vec();
+    parts.push(("xl/drawings/drawing1.xml", &drawing));
+    assert_split_word_hit("xlsx", &parts, "図形");
+
+    let empty_drawing = r#"<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"/>"#;
+    let drawing_rels = one_rel("chart", "../charts/chart1.xml");
+    let chart = split_chart();
+    let mut parts = base.to_vec();
+    parts.push(("xl/drawings/drawing1.xml", empty_drawing));
+    parts.push(("xl/drawings/_rels/drawing1.xml.rels", &drawing_rels));
+    parts.push(("xl/charts/chart1.xml", &chart));
+    assert_split_word_hit("xlsx", &parts, "グラフ");
+}
+
+#[test]
+fn docx_chart_and_smartart_words_split_into_runs_are_found() {
+    let document = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body/></w:document>"#;
+    for (kind, target, part, xml, location) in [
+        (
+            "chart",
+            "charts/chart1.xml",
+            "word/charts/chart1.xml",
+            split_chart(),
+            "グラフ",
+        ),
+        (
+            "diagramData",
+            "diagrams/data1.xml",
+            "word/diagrams/data1.xml",
+            split_diagram(),
+            "図表",
+        ),
+    ] {
+        let rels = one_rel(kind, target);
+        let parts = [
+            ("word/document.xml", document),
+            ("word/_rels/document.xml.rels", rels.as_str()),
+            (part, xml.as_str()),
+        ];
+        assert_split_word_hit("docx", &parts, location);
+    }
+}
+
+#[test]
+fn pptx_chart_smartart_and_comment_words_split_into_runs_are_found() {
+    let slide = r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cSld/></p:sld>"#;
+    for (kind, target, part, xml, location) in [
+        (
+            "chart",
+            "../charts/chart1.xml",
+            "ppt/charts/chart1.xml",
+            split_chart(),
+            "グラフ",
+        ),
+        (
+            "diagramData",
+            "../diagrams/data1.xml",
+            "ppt/diagrams/data1.xml",
+            split_diagram(),
+            "図表",
+        ),
+        (
+            "comments",
+            "../comments/modernComment_1.xml",
+            "ppt/comments/modernComment_1.xml",
+            split_comment(),
+            "コメント",
+        ),
+    ] {
+        let rels = one_rel(kind, target);
+        let parts = [
+            ("ppt/slides/slide1.xml", slide),
+            ("ppt/slides/_rels/slide1.xml.rels", rels.as_str()),
+            (part, xml.as_str()),
+        ];
+        assert_split_word_hit("pptx", &parts, location);
+    }
+}

@@ -48,7 +48,7 @@ flowchart LR
 | 状態管理クラス | 担当フォーマット | 追跡する文脈 |
 |--------------|--------------|------------|
 | `WmlRunState`（xml_util.rs） | .docx（WordprocessingML） | `<w:r>` 単位のテキスト収集・取り消し線状態・隠し文字状態（`RunFilter`） |
-| `DmlRunState`（xml_util.rs） | .xlsx / .pptx（DrawingML） | `<a:r>` 単位のテキスト収集・取り消し線状態 |
+| `DmlRunState`（xml_util.rs） | .xlsx / .docx / .pptx（DrawingML） | `<a:r>`・`<a:fld>` 単位のテキスト収集・取り消し線状態 |
 | `ParagraphState`（odf/context.rs） | .odt / .ods / .odp（ODF） | 脚注インライン要素の退避/復元・段落コンテキスト |
 
 これらは「単純なタグ列挙」ではなく、ドキュメント構造内での**絶対位置**（どの要素の中にいるか）を保持することで、正確なコンテキスト付き結果を生成する。
@@ -135,7 +135,7 @@ main.rs
        │         ├─ zip_util.rs [PartFailures, read_zip_entry_result(), zip_names(), read_doc_props(), parse_rels(), make_rels_path(), normalize_zip_path()]
        │         ├─ opc.rs [Package, kind]（rels の種類からパートを探す。DP-PARSER-18）← xlsx.rs・docx.rs・pptx.rs・zip_util.rs が使う
        │         ├─ xml_ns.rs [FilteringReader]                 ← xml_util.rs・xlsx_xml.rs・pptx.rs が XML を読むのに使う（DP-XML-14）
-       │         ├─ xml_util.rs [wml_is_on, dml_is_strike, RunFilter, WmlRunState, DmlRunState, make_xml_reader, TextBuffer, XmlParseHandler, Truncated, XmlTruncated, run_xml_loop, run_xml_loop_with, collect_tag_texts, extract_chart_texts, extract_diagram_texts]
+       │         ├─ xml_util.rs [wml_is_on, dml_is_strike, RunFilter, WmlRunState, DmlRunState, make_xml_reader, TextBuffer, XmlParseHandler, Truncated, XmlTruncated, run_xml_loop, run_xml_loop_with, collect_tag_texts, extract_dml_paragraphs, extract_chart_texts, extract_diagram_texts]
        │         ├─ parser_registry.rs [FileSearcher trait, all_parsers(), dispatch_with_warnings(), dispatch()]
        │         ├─ excel/ [xlsx.rs → xlsx_xml.rs, xls.rs, date_text.rs（xlsx.rs・xls.rs 共通。DP-PARSER-14）]
        │         ├─ word/ [docx.rs, doc.rs(stub)]
@@ -386,7 +386,7 @@ search_xlsx(path)
         （inlineStr `<is>` 配下のふりがな `<rPh>` は sharedStrings と同様に除外）
       ハイパーリンク除外
       コメント xl/commentsN.xml
-      図形テキスト xl/drawings/drawingN.xml
+      図形テキスト xl/drawings/drawingN.xml → extract_drawing_texts()（段落ごと。DP-XML-16）
         図形の代替テキスト（<xdr:cNvPr descr="...">）→ collect_shape_attr_values() → ItemType::AltText（location: "図形(代替テキスト)"）
         図形名（<xdr:cNvPr name="...">）→ collect_shape_attr_values() → ItemType::ShapeName（location: "図形"）
       シート rels の種類が table（または Target に "tables/table"）→ parse_table_name() → ItemType::TableName（location: "(テーブル名)"）
@@ -473,8 +473,8 @@ search_pptx(path)
           種類が diagramData（または Target に "diagrams/data"）→ extract_diagram_texts() → ItemType::Diagram（location: "図表"、SmartArt）
           種類が comments（レガシーと 2018/10。または Target に "comment"）→ extract_pptx_comment_texts() → ItemType::Comment（location: "コメント"）
               レガシー形式（ppt/comments/commentN.xml、`<p:text>`）・モダン/365スレッド形式
-              （ppt/commentThreads/commentN.xml、`<txBody>` 内 `<a:t>`、返信 `<p188:replyLst>` を含む）の
-              両方に対応。両形式ともタグ名 "text"/"t" を無条件に両方試すので、形式は判別しない
+              （ppt/commentThreads/commentN.xml、`<txBody>` 内の `<a:p>`、返信 `<p188:replyLst>` を含む）の
+              両方に対応。両形式とも `<p:text>` と `<a:p>` を無条件に両方試すので、形式は判別しない
               ※ 実際に Office で作成したコメント付き pptx での検証は未実施（詳細: docs/KNOWN_LIMITATIONS.md）
           ※ S-5: normalize_zip_path() 後のパスが "ppt/" 始まりでない場合は拒否（docs/SECURITY.md 参照）
   → ppt/notesSlides/notesSlideN.xml → 発表者ノート
@@ -1305,7 +1305,7 @@ ods は `<text:p>` の表示文字列を読むため、この項目の対象外�
 **結論**: XML 処理の共通部品は `xml_util.rs` に集約する。**OOXML 共通のものを `excel/xlsx_xml.rs` に置かない**。
 **壊れ方**: OOXML 共通のヘルパーを `excel/xlsx_xml.rs` に置くと、`word/ → excel/` と `powerpoint/ → excel/` という依存グラフに無い辺が実装側にだけ生まれる（実際に発生していた）。
 
-ST_OnOff 属性判定（`wml_is_on()` — `<w:strike>` / `<w:vanish>` 共通の ON/OFF 判定）/ DrawingML 取り消し線判定（`dml_is_strike()`）/ run-level テキスト収集（`WmlRunState` / `DmlRunState`）/ XML 初期化共通化（`make_xml_reader()`: `trim_text=false` を設定）/ テキストバッファ抽象化（`TextBuffer`: push/take/clear）/ 属性値デコード（`attr_str(value: &str)`。参照の解決規則は DP-XML-10）/ イベントループ共通化（`XmlParseHandler` trait + `run_xml_loop()` / `run_xml_loop_with()`（`trim_text` を指定する版）。既定実装の扱いは DP-XML-6、打ち切りの検知と戻り値は DP-XML-9、名前空間による選り分けは DP-XML-14 参照）/ 属性値収集（`collect_attr_values(xml, tag_names: &[&str], attr_name: &str)`: 指定したローカルタグ名のいずれかを持つ要素から属性値を集める汎用ヘルパー。xlsx テーブル名・スライサー名、pptx セクション名の実装で共用）/ 図形メタデータの収集（`collect_shape_attr_values(xml, tag_names, attr_name, exclude_hidden)`: 図形の名前・代替テキスト（`cNvPr` / `docPr`）専用。`mc:Fallback` の中を読まず、`exclude_hidden` のとき `hidden` の図形を除く。DP-XML-11）/ タグテキスト収集（`collect_tag_texts(xml, local_name)`）/ グラフテキスト抽出（`extract_chart_texts()`: DrawingML `a:t` + 数値以外の `c:v`）/ SmartArt テキスト抽出（`extract_diagram_texts()`）を定義。後者3つは OOXML 共通で、xlsx / docx / pptx が使う（**Excel 固有ではないので `excel/xlsx_xml.rs` には置かない**。以前ここにあったため `word/ → excel/` と `powerpoint/ → excel/` という、上の依存グラフに無い辺が実装側にだけ存在していた）。PowerPoint 専用の `extract_pptx_comment_texts()` は `powerpoint/pptx.rs` が持つ。全フォーマット（docx/pptx/xlsx/odf）が `run_xml_loop` 経由でイベントループを共通化。ODF 固有のスタイル収集は `odf/styles.rs` が担当する（DP-XML-15）。`trim_text(true)` に依存するパース（rels・`parse_workbook_sheets` / `parse_strike_xf_indices` / `parse_date_xf_indices`）は `run_xml_loop_with(xml, handler, true)` を使う。docProps の 2 ハンドラー（`LabeledPropsHandler`・`CustomPropsHandler`）は実体参照を扱うため `run_xml_loop` で読み、トリムをハンドラー側で行う（DP-XML-8）。例外: `parse_date1904`（xlsx_xml.rs）は最初の `workbookPr` で、`is_slide_hidden`（pptx.rs）は最初に現れる要素で、それぞれ判定して打ち切るため、直接ループを維持。
+ST_OnOff 属性判定（`wml_is_on()` — `<w:strike>` / `<w:vanish>` 共通の ON/OFF 判定）/ DrawingML 取り消し線判定（`dml_is_strike()`）/ run-level テキスト収集（`WmlRunState` / `DmlRunState`）/ XML 初期化共通化（`make_xml_reader()`: `trim_text=false` を設定）/ テキストバッファ抽象化（`TextBuffer`: push/take/clear）/ 属性値デコード（`attr_str(value: &str)`。参照の解決規則は DP-XML-10）/ イベントループ共通化（`XmlParseHandler` trait + `run_xml_loop()` / `run_xml_loop_with()`（`trim_text` を指定する版）。既定実装の扱いは DP-XML-6、打ち切りの検知と戻り値は DP-XML-9、名前空間による選り分けは DP-XML-14 参照）/ 属性値収集（`collect_attr_values(xml, tag_names: &[&str], attr_name: &str)`: 指定したローカルタグ名のいずれかを持つ要素から属性値を集める汎用ヘルパー。xlsx テーブル名・スライサー名、pptx セクション名の実装で共用）/ 図形メタデータの収集（`collect_shape_attr_values(xml, tag_names, attr_name, exclude_hidden)`: 図形の名前・代替テキスト（`cNvPr` / `docPr`）専用。`mc:Fallback` の中を読まず、`exclude_hidden` のとき `hidden` の図形を除く。DP-XML-11）/ タグテキスト収集（`collect_tag_texts(xml, local_name)`）/ DrawingML の段落の抽出（`extract_dml_paragraphs()`。DP-XML-16）/ グラフテキスト抽出（`extract_chart_texts()`: DrawingML の段落 + 数値以外の `c:v`）/ SmartArt テキスト抽出（`extract_diagram_texts()`）を定義。後者4つは OOXML 共通で、xlsx / docx / pptx が使う（**Excel 固有ではないので `excel/xlsx_xml.rs` には置かない**。以前ここにあったため `word/ → excel/` と `powerpoint/ → excel/` という、上の依存グラフに無い辺が実装側にだけ存在していた）。PowerPoint 専用の `extract_pptx_comment_texts()` は `powerpoint/pptx.rs` が持つ。全フォーマット（docx/pptx/xlsx/odf）が `run_xml_loop` 経由でイベントループを共通化。ODF 固有のスタイル収集は `odf/styles.rs` が担当する（DP-XML-15）。`trim_text(true)` に依存するパース（rels・`parse_workbook_sheets` / `parse_strike_xf_indices` / `parse_date_xf_indices`）は `run_xml_loop_with(xml, handler, true)` を使う。docProps の 2 ハンドラー（`LabeledPropsHandler`・`CustomPropsHandler`）は実体参照を扱うため `run_xml_loop` で読み、トリムをハンドラー側で行う（DP-XML-8）。例外: `parse_date1904`（xlsx_xml.rs）は最初の `workbookPr` で、`is_slide_hidden`（pptx.rs）は最初に現れる要素で、それぞれ判定して打ち切るため、直接ループを維持。
 
 #### DP-XML-2: **`RunFilter`（xml_util.rs）は run 単位のテキスト除外条件を集約する構造体**
 
@@ -1370,7 +1370,7 @@ ODF 3パーサー共通の「trim → `highlight_match` → `results.push`」ヘ
 **結論**: (1) 終了タグで文字列を確定する処理は、対応する開始タグを受け付けたとき（`in_t` などのフラグが立っているとき）だけ行い、バッファは複製せずに取り出して空にする。(2) ODF の `<text:s text:c="N"/>` は、1 要素あたり `MAX_SPACES_PER_ELEMENT`（100 個）で切り詰める。
 **壊れ方**: 展開サイズの上限（S-2）は入力の大きさしか抑えない。(1) 以前は `</t>` のたびにバッファの複製を返していたので、段落の外に `<t></t>` を並べると、直前の長い文字列がその数だけ追加された。(2) 以前は `text:c` の値をそのまま使っていたので、1KB 未満の .odt でメモリの確保に失敗した。確保の失敗はプロセスの異常終了になり、ファイルごとのスレッド分離やタイムアウトでは止められない。
 **トレードオフ**: ODF で 100 個を超える空白を 1 要素で表している箇所は、100 個として照合・表示する。上限を 100 個にしたのは、要素は接頭辞を省いても（`<s c="100"/>`）12 バイト要り、`content.xml` の上限 50MB いっぱいに並べても展開後が約 440MB に収まるため（計算値）。
-**回帰テスト**: `xml_util.rs` の `*_run_state_ignores_end_tag_without_accepted_start`、`docx.rs`・`pptx.rs`・`xlsx_xml.rs` の `stray_*`・`nested_*`、`odf/` の `push_spaces_follows_text_c_up_to_limit`・`*_text_s_count_is_capped*`。
+**回帰テスト**: `xml_util.rs` の `*_run_state_ignores_end_tag_without_accepted_start`・`stray_*`、`docx.rs`・`xlsx_xml.rs` の `stray_*`・`nested_*`、`odf/` の `push_spaces_follows_text_c_up_to_limit`・`*_text_s_count_is_capped*`。
 
 #### DP-XML-13: **空要素は「開始 + 終了」として扱い、入れ子では外側の状態を退避する**（`xml_util.rs::XmlParseHandler::on_empty`・`MAX_XML_DEPTH`）
 
@@ -1501,6 +1501,14 @@ sharedStrings が `</si>` で run を連結するのと粒度を揃えないと�
 **残る限界**: 次の取り消し線は除外しない（ヒットが余分に出る側）。`style:parent-style-name` で親から受け継ぐもの、既定のスタイル（`style:default-style`）、図形のスタイル、odt・odp の表のセルのスタイル（文字の書式がセルのスタイルに付くかを確認できていない）、条件付きのスタイル（`style:map`）。逆に、規格にない入れ子（`table:table-row` の直下の `table:table-row`、`table:shapes` の直下の `table:table-column` など）を使った細工では、行・列の既定がずれ、見えているセルが漏れることがある（ODF には入れ子の規則を使わないため。DP-XML-14）。LibreOffice で開いた結果とは突き合わせていない。
 
 **回帰テスト**: `tests/integration/odf_styles.rs`、`odf/styles.rs` と `odf/context.rs` の単体テスト。
+
+#### DP-XML-16: **DrawingML の文字は、`a:t` ごとではなく段落（`a:p`）ごとに連結して照合する**（`xml_util.rs::extract_dml_paragraphs`）
+
+**結論**: スライド本文、xlsx の図形、グラフのタイトル類、SmartArt、pptx のモダンコメントは、どれも `extract_dml_paragraphs` で読む。`a:br` は改行にし、空の段落は返さない。XML が途中で切れたときは、閉じていない最後の段落も、閉じた `a:t` の分まで部分結果に含める（DP-XML-9）。`a:fld`（日付・スライド番号などのフィールド）は `a:r` と同じ run として扱う。
+**壊れ方**: 以前は、スライド本文のほかは `a:t` 1 つずつを照合していた。Office は 1 つの語を複数の run に分けて書くことがあり、境目をまたぐ語が通知なしに検索から漏れた（`tests/fixtures/` の pptx の SmartArt は、文字のある 29 段落のうち 19 段落が 2 つ以上の run に分かれている）。`a:fld` は、直前の run の取り消し線を引き継いで除外され、自分の取り消し線は無視されていた。
+**連結しないもの**: グラフの `c:v` と従来形式のコメントの `p:text` は run に分かれないので、`collect_tag_texts` で読む。
+**残る限界**: (1) 「取り消し線を除く」は、グラフ、SmartArt、モダンコメントには効かない。(2) `a:p` の外にある `a:t` は読まない（DrawingML のスキーマでは現れない）。(3) スライドマスターとレイアウトは別のハンドラー（`extract_hf_placeholders`・`extract_non_hf_paragraphs`）で読み、途中で切れたときに、閉じていない段落と図形を返さない。
+**回帰テスト**: `*_join_runs_by_paragraph`・`*_joins_runs_by_paragraph`・`*_unclosed_paragraph_on_truncation`・`dml_fld_*`（`xml_util.rs`・`xlsx_xml.rs`・`pptx.rs`）、`tests/integration/office_integration.rs` の `*_words_split_into_runs_are_found`。
 
 ### 結果テーブルの並べ替え・絞り込み
 

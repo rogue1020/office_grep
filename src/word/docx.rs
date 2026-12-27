@@ -1348,7 +1348,7 @@ mod truncation_tests {
     #[test]
     fn truncated_document_rels_warn_with_the_rels_path_and_keep_the_partial_targets() {
         let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="x/chart" Target="charts/chart1.xml"/>"#;
-        let chart = r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:t>zzchart</a:t></c:chartSpace>"#;
+        let chart = r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:p><a:r><a:t>zzchart</a:t></a:r></a:p></c:chartSpace>"#;
         let (results, warnings) = run(&[
             ("word/document.xml", doc_part(false)),
             ("word/_rels/document.xml.rels", rels.to_string()),

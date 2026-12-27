@@ -11,18 +11,20 @@ use crate::result::{ItemType, MatchResult};
 use crate::xml_util::{
     DmlRunState, TextBuffer, Truncated, XmlParseHandler, XmlTruncated, attr_str,
     collect_attr_values, collect_shape_attr_values, collect_tag_texts, concat_partial,
-    extract_chart_texts, extract_diagram_texts, finish, map_partial, run_xml_loop,
+    extract_chart_texts, extract_diagram_texts, extract_dml_paragraphs, finish, run_xml_loop,
 };
 use crate::zip_util::{PartFailures, Rels, read_package_doc_props};
 
 /// pptx コメントパート（レガシー `ppt/comments/*.xml`・モダン `ppt/commentThreads/*.xml`
 /// のいずれか）からコメント本文を抽出する。
-/// レガシーは `<p:text>` 直下、モダンは `<txBody>` 内の `<a:t>`
+/// レガシーは `<p:text>` 直下、モダンは `<txBody>` 内の `<a:p>` 単位の文字列
 /// （`<replyLst>` 内の返信も同じ `txBody` 構造のため自動的に含まれる）。
 /// どちらの形式かを事前判定する必要はなく、該当しないタグは空で返るため両対応で安全。
 pub(crate) fn extract_pptx_comment_texts(xml: &str) -> Result<Vec<String>, Truncated<Vec<String>>> {
-    let texts = concat_partial(collect_tag_texts(xml, "text"), collect_tag_texts(xml, "t"));
-    map_partial(texts, |v| v.into_iter().filter(|s| !s.is_empty()).collect())
+    concat_partial(
+        collect_tag_texts(xml, "text"),
+        extract_dml_paragraphs(xml, false),
+    )
 }
 
 /// `<p:ph>` 要素の `type` 属性値を取り出す。
@@ -36,57 +38,6 @@ fn ph_type_of(e: &quick_xml::events::BytesStart) -> Option<String> {
 
 // ─── extract_paragraphs ───────────────────────────────────────────────────
 
-// 状態遷移:
-// <a:p>          → in_para=true, para_buf.clear()
-//   <a:br>       → para_buf に "\n" を追加
-//   <a:r>/<a:t>  → DmlRunState が管理（in_t, run_strike）
-//   text          → run.in_t のとき DmlRunState に蓄積
-// </a:p>         → para_buf を paragraphs に push して in_para=false
-struct ParagraphHandler {
-    skip_strikethrough: bool,
-    paragraphs: Vec<String>,
-    in_para: bool,
-    run: DmlRunState,
-    para_buf: TextBuffer,
-}
-
-impl XmlParseHandler for ParagraphHandler {
-    fn on_start(&mut self, e: &BytesStart<'_>) {
-        match e.local_name().as_ref() {
-            "p" => {
-                self.in_para = true;
-                self.para_buf.clear();
-            }
-            "br" if self.in_para => {
-                self.para_buf.push("\n");
-            }
-            _ => {
-                self.run.on_start(e, self.in_para);
-            }
-        }
-    }
-    fn on_text(&mut self, text: &str) {
-        if self.run.in_t {
-            self.run.on_text(text);
-        }
-    }
-    fn on_end(&mut self, e: &BytesEnd<'_>) {
-        match e.local_name().as_ref() {
-            "p" if self.in_para => {
-                if let Some(para) = self.para_buf.take() {
-                    self.paragraphs.push(para);
-                }
-                self.in_para = false;
-            }
-            _ => {
-                if let Some(t) = self.run.on_end(e, self.skip_strikethrough) {
-                    self.para_buf.push(&t);
-                }
-            }
-        }
-    }
-}
-
 /// PPTX スライド／ノート XML からテキスト段落を抽出する
 /// <a:p> 単位で <a:t> を run-level で連結して返す
 /// skip_strikethrough=true のとき <a:rPr strike="sngStrike/dblStrike"> を持つ run を除外する
@@ -94,14 +45,7 @@ pub fn extract_paragraphs(
     xml: &str,
     skip_strikethrough: bool,
 ) -> Result<Vec<String>, Truncated<Vec<String>>> {
-    let mut handler = ParagraphHandler {
-        skip_strikethrough,
-        paragraphs: Vec::new(),
-        in_para: false,
-        run: DmlRunState::default(),
-        para_buf: TextBuffer::default(),
-    };
-    finish(run_xml_loop(xml, &mut handler), handler.paragraphs)
+    extract_dml_paragraphs(xml, skip_strikethrough)
 }
 
 // ─── extract_hf_placeholders ──────────────────────────────────────────────
@@ -1043,23 +987,6 @@ mod tests {
         assert_eq!(ids, [Some("rId1"), None, Some("rId2")]);
     }
 
-    /// 段落の外に並んだ `<a:t></a:t>` で、直前の文字列がバッファに積まれないこと。
-    /// この分は結果に出ないので、バッファを直接見る
-    #[test]
-    fn stray_end_tags_do_not_fill_slide_paragraph_buffer() {
-        let mut handler = ParagraphHandler {
-            skip_strikethrough: false,
-            paragraphs: Vec::new(),
-            in_para: false,
-            run: DmlRunState::default(),
-            para_buf: TextBuffer::default(),
-        };
-        let xml = "<sld><p><r><t>X</t></r></p><t></t><t></t></sld>";
-        run_xml_loop(xml, &mut handler).unwrap();
-        assert_eq!(handler.paragraphs, vec!["X".to_string()]);
-        assert_eq!(handler.para_buf.take(), None);
-    }
-
     #[test]
     fn slide_number_normal() {
         assert_eq!(slide_number("ppt/slides/slide1.xml"), 1);
@@ -1151,6 +1078,26 @@ mod tests {
         </p:cmLst>"#;
         let texts = extract_pptx_comment_texts(xml).unwrap();
         assert!(texts.is_empty());
+    }
+
+    fn modern_comment_xml(body: &str) -> String {
+        format!(
+            r#"<p188:cmLst xmlns:p188="http://schemas.microsoft.com/office/powerpoint/2018/8/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p188:cm><p188:txBody>{body}"#
+        )
+    }
+
+    #[test]
+    fn modern_comment_texts_join_runs_by_paragraph() {
+        use crate::xml_util::dml_test_xml::{EXPECTED, PARAGRAPHS};
+        let xml = modern_comment_xml(PARAGRAPHS) + "</p188:txBody></p188:cm></p188:cmLst>";
+        assert_eq!(extract_pptx_comment_texts(&xml).unwrap(), EXPECTED);
+    }
+
+    #[test]
+    fn modern_comment_texts_keep_unclosed_paragraph_on_truncation() {
+        use crate::xml_util::dml_test_xml::{CUT, CUT_EXPECTED};
+        let t = extract_pptx_comment_texts(&modern_comment_xml(CUT)).unwrap_err();
+        assert_eq!(t.partial, CUT_EXPECTED);
     }
 }
 
@@ -1468,7 +1415,7 @@ mod truncation_tests {
     #[test]
     fn truncated_slide_rels_warn_with_the_rels_path_and_keep_the_partial_targets() {
         let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="x/chart" Target="../charts/chart1.xml"/>"#;
-        let chart = r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:t>zzchart</a:t></c:chartSpace>"#;
+        let chart = r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:p><a:r><a:t>zzchart</a:t></a:r></a:p></c:chartSpace>"#;
         let (results, warnings) = run(
             &[
                 (SLIDE, slide(false)),
