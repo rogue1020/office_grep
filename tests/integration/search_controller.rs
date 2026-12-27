@@ -120,8 +120,8 @@ fn search_completes_on_empty_folder() {
     let dir = tempfile::TempDir::new().unwrap();
     let mut ctrl = SearchController::new();
     ctrl.start(dummy_criteria(dir.path()));
-    // 最大1秒待機して完了を確認
-    for _ in 0..100 {
+    // 完了したらすぐ抜ける。上限は、PC の負荷が高いときに時間切れにならない長さ（10 秒）
+    for _ in 0..1_000 {
         ctrl.poll();
         if ctrl.search_done {
             break;

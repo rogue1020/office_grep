@@ -17,8 +17,8 @@ use crate::opc::{Package, Unreadable, kind};
 use crate::result::{ItemType, MatchResult};
 use crate::xml_util::{collect_shape_attr_values, extract_chart_texts};
 use crate::zip_util::{
-    PartFailures, make_rels_path, parse_rels, read_package_doc_props, read_zip_entry_result,
-    require, shorten_name,
+    PartFailures, ReadParts, make_rels_path, parse_rels, read_package_doc_props,
+    read_zip_entry_result, require, shorten_name,
 };
 
 /// 共有文字列のセルのヒットで作る `full_value` の、1 ファイル（全シート）の合計の上限。
@@ -274,6 +274,8 @@ fn search_xlsx_with_shared_hit_limit(
         remaining: shared_hit_limit,
         exhausted: false,
     };
+    // シート・図形などのパートは、複数の箇所から参照されていても 1 回だけ読む（S-22）
+    let mut read_parts = ReadParts::default();
     for ((name, rid, state), sheet_name) in sheets.iter().zip(&sheet_labels) {
         let is_hidden = state == "hidden" || state == "veryHidden";
         if is_hidden && criteria.exclude_hidden {
@@ -324,6 +326,10 @@ fn search_xlsx_with_shared_hit_limit(
                 continue;
             }
         };
+
+        if !read_parts.is_first("シート", &sheet_path, &mut failures) {
+            continue;
+        }
 
         let sheet_xml = match read_zip_entry_result(&mut zf, &sheet_path) {
             Ok(Some(s)) => s,
@@ -504,6 +510,7 @@ fn search_xlsx_with_shared_hit_limit(
                         &mut failures,
                     )
                     .filter(|entry| seen.insert((role, entry.clone())))
+                    .filter(|entry| read_parts.is_first(role, entry, &mut failures))
             };
             let comment = pick(
                 "コメント",
@@ -641,7 +648,9 @@ fn search_xlsx_with_shared_hit_limit(
                     ) else {
                         continue;
                     };
-                    if !seen_charts.insert(chart_path.clone()) {
+                    if !seen_charts.insert(chart_path.clone())
+                        || !read_parts.is_first("グラフ", &chart_path, &mut failures)
+                    {
                         continue;
                     }
                     if let Some(chart_xml) = failures.read(&mut zf, &chart_path) {
@@ -1018,6 +1027,161 @@ mod truncation_tests {
         )
         .unwrap_err();
         assert!(err.contains("xl/workbook.xml"), "{err}");
+    }
+
+    /// シート 2 枚のブック。シートごとに別の図形・別のパートを指せる
+    fn run_two_sheets(
+        targets: [&str; 2],
+        state1: &str,
+        extra: &[(&str, &str)],
+        criteria: &SearchCriteria,
+    ) -> (Vec<(String, String)>, Vec<String>) {
+        let workbook = WORKBOOK.replace(
+            r#"<sheet name="Sheet1" sheetId="1" r:id="rId1"/>"#,
+            &format!(r#"<sheet name="S1" sheetId="1" r:id="rId1"{state1}/><sheet name="S2" sheetId="2" r:id="rId2"/>"#),
+        );
+        let rels = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="x/worksheet" Target="{}"/><Relationship Id="rId2" Type="x/worksheet" Target="{}"/></Relationships>"#,
+            targets[0], targets[1]
+        );
+        let mut parts = vec![
+            ("xl/workbook.xml", workbook.as_str()),
+            ("xl/_rels/workbook.xml.rels", rels.as_str()),
+        ];
+        parts.extend_from_slice(extra);
+        let (results, warnings) = run(
+            &parts,
+            criteria,
+            "alpha|^S[12]$|notetext|boxtext|zztable|zzslicer|zzchart",
+        )
+        .unwrap();
+        let found = results
+            .into_iter()
+            .map(|r| (r.sheet_or_section, r.full_value))
+            .collect();
+        (found, warnings)
+    }
+
+    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|(s, v)| (s.to_string(), v.to_string()))
+            .collect()
+    }
+
+    const SAME_SHEET: [&str; 2] = ["worksheets/sheet1.xml", "/xl/worksheets/sheet1.xml"];
+
+    #[test]
+    fn sheet_part_shared_by_two_sheets_is_read_once_with_a_warning() {
+        // シート名は 2 枚とも検索する
+        let (found, warnings) = run_two_sheets(SAME_SHEET, "", &[], &SearchCriteria::default());
+        assert_eq!(found, pairs(&[("S1", "S1"), ("S1", "alpha"), ("S2", "S2")]));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("xl/worksheets/sheet1.xml が複数の箇所からシートとして参照"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn sheet_part_skipped_as_hidden_is_not_counted_as_read() {
+        let exclude = SearchCriteria {
+            exclude_hidden: true,
+            ..Default::default()
+        };
+        let (found, warnings) = run_two_sheets(SAME_SHEET, r#" state="hidden""#, &[], &exclude);
+        assert_eq!(found, pairs(&[("S2", "S2"), ("S2", "alpha")]));
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn parts_shared_by_two_sheets_are_read_once_with_warnings() {
+        let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="x/comments" Target="../comments1.xml"/><Relationship Id="rId2" Type="x/drawing" Target="../drawings/drawing1.xml"/><Relationship Id="rId3" Type="x/table" Target="../tables/table1.xml"/><Relationship Id="rId4" Type="x/slicer" Target="../slicers/slicer1.xml"/></Relationships>"#;
+        let empty =
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>"#;
+        let (found, warnings) = run_two_sheets(
+            ["worksheets/sheet1.xml", "worksheets/sheet2.xml"],
+            "",
+            &[
+                ("xl/worksheets/sheet1.xml", empty),
+                ("xl/worksheets/sheet2.xml", empty),
+                ("xl/worksheets/_rels/sheet1.xml.rels", rels),
+                ("xl/worksheets/_rels/sheet2.xml.rels", rels),
+                ("xl/comments1.xml", COMMENTS),
+                ("xl/drawings/drawing1.xml", DRAWING),
+                (
+                    "xl/tables/table1.xml",
+                    r#"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" name="zztable"/>"#,
+                ),
+                (
+                    "xl/slicers/slicer1.xml",
+                    r#"<slicers xmlns="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><slicer name="zzslicer"/></slicers>"#,
+                ),
+            ],
+            &SearchCriteria::default(),
+        );
+        assert_eq!(
+            found,
+            pairs(&[
+                ("S1", "S1"),
+                ("S1", "notetext"),
+                ("S1", "boxtext"),
+                ("S1", "zztable"),
+                ("S1", "zzslicer"),
+                ("S2", "S2"),
+            ])
+        );
+        for role in ["コメント", "図形", "テーブル", "スライサー"] {
+            assert!(
+                warnings[0].contains(&format!("{role}として参照されている")),
+                "{role}: {warnings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn chart_shared_by_two_drawings_is_read_once_with_a_warning() {
+        let sheet_rels = |n: usize| {
+            format!(
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="x/drawing" Target="../drawings/drawing{n}.xml"/></Relationships>"#
+            )
+        };
+        let chart_rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="x/chart" Target="../charts/chart1.xml"/></Relationships>"#;
+        let empty =
+            r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>"#;
+        let (found, warnings) = run_two_sheets(
+            ["worksheets/sheet1.xml", "worksheets/sheet2.xml"],
+            "",
+            &[
+                ("xl/worksheets/sheet1.xml", empty),
+                ("xl/worksheets/sheet2.xml", empty),
+                ("xl/worksheets/_rels/sheet1.xml.rels", &sheet_rels(1)),
+                ("xl/worksheets/_rels/sheet2.xml.rels", &sheet_rels(2)),
+                ("xl/drawings/drawing1.xml", DRAWING),
+                ("xl/drawings/drawing2.xml", DRAWING),
+                ("xl/drawings/_rels/drawing1.xml.rels", chart_rels),
+                ("xl/drawings/_rels/drawing2.xml.rels", chart_rels),
+                (
+                    "xl/charts/chart1.xml",
+                    r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:p><a:r><a:t>zzchart</a:t></a:r></a:p></c:chartSpace>"#,
+                ),
+            ],
+            &SearchCriteria::default(),
+        );
+        assert_eq!(
+            found,
+            pairs(&[
+                ("S1", "S1"),
+                ("S1", "boxtext"),
+                ("S1", "zzchart"),
+                ("S2", "S2"),
+                ("S2", "boxtext"),
+            ])
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("xl/charts/chart1.xml が複数の箇所からグラフとして参照"),
+            "{warnings:?}"
+        );
     }
 
     #[test]

@@ -84,6 +84,42 @@ fn bounded_key(key: &str) -> String {
     format!("{short}{:016x}", hasher.finish())
 }
 
+/// 複数の rels から参照されうるパートを、1 ファイルの検索で 1 回だけ読むための記録
+/// （`docs/SECURITY.md` S-22、`ARCHITECTURE.md` DP-PARSER-20）。
+#[derive(Default)]
+pub(crate) struct ReadParts {
+    /// （役割, パート名）→ 2 回目以降を読まなかったことを通知したか
+    seen: std::collections::HashMap<(&'static str, String), bool>,
+}
+
+impl ReadParts {
+    /// この役割で初めて読むパートなら `true`。2 回目以降は `false` を返し、
+    /// 読まなかったことを `failures` に 1 回だけ記録する。そのパートの失敗を記録済みなら、
+    /// 読めなかったことは伝わっているので記録しない。
+    pub(crate) fn is_first(
+        &mut self,
+        role: &'static str,
+        entry: &str,
+        failures: &mut PartFailures,
+    ) -> bool {
+        use std::collections::hash_map::Entry;
+        match self.seen.entry((role, entry.to_string())) {
+            Entry::Vacant(slot) => {
+                slot.insert(false);
+                true
+            }
+            Entry::Occupied(mut slot) => {
+                if !slot.insert(true) && !failures.has(entry) {
+                    failures.record_with(|| {
+                        format!("{entry} が複数の箇所から{role}として参照されているため、2 回目以降は読みませんでした")
+                    });
+                }
+                false
+            }
+        }
+    }
+}
+
 /// 読めなかったパートの記録。失敗してもファイルの検索を続けられるパートを
 /// [`PartFailures::read`] で読み、最後に [`PartFailures::into_warnings`] で
 /// スキップ一覧に載せる警告にする（`ARCHITECTURE.md` DP-PARSER-16）。
@@ -113,6 +149,11 @@ impl PartFailures {
     /// 読み取り以外で分かった失敗を記録する（パートの参照先が無いなど）。
     pub fn record(&mut self, key: &str, reason: String) {
         self.insert(key, reason);
+    }
+
+    /// このキー（パート名）の失敗を記録済みか
+    fn has(&self, key: &str) -> bool {
+        self.by_part.contains_key(&bounded_key(key))
     }
 
     /// 理由の文をキーにして記録する。上限を超えた後は、文を作らない。
@@ -1295,6 +1336,30 @@ mod truncation_failure_tests {
         assert_eq!(shorten_middle(s("あいうえおか"), 5), "あい…おか");
         assert_eq!(shorten_middle(s("abcdefg"), 6), "abc…fg");
         assert_eq!(shorten_middle(s(""), 5), "");
+    }
+
+    #[test]
+    fn read_parts_allows_one_read_per_role_and_reports_the_rest_once() {
+        let mut parts = ReadParts::default();
+        let mut failures = PartFailures::default();
+        assert!(parts.is_first("グラフ", "xl/a.xml", &mut failures));
+        assert!(parts.is_first("図形", "xl/a.xml", &mut failures));
+        assert!(parts.is_first("グラフ", "xl/b.xml", &mut failures));
+        assert!(failures.by_part.is_empty());
+        for _ in 0..3 {
+            assert!(!parts.is_first("グラフ", "xl/a.xml", &mut failures));
+        }
+        // 読めなかったことを記録済みのパートには、重ねて通知しない
+        failures.record("xl/c.xml", "読めない".to_string());
+        assert!(parts.is_first("グラフ", "xl/c.xml", &mut failures));
+        assert!(!parts.is_first("グラフ", "xl/c.xml", &mut failures));
+        // 同じパートの別の失敗（XML の打ち切りなど）を上書きしない
+        let _ = failures.absorb("xl/a.xml", truncated(vec![], eof(1)));
+        assert_eq!(failures.by_part.len(), 3, "{:?}", failures.by_part);
+        assert_eq!(
+            failures.by_part["xl/a.xml が複数の箇所からグラフとして参照されているため、2 回目以降は読みませんでした"],
+            "xl/a.xml が複数の箇所からグラフとして参照されているため、2 回目以降は読みませんでした"
+        );
     }
 
     #[test]

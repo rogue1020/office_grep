@@ -13,7 +13,7 @@ use crate::xml_util::{
     collect_attr_values, collect_shape_attr_values, collect_tag_texts, concat_partial,
     extract_chart_texts, extract_diagram_texts, extract_dml_paragraphs, finish, run_xml_loop,
 };
-use crate::zip_util::{PartFailures, Rels, read_package_doc_props};
+use crate::zip_util::{PartFailures, ReadParts, Rels, read_package_doc_props};
 
 /// pptx コメントパート（レガシー `ppt/comments/*.xml`・モダン `ppt/commentThreads/*.xml`
 /// のいずれか）からコメント本文を抽出する。
@@ -597,6 +597,9 @@ pub fn search_pptx_file_with_warnings(
     let mut slide_layouts: Vec<String> = Vec::new();
     let mut seen_slide_layouts: HashSet<String> = HashSet::new();
 
+    // グラフ・図表・コメントのパートは、複数のスライドから参照されていても 1 回だけ読む（S-22）
+    let mut read_parts = ReadParts::default();
+
     // ─── スライド本文を検索 ───
     for slide in &slides {
         let slide_name = slide.entry.as_str();
@@ -735,6 +738,7 @@ pub fn search_pptx_file_with_warnings(
                 !typed_here && is_xml && target_lower.contains("comment"),
             );
             if let Some(chart_path) = chart
+                && read_parts.is_first("グラフ", &chart_path, &mut failures)
                 && let Some(chart_xml) = failures.read(&mut zf, &chart_path)
             {
                 for text in failures.absorb(&chart_path, extract_chart_texts(&chart_xml)) {
@@ -756,6 +760,7 @@ pub fn search_pptx_file_with_warnings(
                 }
             }
             if let Some(diagram_path) = diagram
+                && read_parts.is_first("図表", &diagram_path, &mut failures)
                 && let Some(diagram_xml) = failures.read(&mut zf, &diagram_path)
             {
                 for text in failures.absorb(&diagram_path, extract_diagram_texts(&diagram_xml)) {
@@ -777,6 +782,7 @@ pub fn search_pptx_file_with_warnings(
                 }
             }
             if let Some(comment_path) = comment
+                && read_parts.is_first("コメント", &comment_path, &mut failures)
                 && let Some(comment_xml) = failures.read(&mut zf, &comment_path)
             {
                 for text in failures.absorb(&comment_path, extract_pptx_comment_texts(&comment_xml))
@@ -1386,6 +1392,104 @@ mod truncation_tests {
             warnings[0].contains("XML が途中で壊れています") && warnings[0].contains(SLIDE),
             "{warnings:?}"
         );
+    }
+
+    /// グラフ・図表・コメントの同じパートを指す、スライド 2 枚
+    fn slides_sharing_parts(slide1: String) -> Vec<(&'static str, String)> {
+        let rels = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="x/comments" Target="../comments/comment1.xml"/><Relationship Id="rId2" Type="x/chart" Target="../charts/chart1.xml"/><Relationship Id="rId3" Type="x/diagramData" Target="../diagrams/data1.xml"/><Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/></Relationships>"#.to_string();
+        vec![
+            (SLIDE, slide1),
+            ("ppt/slides/slide2.xml", slide(false)),
+            (SLIDE_RELS, rels.clone()),
+            ("ppt/slides/_rels/slide2.xml.rels", rels),
+            ("ppt/comments/comment1.xml", comments(false)),
+            (
+                "ppt/charts/chart1.xml",
+                r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:p><a:r><a:t>zzchart</a:t></a:r></a:p></c:chartSpace>"#.to_string(),
+            ),
+            (
+                "ppt/diagrams/data1.xml",
+                r#"<dgm:dataModel xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><dgm:ptLst><dgm:pt modelId="1"><dgm:t><a:p><a:r><a:t>zzdiagram</a:t></a:r></a:p></dgm:t></dgm:pt></dgm:ptLst></dgm:dataModel>"#.to_string(),
+            ),
+            ("ppt/slideLayouts/slideLayout1.xml", master("sldLayout", false)),
+        ]
+    }
+
+    /// グラフ・図表・コメントのヒットの（スライド, 文字列）
+    fn related(results: &[MatchResult]) -> Vec<(&str, &str)> {
+        results
+            .iter()
+            .filter(|r| {
+                [ItemType::Chart, ItemType::Diagram, ItemType::Comment].contains(&r.item_type)
+            })
+            .map(|r| (r.sheet_or_section.as_str(), r.full_value.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn parts_shared_by_two_slides_are_read_once_with_warnings() {
+        let (results, warnings) = run(&slides_sharing_parts(slide(false)), &Default::default());
+        assert_eq!(
+            related(&results),
+            [
+                ("スライド1", "zzcomment"),
+                ("スライド1", "zzchart"),
+                ("スライド1", "zzdiagram"),
+            ]
+        );
+        assert_eq!(count(&results, ItemType::Text, "zzslide"), 2);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        // レイアウトは多くのスライドが同じものを指すのが普通なので、通知しない
+        assert_eq!(warnings[0].matches("として参照されている").count(), 3);
+        for role in ["コメント", "グラフ", "図表"] {
+            assert!(
+                warnings[0].contains(&format!("{role}として参照されている")),
+                "{role}: {warnings:?}"
+            );
+        }
+    }
+
+    /// 名前の大文字小文字だけが違うスライドの rels は、どちらも同じパートに当たる
+    #[test]
+    fn rels_reached_from_two_case_variants_of_a_slide_are_read_once() {
+        let cut = SLIDE_RELS_BODY.replace("</Relationships>", "");
+        let parts = |rels: &str| {
+            vec![
+                ("ppt/slides/slideA1.xml", slide(false)),
+                ("ppt/slides/slidea1.xml", slide(false)),
+                ("ppt/slides/_rels/SLIDEA1.xml.rels", rels.to_string()),
+                ("ppt/comments/comment1.xml", comments(false)),
+            ]
+        };
+        // 2 回読むと、2 枚目のスライドの参照から「2 回目以降は読みませんでした」と通知される
+        let (results, warnings) = run(&parts(SLIDE_RELS_BODY), &Default::default());
+        assert_eq!(count(&results, ItemType::Text, "zzslide"), 2);
+        assert_eq!(count(&results, ItemType::Comment, "zzcomment"), 1);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("名前の大文字小文字などだけが違うパートがあります"));
+        assert!(!warnings[0].contains("2 回目以降"), "{warnings:?}");
+        // 途中で壊れた rels でも、読めた分は使う
+        let (results, _) = run(&parts(&cut), &Default::default());
+        assert_eq!(count(&results, ItemType::Comment, "zzcomment"), 1);
+    }
+
+    #[test]
+    fn parts_of_a_skipped_hidden_slide_are_not_counted_as_read() {
+        let hidden = slide(false).replacen("<p:sld ", r#"<p:sld show="0" "#, 1);
+        let exclude = SearchCriteria {
+            exclude_hidden: true,
+            ..Default::default()
+        };
+        let (results, warnings) = run(&slides_sharing_parts(hidden), &exclude);
+        assert_eq!(
+            related(&results),
+            [
+                ("スライド2", "zzcomment"),
+                ("スライド2", "zzchart"),
+                ("スライド2", "zzdiagram"),
+            ]
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]

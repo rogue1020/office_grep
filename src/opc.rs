@@ -1,6 +1,7 @@
 //! OOXML のパートを、`_rels` の関係の種類（`Type`）と参照先（`Target`）から探す
 //! （`ARCHITECTURE.md` DP-PARSER-18）。
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use crate::zip_util::{
@@ -164,6 +165,8 @@ pub(crate) struct Package {
     /// [`fold`] した名前 → ZIP の中で最初のエントリ名
     folded: HashMap<String, String>,
     root: Rels,
+    /// [`Package::rels_of`] で読んだ rels のエントリ名
+    read_rels: RefCell<HashSet<String>>,
 }
 
 impl Package {
@@ -187,6 +190,7 @@ impl Package {
             exact,
             folded,
             root: Rels::default(),
+            read_rels: RefCell::default(),
         };
         let entry = package.entry_or(ROOT_RELS);
         if let Some(xml) = failures.read(zf, &entry) {
@@ -216,7 +220,11 @@ impl Package {
         self.find(path).unwrap_or(path).to_string()
     }
 
-    /// `part` の rels のパスと中身。rels が無ければ空
+    /// `part` の rels のパスと中身。rels が無ければ空。
+    ///
+    /// 名前の大文字小文字や `%XX` だけが違うパートは、同じ rels に当たる。パートの数だけ
+    /// 読み直さないよう、2 回目以降も空にする（S-22。そのようなパートがあることは
+    /// [`Package::new`] が通知する）。1 つのパートについて 2 回呼ばないこと
     pub(crate) fn rels_of(
         &self,
         zf: &mut zip::ZipArchive<std::fs::File>,
@@ -225,6 +233,9 @@ impl Package {
     ) -> (String, Rels) {
         let rels_path = make_rels_path(part);
         let entry = self.entry_or(&rels_path);
+        if !self.read_rels.borrow_mut().insert(entry.clone()) {
+            return (rels_path, Rels::default());
+        }
         let rels = match failures.read(zf, &entry) {
             Some(xml) => failures.absorb(&entry, parse_rels(&xml)),
             None => Rels::default(),
