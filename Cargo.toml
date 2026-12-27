@@ -42,12 +42,12 @@ unicode-normalization = "0.1"
 winreg      = "0.56"
 
 # --- GUI 層（office_grep_gui）---
-egui        = { version = "0.37", features = ["monochrome_emoji_fonts"] }
-eframe      = { version = "0.37", default-features = false, features = ["clipboard", "default_fonts", "glow", "persistence"] }
-egui_extras = "0.37"
+egui        = { version = "0.38", features = ["monochrome_emoji_fonts"] }
+eframe      = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "persistence"] }
+egui_extras = "0.38"
 egui-notify = "0.24"
 egui_inbox  = "0.14"
-egui_table  = "0.11"
+egui_table  = "0.12"
 rfd         = "0.18"
 # rfd と同じ系列に揃える。ここの feature は両クレートで使う分だけにし、残りは各メンバーで足す
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
@@ -57,7 +57,7 @@ tempfile      = "3"
 flate2        = "1"
 # 既定 feature の fork / timeout（rusty-fork）は使わないので外す
 proptest      = { version = "1", default-features = false, features = ["std"] }
-egui_kittest  = "0.37"
+egui_kittest  = "0.38"
 
 # ---------------------------------------------------------------------------
 # パーサー層（ワークスペースルートのパッケージ）
