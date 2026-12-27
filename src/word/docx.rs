@@ -1,19 +1,19 @@
 use quick_xml::events::{BytesEnd, BytesStart};
 use regex::Regex;
+use std::collections::HashSet;
 use std::path::Path;
 use zip::ZipArchive;
 
 use crate::criteria::SearchCriteria;
 use crate::matcher::{MATCH_CONTEXT_CHARS, highlight_match};
+use crate::opc::{Package, kind};
 use crate::result::{ItemType, MatchResult};
 use crate::xml_util::{
     RunFilter, TextBuffer, Truncated, WmlRunState, XmlParseHandler, collect_shape_attr_values,
     collect_tag_texts, extract_chart_texts, extract_diagram_texts, finish, map_partial,
     run_xml_loop,
 };
-use crate::zip_util::{
-    PartFailures, make_rels_path, normalize_zip_path, parse_rels, read_doc_props, zip_names,
-};
+use crate::zip_util::{PartFailures, read_package_doc_props};
 
 // 状態遷移:
 // <w:tbl>        → 段落の状態を退避し、in_table をインクリメント（ネスト対応）。0を超える間は
@@ -495,8 +495,8 @@ pub fn search_docx_file_with_warnings(
         std::fs::File::open(file_path).map_err(|e| format!("ファイルを開けませんでした: {}", e))?;
     let mut zf = ZipArchive::new(file).map_err(|e| format!("ZIP展開失敗: {}", e))?;
 
-    let names = zip_names(&zf);
-    let names_set: std::collections::HashSet<String> = names.into_iter().collect();
+    // パートの索引と `_rels/.rels`
+    let package = Package::new(&mut zf, &mut failures);
 
     let filter = RunFilter {
         skip_strikethrough: criteria.skip_strikethrough,
@@ -525,23 +525,24 @@ pub fn search_docx_file_with_warnings(
     };
 
     // --- ドキュメントプロパティ ---
-    for (field, value) in read_doc_props(&mut zf, &mut failures) {
+    for (field, value) in read_package_doc_props(&package, &mut zf, &mut failures) {
         add("ドキュメントプロパティ", &field, ItemType::Property, &value);
     }
 
     // --- 本文 ---
+    let body = package.main_part("word/", "word/document.xml", &mut failures);
     // `PartFailures::read` は不在を記録しない。本文が無いまま黙って 0 件にならないよう、
     // ここで警告にする（読み取りの失敗は `read` が記録するので二重にしない）。
     // ヘッダー・コメントなど他のパートの検索は続ける（DP-PARSER-16）。
-    if !names_set.contains("word/document.xml") {
+    if package.find(&body).is_none() {
         failures.record(
             "word/document.xml",
             "本文のパート（word/document.xml）がありません".to_string(),
         );
     }
-    if let Some(doc_xml) = failures.read(&mut zf, "word/document.xml") {
+    if let Some(doc_xml) = failures.read(&mut zf, &body) {
         for (i, para) in failures
-            .absorb("word/document.xml", extract_paragraphs(&doc_xml, filter))
+            .absorb(&body, extract_paragraphs(&doc_xml, filter))
             .into_iter()
             .enumerate()
         {
@@ -553,7 +554,7 @@ pub fn search_docx_file_with_warnings(
             );
         }
         for (t_idx, r_idx, c_idx, text) in
-            failures.absorb("word/document.xml", extract_table_cells(&doc_xml, filter))
+            failures.absorb(&body, extract_table_cells(&doc_xml, filter))
         {
             add(
                 "本文",
@@ -562,26 +563,26 @@ pub fn search_docx_file_with_warnings(
                 &text,
             );
         }
-        for text in failures.absorb("word/document.xml", extract_textboxes(&doc_xml, filter)) {
+        for text in failures.absorb(&body, extract_textboxes(&doc_xml, filter)) {
             add("本文", "テキストボックス", ItemType::TextBox, &text);
         }
-        for text in failures.absorb("word/document.xml", extract_field_code_texts(&doc_xml)) {
+        for text in failures.absorb(&body, extract_field_code_texts(&doc_xml)) {
             add("本文", "フィールドコード", ItemType::FieldCode, &text);
         }
         for descr in failures.absorb(
-            "word/document.xml",
+            &body,
             collect_shape_attr_values(&doc_xml, &["docPr"], "descr", criteria.exclude_hidden),
         ) {
             add("本文", "図形(代替テキスト)", ItemType::AltText, &descr);
         }
         for name in failures.absorb(
-            "word/document.xml",
+            &body,
             collect_shape_attr_values(&doc_xml, &["docPr"], "name", criteria.exclude_hidden),
         ) {
             add("本文", "図形", ItemType::ShapeName, &name);
         }
         for (i, text) in failures
-            .absorb("word/document.xml", extract_tracked_deletions(&doc_xml))
+            .absorb(&body, extract_tracked_deletions(&doc_xml))
             .into_iter()
             .enumerate()
         {
@@ -594,54 +595,134 @@ pub fn search_docx_file_with_warnings(
         }
     }
 
-    // --- グラフ（word/document.xml の rels から辿る）---
-    let doc_rels_path = make_rels_path("word/document.xml");
-    if let Some(rels_xml) = failures.read(&mut zf, &doc_rels_path) {
-        let rels = failures.absorb(&doc_rels_path, parse_rels(&rels_xml));
-        for target in rels.values() {
-            let target_lower = target.to_lowercase();
-            // Target は部分一致で見るので、`flowchart.png` のような画像を拡張子で除く
-            if target_lower.ends_with(".xml") && target_lower.contains("chart") {
-                let chart_path = normalize_zip_path(&doc_rels_path, target);
-                // S-5: 期待ディレクトリ外へのパスは拒否
-                if !chart_path.starts_with("word/") {
-                    continue;
-                }
-                if let Some(chart_xml) = failures.read(&mut zf, &chart_path) {
-                    for text in failures.absorb(&chart_path, extract_chart_texts(&chart_xml)) {
-                        add("本文", "グラフ", ItemType::Chart, &text);
-                    }
-                }
+    // --- グラフと SmartArt（本体の rels から辿る）---
+    let (rels_path, rels) = package.rels_of(&mut zf, &body, &mut failures);
+    let mut seen: HashSet<(&str, String)> = HashSet::new();
+    // 本体と、種類で見つけたパート。固定の名前の収集では除く
+    let mut claimed: HashSet<String> = HashSet::from([body.clone()]);
+    for rel in rels.iter() {
+        let target_lower = rel.target.to_lowercase();
+        // ここで扱う種類の参照は、名前が一致しても別の役割では読まない
+        let typed_here = [
+            kind::CHART,
+            kind::CHART_EX,
+            kind::DIAGRAM_DATA,
+            kind::HEADER,
+            kind::FOOTER,
+            kind::COMMENTS,
+            kind::FOOTNOTES,
+            kind::ENDNOTES,
+            kind::GLOSSARY,
+        ]
+        .iter()
+        .any(|k| rel.is(k));
+        let mut pick = |role: &'static str, typed: bool, by_name: bool| {
+            package
+                .pick(
+                    &rels_path,
+                    rel,
+                    Some("word/"),
+                    typed,
+                    by_name,
+                    role,
+                    &mut failures,
+                )
+                .filter(|entry| seen.insert((role, entry.clone())))
+        };
+        // Target は部分一致で見るので、`flowchart.png` のような画像を拡張子で除く
+        let chart = pick(
+            "グラフ",
+            rel.is(kind::CHART) || rel.is(kind::CHART_EX),
+            !typed_here && target_lower.ends_with(".xml") && target_lower.contains("chart"),
+        );
+        let diagram = pick(
+            "図表",
+            rel.is(kind::DIAGRAM_DATA),
+            !typed_here && target_lower.contains("diagrams/data"),
+        );
+        if typed_here {
+            claimed.extend(chart.iter().chain(&diagram).cloned());
+        }
+        if let Some(chart_path) = chart
+            && let Some(chart_xml) = failures.read(&mut zf, &chart_path)
+        {
+            for text in failures.absorb(&chart_path, extract_chart_texts(&chart_xml)) {
+                add("本文", "グラフ", ItemType::Chart, &text);
             }
-            if target_lower.contains("diagrams/data") {
-                let diagram_path = normalize_zip_path(&doc_rels_path, target);
-                // S-5: 期待ディレクトリ外へのパスは拒否
-                if !diagram_path.starts_with("word/") {
-                    continue;
-                }
-                if let Some(diagram_xml) = failures.read(&mut zf, &diagram_path) {
-                    for text in failures.absorb(&diagram_path, extract_diagram_texts(&diagram_xml))
-                    {
-                        add("本文", "図表", ItemType::Diagram, &text);
-                    }
-                }
+        }
+        if let Some(diagram_path) = diagram
+            && let Some(diagram_xml) = failures.read(&mut zf, &diagram_path)
+        {
+            for text in failures.absorb(&diagram_path, extract_diagram_texts(&diagram_xml)) {
+                add("本文", "図表", ItemType::Diagram, &text);
             }
         }
     }
 
     // --- ヘッダー/フッター ---
-    let hf_entries: Vec<(String, String)> = names_set
+    // 種類で見つけたものを rels の順に、固定の名前で残ったものを名前順に並べる
+    let mut hf_entries: Vec<(&str, String)> = Vec::new();
+    let mut seen_hf = HashSet::new();
+    for rel in rels.iter() {
+        let label = if rel.is(kind::HEADER) {
+            "ヘッダー"
+        } else if rel.is(kind::FOOTER) {
+            "フッター"
+        } else {
+            continue;
+        };
+        if let Some(entry) = package.pick(
+            &rels_path,
+            rel,
+            Some("word/"),
+            true,
+            false,
+            label,
+            &mut failures,
+        ) && seen_hf.insert((label, entry.clone()))
+        {
+            hf_entries.push((label, entry));
+        }
+    }
+    let mut typed =
+        |kind, role| package.typed(&rels_path, &rels, kind, Some("word/"), role, &mut failures);
+    let mut comments = typed(kind::COMMENTS, "コメント");
+    let mut footnotes = typed(kind::FOOTNOTES, "脚注");
+    let mut endnotes = typed(kind::ENDNOTES, "文末脚注");
+    let mut glossaries = typed(kind::GLOSSARY, "文書パーツ");
+    claimed.extend(hf_entries.iter().map(|(_, entry)| entry.clone()));
+    for list in [&comments, &footnotes, &endnotes, &glossaries] {
+        claimed.extend(list.iter().cloned());
+    }
+    for (list, fixed) in [
+        (&mut comments, "word/comments.xml"),
+        (&mut footnotes, "word/footnotes.xml"),
+        (&mut endnotes, "word/endnotes.xml"),
+        (&mut glossaries, "word/glossary/document.xml"),
+    ] {
+        if let Some(entry) = package.find(fixed)
+            && !claimed.contains(entry)
+        {
+            list.push(entry.to_string());
+        }
+    }
+
+    let mut named: Vec<(&str, &String)> = package
+        .names()
         .iter()
+        .filter(|name| name.ends_with(".xml") && !claimed.contains(*name))
         .filter_map(|name| {
-            if name.starts_with("word/header") && name.ends_with(".xml") {
-                Some(("ヘッダー".to_string(), name.clone()))
-            } else if name.starts_with("word/footer") && name.ends_with(".xml") {
-                Some(("フッター".to_string(), name.clone()))
+            if name.starts_with("word/header") {
+                Some(("ヘッダー", name))
+            } else if name.starts_with("word/footer") {
+                Some(("フッター", name))
             } else {
                 None
             }
         })
         .collect();
+    named.sort_by(|a, b| a.1.cmp(b.1));
+    hf_entries.extend(named.into_iter().map(|(label, name)| (label, name.clone())));
 
     for (label, entry_name) in hf_entries {
         if let Some(xml) = failures.read(&mut zf, &entry_name) {
@@ -651,7 +732,7 @@ pub fn search_docx_file_with_warnings(
                 .enumerate()
             {
                 add(
-                    &label,
+                    label,
                     &format!("段落{}", i + 1),
                     ItemType::HeaderFooter,
                     &para,
@@ -661,7 +742,7 @@ pub fn search_docx_file_with_warnings(
                 failures.absorb(&entry_name, extract_table_cells(&xml, filter))
             {
                 add(
-                    &label,
+                    label,
                     &format!("表{}[行{}列{}]", t_idx + 1, r_idx + 1, c_idx + 1),
                     ItemType::TableCell,
                     &text,
@@ -671,98 +752,51 @@ pub fn search_docx_file_with_warnings(
     }
 
     // --- コメント ---
-    if names_set.contains("word/comments.xml")
-        && let Some(cmt_xml) = failures.read(&mut zf, "word/comments.xml")
-    {
-        for (i, text) in failures
-            .absorb("word/comments.xml", extract_comments(&cmt_xml))
-            .into_iter()
-            .enumerate()
-        {
-            add("コメント", &(i + 1).to_string(), ItemType::Comment, &text);
+    for entry in comments {
+        if let Some(cmt_xml) = failures.read(&mut zf, &entry) {
+            for (i, text) in failures
+                .absorb(&entry, extract_comments(&cmt_xml))
+                .into_iter()
+                .enumerate()
+            {
+                add("コメント", &(i + 1).to_string(), ItemType::Comment, &text);
+            }
         }
     }
 
-    // --- 脚注 ---
-    if names_set.contains("word/footnotes.xml")
-        && let Some(fn_xml) = failures.read(&mut zf, "word/footnotes.xml")
-    {
-        for (i, para) in failures
-            .absorb("word/footnotes.xml", extract_paragraphs(&fn_xml, filter))
-            .into_iter()
-            .enumerate()
-        {
-            add("脚注", &format!("段落{}", i + 1), ItemType::Footnote, &para);
-        }
-        for (t_idx, r_idx, c_idx, text) in
-            failures.absorb("word/footnotes.xml", extract_table_cells(&fn_xml, filter))
-        {
-            add(
-                "脚注",
-                &format!("表{}[行{}列{}]", t_idx + 1, r_idx + 1, c_idx + 1),
-                ItemType::TableCell,
-                &text,
-            );
-        }
-    }
-
-    // --- 文末脚注 ---
-    if names_set.contains("word/endnotes.xml")
-        && let Some(en_xml) = failures.read(&mut zf, "word/endnotes.xml")
-    {
-        for (i, para) in failures
-            .absorb("word/endnotes.xml", extract_paragraphs(&en_xml, filter))
-            .into_iter()
-            .enumerate()
-        {
-            add(
-                "文末脚注",
-                &format!("段落{}", i + 1),
-                ItemType::Endnote,
-                &para,
-            );
-        }
-        for (t_idx, r_idx, c_idx, text) in
-            failures.absorb("word/endnotes.xml", extract_table_cells(&en_xml, filter))
-        {
-            add(
-                "文末脚注",
-                &format!("表{}[行{}列{}]", t_idx + 1, r_idx + 1, c_idx + 1),
-                ItemType::TableCell,
-                &text,
-            );
-        }
-    }
-
-    // --- グロッサリー（文書パーツ）---
-    if names_set.contains("word/glossary/document.xml")
-        && let Some(gl_xml) = failures.read(&mut zf, "word/glossary/document.xml")
-    {
-        for (i, para) in failures
-            .absorb(
-                "word/glossary/document.xml",
-                extract_paragraphs(&gl_xml, filter),
-            )
-            .into_iter()
-            .enumerate()
-        {
-            add(
-                "文書パーツ",
-                &format!("段落{}", i + 1),
-                ItemType::BuildingBlock,
-                &para,
-            );
-        }
-        for (t_idx, r_idx, c_idx, text) in failures.absorb(
-            "word/glossary/document.xml",
-            extract_table_cells(&gl_xml, filter),
-        ) {
-            add(
-                "文書パーツ",
-                &format!("表{}[行{}列{}]", t_idx + 1, r_idx + 1, c_idx + 1),
-                ItemType::BuildingBlock,
-                &text,
-            );
+    // --- 脚注・文末脚注・グロッサリー（文書パーツ）---
+    // (表示名, 段落の種類, 表のセルの種類, パート)
+    for (section, para_type, cell_type, entries) in [
+        ("脚注", ItemType::Footnote, ItemType::TableCell, footnotes),
+        ("文末脚注", ItemType::Endnote, ItemType::TableCell, endnotes),
+        (
+            "文書パーツ",
+            ItemType::BuildingBlock,
+            ItemType::BuildingBlock,
+            glossaries,
+        ),
+    ] {
+        for entry in entries {
+            let Some(xml) = failures.read(&mut zf, &entry) else {
+                continue;
+            };
+            for (i, para) in failures
+                .absorb(&entry, extract_paragraphs(&xml, filter))
+                .into_iter()
+                .enumerate()
+            {
+                add(section, &format!("段落{}", i + 1), para_type.clone(), &para);
+            }
+            for (t_idx, r_idx, c_idx, text) in
+                failures.absorb(&entry, extract_table_cells(&xml, filter))
+            {
+                add(
+                    section,
+                    &format!("表{}[行{}列{}]", t_idx + 1, r_idx + 1, c_idx + 1),
+                    cell_type.clone(),
+                    &text,
+                );
+            }
         }
     }
 

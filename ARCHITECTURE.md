@@ -133,6 +133,7 @@ main.rs
        │         ├─ matcher.rs [build_pattern(), highlight()]
        │         ├─ result.rs [MatchResult, save_targets(), existing_conflicts(), reject_link_targets(), save_results()]
        │         ├─ zip_util.rs [PartFailures, read_zip_entry_result(), zip_names(), read_doc_props(), parse_rels(), make_rels_path(), normalize_zip_path()]
+       │         ├─ opc.rs [Package, kind]（rels の種類からパートを探す。DP-PARSER-18）← xlsx.rs・docx.rs・pptx.rs・zip_util.rs が使う
        │         ├─ xml_ns.rs [FilteringReader]                 ← xml_util.rs・xlsx_xml.rs・pptx.rs が XML を読むのに使う（DP-XML-14）
        │         ├─ xml_util.rs [wml_is_on, dml_is_strike, RunFilter, WmlRunState, DmlRunState, make_xml_reader, TextBuffer, XmlParseHandler, Truncated, XmlTruncated, run_xml_loop, run_xml_loop_with, collect_tag_texts, extract_chart_texts, extract_diagram_texts]
        │         ├─ parser_registry.rs [FileSearcher trait, all_parsers(), dispatch_with_warnings(), dispatch()]
@@ -219,7 +220,7 @@ egui_inbox / egui_table / rfd で、それ以外はすべてパーサー層。`w
 - **xlsx 取り消し線判定**: `xl/styles.xml` の `<cellXfs>` → `fontId` → `<fonts>` の連鎖参照（ECMA-376 §18.8.10 / §18.8.23）
 - **xlsx 共有文字列**: セルの `t="s"` 属性時に `<v>` の値を共有文字列インデックスとして解決（ECMA-376 §18.3.1.96）
 - **docx ランテキスト**: `<w:r>` 内の `<w:rPr>/<w:strike>` によるテキスト単位の取り消し線判定（ECMA-376 §17.3.2.37）
-- **pptx スライド順**: `ppt/slides/slideN.xml` のファイル名の数値部分でソート。発表者ノート（`notesSlideM.xml`）はパート番号 `M` がスライド番号と一致しないため、対応スライドを rels 経由で逆引きする（詳細: 本ドキュメント「PPTX（pptx.rs）」）（ECMA-376 §19.2.1.33 / §19.2.1.34）
+- **pptx スライド順**: `ppt/presentation.xml` の `p:sldIdLst` の順（DP-PARSER-18）。発表者ノート（`notesSlideM.xml`）はパート番号 `M` がスライド番号と一致しないため、対応スライドを rels から決める（ECMA-376 §19.2.1.33 / §19.2.1.34）
 - **ODF 脚注インライン**: `<text:note>` が `<text:p>` 内インライン要素として出現するため、外側段落のコンテキストを退避・復元（ODF 1.3 Part 3 §6.3.2）
 
 ---
@@ -358,16 +359,20 @@ searcher.rs::search_file()
 
 ### XLSX（xlsx.rs + xlsx_xml.rs）
 
+以下のパート名は Excel が書く通常の名前で、実際のパートは `_rels` の種類から探す（DP-PARSER-18）。
+
 ```
 search_xlsx(path)
   → zip::ZipArchive を開く（各パートは zip_util 経由で読む。パーサー側での
     by_name / by_index の直読みは無く、src/ で呼ぶのは zip_util.rs 自身だけ。
     S-2 / DP-PARSER-11）
     ※ 読めなかったパートは PartFailures が記録して警告にし、残りの検索を続ける。
-      xl/sharedStrings.xml・xl/styles.xml・xl/workbook.xml・xl/_rels/workbook.xml.rels だけは
+      共有文字列・スタイル・本体・本体の rels だけは
       read_zip_entry_result を使い、失敗（Err）でファイル全体を中断する。これらが
-      欠けると結果全体を信用できないため（DP-PARSER-16）。sharedStrings の不在
+      欠けると結果全体を信用できないため（DP-PARSER-16）。共有文字列の不在
       （Ok(None)）は「文字列セルなし xlsx」で正常なので空で続行する
+  → opc::Package::new()（ZIP のエントリ名の索引と _rels/.rels）
+  → 本体（officeDocument。通常 xl/workbook.xml）とその rels
   → xl/workbook.xml → シート名リスト取得
       [include_formulas=true のとき] <definedNames> → parse_defined_names() → ItemType::NamedRange
           （sheet_or_section: ローカル名ならその参照先シート名、ブック全体スコープなら "(ブック全体)"、location: 参照範囲文字列）
@@ -380,12 +385,13 @@ search_xlsx(path)
         → date_text::first_match() → MatchResult
         （inlineStr `<is>` 配下のふりがな `<rPh>` は sharedStrings と同様に除外）
       ハイパーリンク除外
-      コメント xl/comments/commentN.xml
+      コメント xl/commentsN.xml
       図形テキスト xl/drawings/drawingN.xml
         図形の代替テキスト（<xdr:cNvPr descr="...">）→ collect_shape_attr_values() → ItemType::AltText（location: "図形(代替テキスト)"）
         図形名（<xdr:cNvPr name="...">）→ collect_shape_attr_values() → ItemType::ShapeName（location: "図形"）
-      シート rels の Target に "tables/table" を含む → xl/tables/tableN.xml → parse_table_name() → ItemType::TableName（location: "(テーブル名)"）
-      シート rels の Target に "slicers/slicer" を含む → xl/slicers/slicerN.xml → parse_slicer_names() → ItemType::Slicer（location: "(スライサー名)"）
+      シート rels の種類が table（または Target に "tables/table"）→ parse_table_name() → ItemType::TableName（location: "(テーブル名)"）
+      シート rels の種類が slicer（または Target に "slicers/slicer"）→ parse_slicer_names() → ItemType::Slicer（location: "(スライサー名)"）
+      図形の rels の種類が chart・chartEx（または Target に "chart"）→ extract_chart_texts() → ItemType::Chart（location: "グラフ"）
       [include_formulas=true のとき]
         セル数式 <f> → parse_cell_formulas() → ItemType::Formula
         条件付き書式 <conditionalFormatting> → parse_conditional_formats() → ItemType::ConditionalFormat
@@ -403,11 +409,12 @@ search_xlsx(path)
 
 ```
 search_docx(path)
-  → word/document.xml → 本文段落・表セル
+  → 本体（officeDocument。通常 word/document.xml）→ 本文段落・表セル
       図形の代替テキスト（<wp:docPr descr="...">）→ collect_shape_attr_values() → ItemType::AltText（location: "図形(代替テキスト)"）
       図形名（<wp:docPr name="...">）→ collect_shape_attr_values() → ItemType::ShapeName（location: "図形"）
       ※ docx は `docPr`（外側のDrawing要素）のみ対象。内側の `pic:cNvPr` は対象外（同一図形で descr/name が重複しうるため二重ヒット回避。xlsx/pptx は逆に `cNvPr` のみが descr/name を持つため対称的に正しい）
-  → word/header*.xml, footer*.xml → H&F
+  ※ 以下のパート名は通常の名前。本体の rels の種類から探し、固定の名前のものも検索する（DP-PARSER-18）
+  → word/header*.xml, footer*.xml → H&F（rels の順、残りは名前順。表示の「ヘッダー」「フッター」は、種類で見つけたものは種類で決める）
   → word/comments.xml → コメント
   → word/footnotes.xml → 脚注（表セルも extract_table_cells() で ItemType::TableCell として配線）
   → word/endnotes.xml → 文末脚注（同上）
@@ -421,9 +428,9 @@ search_docx(path)
       ※ RunFilter（隠し文字/取り消し線スキップ）は適用されない。extract_tracked_deletions と同じ既存パターン
       ※ Word の編集履歴により複数 run に分割された instrText（例: URL が run 途中で分割）は、
         各 run を独立に解析するため閉じ引用符が同一 run 内に無いと抽出漏れになる（既知の制限。クラッシュはしない）
-  → word/document.xml.rels（word/_rels/document.xml.rels）を解決し、rels の Target を走査:
-      Target に "chart" を含む → word/charts/chartN.xml → extract_chart_texts() → ItemType::Chart（location: "グラフ"）
-      Target に "diagrams/data" を含む → word/diagrams/dataN.xml → extract_diagram_texts() → ItemType::Diagram（location: "図表"、SmartArt）
+  → 本体の rels（通常 word/_rels/document.xml.rels）を走査:
+      種類が chart・chartEx（または Target に "chart"）→ word/charts/chartN.xml → extract_chart_texts() → ItemType::Chart（location: "グラフ"）
+      種類が diagramData（または Target に "diagrams/data"）→ word/diagrams/dataN.xml → extract_diagram_texts() → ItemType::Diagram（location: "図表"、SmartArt）
       ※ S-5: normalize_zip_path() 後のパスが "word/" 始まりでない場合は拒否（docs/SECURITY.md 参照）
       ※ グラフの rels 構造（document.xml.rels に直接 chart 関係）は合成フィクスチャでのみ検証済み。実際に Word で作成したグラフ入り docx での確認は未実施（SmartArt は tests/integration/gif_realworld.rs の gif_smoke_pptx_smartart_is_searchable / gif_smoke_docx_smartart_is_searchable で実ファイル確認済み）
   → docProps/{core,custom,app}.xml → read_doc_props()
@@ -449,36 +456,36 @@ search_docx(path)
 
 ### PPTX（pptx.rs）
 
+以下のパート名は通常の名前で、実際のパートは `_rels` の種類から探す（DP-PARSER-18）。
+
 ```
 search_pptx(path)
-  → ppt/presentation.xml → <p:sectionLst>/<p:section> の name 属性 → collect_attr_values() → ItemType::SectionName（sheet_or_section: "プレゼンテーション", location: "セクション名"）
-  → ppt/slides/slideN.xml → スライド本文（ファイル名の番号順ソート）
+  → 本体（officeDocument。通常 ppt/presentation.xml）
+      → <p:sectionLst>/<p:section> の name 属性 → collect_attr_values() → ItemType::SectionName（sheet_or_section: "プレゼンテーション", location: "セクション名"）
+      → <p:sldIdLst> の <p:sldId r:id> → extract_slide_ids() → スライドの順番と番号
+  → ppt/slides/slideN.xml → スライド本文（番号順。番号の決め方は DP-PARSER-18）
       exclude_hidden=true のとき <p:sld show="0"|"false"> のスライドを除外（is_slide_hidden()）
-      除外したスライド番号を hidden_slides に記録
+      除外したスライドをエントリ名で hidden_entries に記録
       図形の代替テキスト（<p:cNvPr descr="...">）→ collect_shape_attr_values() → ItemType::AltText（location: "図形(代替テキスト)"）
       図形名（<p:cNvPr name="...">）→ collect_shape_attr_values() → ItemType::ShapeName（location: "図形"）
-      → 各スライドの rels（ppt/slides/_rels/slideN.xml.rels）の Target を走査（既存のグラフ配線を拡張）:
-          Target に "chart" を含む → extract_chart_texts() → ItemType::Chart（location: "グラフ"）
-          Target に "diagrams/data" を含む → extract_diagram_texts() → ItemType::Diagram（location: "図表"、SmartArt）
-          Target に "comment" を含む → extract_pptx_comment_texts() → ItemType::Comment（location: "コメント"）
+      → 各スライドの rels を走査（非表示のスライドは notesSlide と slideLayout だけ）:
+          種類が chart・chartEx（または Target に "chart"）→ extract_chart_texts() → ItemType::Chart（location: "グラフ"）
+          種類が diagramData（または Target に "diagrams/data"）→ extract_diagram_texts() → ItemType::Diagram（location: "図表"、SmartArt）
+          種類が comments（レガシーと 2018/10。または Target に "comment"）→ extract_pptx_comment_texts() → ItemType::Comment（location: "コメント"）
               レガシー形式（ppt/comments/commentN.xml、`<p:text>`）・モダン/365スレッド形式
               （ppt/commentThreads/commentN.xml、`<txBody>` 内 `<a:t>`、返信 `<p188:replyLst>` を含む）の
-              両方に対応。両形式ともタグ名 "text"/"t" を無条件に両方試す実装のため、rels Target の
-              部分一致（"comment"）だけで形式を判別しておらず、relationship Type URI も参照していない
-              （2形式のどちらであっても同一関数が両対応する設計）
-              ※ パート名（ppt/comments/, ppt/commentThreads/）は MS-PPTX 仕様に基づく実装であり、
-                実際に Office で作成したコメント付き pptx での検証は未実施（詳細: docs/KNOWN_LIMITATIONS.md）
+              両方に対応。両形式ともタグ名 "text"/"t" を無条件に両方試すので、形式は判別しない
+              ※ 実際に Office で作成したコメント付き pptx での検証は未実施（詳細: docs/KNOWN_LIMITATIONS.md）
           ※ S-5: normalize_zip_path() 後のパスが "ppt/" 始まりでない場合は拒否（docs/SECURITY.md 参照）
   → ppt/notesSlides/notesSlideN.xml → 発表者ノート
       notesSlideN.xml の N は「N番目に作成されたノートパート」の番号でありスライド番号ではない
-      （OOXML ではパート名は不透明）。対応スライドは notesSlideN.xml.rels の
-      slides/slide への Target を逆引きして解決する（rels 欠損時のみファイル名の N にフォールバック）。
-      結果の順序はノートパートの番号順であり、対応スライドの番号順とは限らない。
-      hidden_slides に含まれる（＝対応スライドが非表示の）ノートも除外する
+      （OOXML ではパート名は不透明）。対応スライドの決め方と非表示の扱いは DP-PARSER-18。
+      結果は対応するスライドの番号順
   → ppt/slideLayouts/slideLayoutN.xml → スライドレイアウト
   → ppt/slideMasters/slideMasterN.xml → スライドマスター
   → ppt/notesMasters/notesMasterN.xml → ノートマスター
   → ppt/handoutMasters/handoutMasterN.xml → 配布資料マスター
+      ※ マスターは本体の rels、レイアウトはスライドマスターとスライドの rels から探し、固定の名前のものも検索する
   → docProps/{core,custom,app}.xml → read_doc_props()
       → タイトル/サブジェクト/作成者/キーワード/説明・カスタムプロパティ（ユーザー定義）・会社名/管理者
       ※ 実装では本文より先に処理する。3パートの連結順は DP-PARSER-10
@@ -555,15 +562,16 @@ PartFailures::read(archive, name) -> Option<String>   ← 上を呼び、失敗�
     （DP-PARSER-16）
 
 normalize_zip_path(rels_path, target) -> String   ← ZIP 内パス文字列を正規化する
+  → `_rels/.rels` の Target は ZIP のルートを基準にする
   → ".." は components が空でないときだけ pop する (S-1)
   → 結果が ZIP ルートより上に出ることはない
 ```
 
 `normalize_zip_path()` が扱うのは **ZIP アーカイブ内のパス文字列**であって、
 ファイルシステムのパスではない。**パート読み出しに使う**呼び出し元（xlsx / docx / pptx
-の rels 解決）は、正規化した結果をさらに期待ディレクトリ配下かどうかで弾く（S-5）。
-例外は `pptx.rs` のスライド番号抽出で、正規化結果を ZIP 読み出しに渡さない
-（`slide_number()` に渡すだけ）ためガードを持たない。
+の rels 解決。`opc::Package::locate()`）は、正規化した結果をさらに期待ディレクトリ配下かどうかで弾く（S-5）。
+例外は 2 つある。文書のプロパティはフォルダを問わない（DP-PARSER-18）。`pptx.rs` の
+ノートの rels の部分一致は、参照先を「どのスライドか」の判定にだけ使い、読み出さないためガードを持たない。
 
 **シンボリックリンクの検査は無い（設計上の帰結であって漏れではない）。** ZIP エントリを
 ファイルシステムへ展開する処理が存在しないため、リンクを辿る経路自体が無い
@@ -1137,10 +1145,10 @@ UI 再設計（2026-10）で、詳細設定をインラインで開閉する仕�
 
 #### DP-PARSER-10: **OOXML のドキュメントプロパティ読み出しは `zip_util::read_doc_props()` に集約**
 
-**結論**: `docProps/core.xml` / `custom.xml` / `app.xml` の読み出しは `read_doc_props()` 1本に集約し、xlsx / docx / pptx は「返ってきた (フィールド名, 値) を検索するだけ」にする。
+**結論**: core / custom / app のプロパティの読み出しは `read_doc_props()`（パーサーは作成済みの索引を渡す `read_package_doc_props()`）に集約し、xlsx / docx / pptx は「返ってきた (フィールド名, 値) を検索するだけ」にする。
 **壊れ方**: 3パーサーが同じ 3 パートを個別に `read_zip_entry` + `parse_*_props` していたため、対象プロパティを1つ増やす修正が3ファイル同時修正になり、片方だけ直す取りこぼしが起きやすかった。
 
-`read_doc_props()` は `MatchResult` を作らず `(フィールド名, 値)` の `Vec` を返す。マッチング側（`highlight_match` / `ItemType`）を持ち込まないのは、`zip_util.rs` が `matcher.rs` / `result.rs` に依存すると上の依存グラフに無い辺が増えるため。3パートはいずれも省略可能で、存在するものだけを **core → custom → app の順**に連結する（並び順を固定しないと検索結果の行順がファイルごとにぶれる）。`core.xml` と `app.xml` は「決まった要素のテキストをそのまま拾う」点が同一なので、タグ名→表示ラベルの対応表を受け取る `parse_labeled_props()` を共有する。`custom.xml` は `name` 属性がキーになる別構造のため `parse_custom_props()` が独立した実装を持つ。
+`read_doc_props()` は `MatchResult` を作らず `(フィールド名, 値)` の `Vec` を返す。マッチング側（`highlight_match` / `ItemType`）を持ち込まないのは、`zip_util.rs` が `matcher.rs` / `result.rs` に依存すると上の依存グラフに無い辺が増えるため。3パートはいずれも省略可能で、パートは `_rels/.rels` の種類で探し、無ければ `docProps/` の固定の名前を読む（DP-PARSER-18）。存在するものだけを **core → custom → app の順**に連結する（並び順を固定しないと検索結果の行順がファイルごとにぶれる）。`core.xml` と `app.xml` は「決まった要素のテキストをそのまま拾う」点が同一なので、タグ名→表示ラベルの対応表を受け取る `parse_labeled_props()` を共有する。`custom.xml` は `name` 属性がキーになる別構造のため `parse_custom_props()` が独立した実装を持つ。
 
 #### DP-PARSER-11: **ZIP エントリの読み出しは `zip_util` に集約し、「不在」と「読み取り失敗」は `read_zip_entry_result()` で区別する**
 
@@ -1182,16 +1190,16 @@ ods は `<text:p>` の表示文字列を読むため、この項目の対象外�
 
 #### DP-PARSER-16: **読めなかったパートは警告としてスキップ一覧に載せ、読めた部分の検索は続ける**（`zip_util.rs::PartFailures`）
 
-**結論**: OOXML / ODF のパートは `PartFailures::read()` で読む。読み取りに失敗したパート（S-2 の上限超過、不正な UTF-8 など）は記録し、そのパートだけを飛ばして検索を続け、最後に `into_warnings()` で警告にする。警告はファイルにつき 1 件で、同じパートは 1 回だけ、先頭 5 パートと残りの件数を示す。経路は DP-PDF-4 の警告と同じで、ヒットの有無にかかわらず出る。XML が途中で壊れていたパートも、同じ経路で通知する（DP-XML-9）。
-**例外**: 失敗するとファイル全体の結果を信用できないパートは `read_zip_entry_result()` で読み、ファイル全体を `Err` にする。xlsx の `xl/sharedStrings.xml`・`xl/styles.xml`・`xl/workbook.xml`・`xl/_rels/workbook.xml.rels` と、ODF の `content.xml` が該当する。`xl/styles.xml` が欠けると全セルの日付と取り消し線の判定が効かず、通し番号での誤ヒット、日付での取りこぼし、除外したはずのセルのヒットが出る。ODF の `styles.xml` は用途で分かれる。`skip_strikethrough` のときは同じ理由で `Err`、それ以外は失うのが ODP のマスターの内容だけなので警告にする（odt / ods では内容を失わなくても警告が出る。壊れたファイルでだけ起きるので許容した。ここでの「警告」は、パートを読めなかったとき（S-2 の上限超過・不正な UTF-8）の話。XML が途中で切れていた場合の通知は DP-XML-9 で、odt / ods は `skip_strikethrough` でなければ `styles.xml` を解析しないので、切れていても通知しない）。
+**結論**: OOXML / ODF のパートは `PartFailures::read()` で読む。読み取りに失敗したパート（S-2 の上限超過、不正な UTF-8 など）は記録し、そのパートだけを飛ばして検索を続け、最後に `into_warnings()` で警告にする。警告はファイルにつき 1 件で、同じパートは 1 回だけ、先頭 5 パートと残りの件数を示す。保持する理由は 100 件までで、超えた分は保持しない（参照を大量に持つファイルで、理由の文字列が際限なく増えないようにするため）。超えた分は重複を除けないので「ほか 96 件以上」と表示する（保持した残りの 95 件に、確かな 1 件を足した数）。経路は DP-PDF-4 の警告と同じで、ヒットの有無にかかわらず出る。XML が途中で壊れていたパートも、同じ経路で通知する（DP-XML-9）。
+**例外**: 失敗するとファイル全体の結果を信用できないパートは `read_zip_entry_result()` で読み、ファイル全体を `Err` にする。xlsx の共有文字列・スタイル・本体（通常は `xl/sharedStrings.xml`・`xl/styles.xml`・`xl/workbook.xml`。探し方は DP-PARSER-18）と本体の rels、ODF の `content.xml` が該当する。`xl/styles.xml` が欠けると全セルの日付と取り消し線の判定が効かず、通し番号での誤ヒット、日付での取りこぼし、除外したはずのセルのヒットが出る。ODF の `styles.xml` は用途で分かれる。`skip_strikethrough` のときは同じ理由で `Err`、それ以外は失うのが ODP のマスターの内容だけなので警告にする（odt / ods では内容を失わなくても警告が出る。壊れたファイルでだけ起きるので許容した。ここでの「警告」は、パートを読めなかったとき（S-2 の上限超過・不正な UTF-8）の話。XML が途中で切れていた場合の通知は DP-XML-9 で、odt / ods は `skip_strikethrough` でなければ `styles.xml` を解析しないので、切れていても通知しない）。
 **壊れ方**: 以前は `read_zip_entry()` が失敗を `None` に潰し、シート・本文・スライドなどを通知なしで読み飛ばしていた。上限超のシートを含む xlsx は、ヒットする語があっても「ヒット 0 件・スキップ 0 件」で完了した（実測: 52MB のシート、ファイルは約 7MB、8ms。宣言サイズの検査で展開前に弾くので速い）。`xl/workbook.xml` と ODF の `content.xml` は通知されたが、上限超過でも理由が「見つかりません」になっていた。
 **トレードオフ**: ファイル全体を `Err` にすれば変更は小さいが、大きなシートが 1 枚あるだけで他のシートのヒットも失う。PDF の読めないページ（DP-PDF-4）と同じく、読めた部分の結果を残して理由を出す方を選んだ。そのため、結果とスキップ一覧の両方に同じファイルが出ることがある。
 **不在と失敗の区別**: `read_zip_entry_result_with_limit()` が `Ok(None)` にするのは `ZipError::FileNotFound` だけで、ローカルヘッダーの破損などは `Err` にする。`zip_names()` はエントリを開かず中央ディレクトリから列挙する。開いて列挙すると、壊れたエントリが読みに行く前に一覧から消えるため。
-**誤警告の防止**: rels の Target は部分一致で判定しているので、`flowchart.png` や `chart_logo.png` のような画像も読みに行き、以前は黙って `None` になっていた。警告を出すと正常なファイルが載るので、chart・drawing・comment の判定は `.xml` で終わる Target に絞った。`vmlDrawing*.vml` も読まなくなる（抽出するのは DrawingML の要素なので、検索結果は変わらない見込み。実ファイルでは未確認）。
-**シートへの参照**: シートのパスは `normalize_zip_path()` で解決する（S-1 / S-5 と同じ経路）。以前は `xl/` を前置していたので、絶対パスの Target（`/xl/worksheets/sheet1.xml`。openpyxl 3.1.5 が書く形式。`worksheet.py` の `_path`）が `xl/xl/worksheets/sheet1.xml` になり、全シートが無通知で検索されなかった。シートの中身に辿り着けない場合（r:id が rels に無い、Target が `xl/` の外、指すパートが ZIP に無い）は `PartFailures::record()` で通知する。シートは本体なので不在も通知する。外部コーパスの 13 ファイルでは警告は出なかった。
+**誤警告の防止**: rels の Target は部分一致で判定しているので、`flowchart.png` や `chart_logo.png` のような画像も読みに行き、以前は黙って `None` になっていた。警告を出すと正常なファイルが載るので、chart・drawing・comment の名前による判定は `.xml` で終わる Target に絞った（種類が一致する参照は拡張子を問わない）。`vmlDrawing*.vml` も読まなくなる（抽出するのは DrawingML の要素なので、検索結果は変わらない見込み。実ファイルでは未確認）。
+**シートへの参照**: シートのパスは `normalize_zip_path()` で正規化し、DP-PARSER-18 の方法でエントリを探す。以前は `xl/` を前置していたので、絶対パスの Target（`/xl/worksheets/sheet1.xml`。openpyxl 3.1.5 が書く形式。`worksheet.py` の `_path`）が `xl/xl/worksheets/sheet1.xml` になり、全シートが無通知で検索されなかった。シートの中身に辿り着けない場合（r:id が rels に無い、Target が `xl/` の外か External、パスが長すぎる、指すパートが ZIP に無い）は `PartFailures::record()` で通知する。外部コーパスの 13 ファイルでは警告は出なかった。
 **再発防止**: `read_zip_entry()` は削除した。失敗を潰す読み取り関数が無いので、新しいパーサーでも `PartFailures` か `Result` を扱うことになる。`read_doc_props()` も `PartFailures` を受け取る。
 **回帰テスト**: `tests/integration/security.rs` の `s2_oversized_*` ほか。宣言サイズだけを上限超にした手組みの ZIP を `start_search` に通し、本物の `MAX_ENTRY_BYTES` で、パーサーからスキップ一覧までを見る（`s2_real_oversized_sheet_is_reported` だけは偽装なしの実寸）。全パートの呼び出し箇所をテストで見てはおらず、`read_zip_entry()` が無いことで守っている。
-**残る限界**: (1) UTF-16 の XML パートは読めず「不正な UTF-8」と表示される（中身が不正なわけではないが、検索できていないのは事実）。(2) pptx のノートの rels を読めないと、ファイル名の番号でスライドを推定するので、`exclude_hidden` のときに非表示スライドのノートがヒットすることがある（警告は出る）。(3) シート以外の不在のパートは通知しない（rels が指すコメントやグラフが ZIP に無い場合など）。(4) シートの Target は ZIP のエントリ名とバイト単位で照合する。URL エンコード（`sheet%201.xml`）や大文字小文字の違いは OPC では同じパートを指しうるが、検索できず警告になる（頻度は未確認）。
+**残る限界**: (1) UTF-16 の XML パートは読めず「不正な UTF-8」と表示される（中身が不正なわけではないが、検索できていないのは事実）。(2) pptx のノートの rels を読めないと、ファイル名の番号でスライドを推定するので（DP-PARSER-18）、`exclude_hidden` のときに非表示スライドのノートがヒットすることがある（警告は出る）。(3) 名前の部分一致だけで拾う参照は、パスが長すぎる場合を除き、読めなくても通知しない（DP-PARSER-18）。
 
 #### DP-PARSER-17: **フォルダは、名前とリンクを調べてから開く**（`searcher.rs::walk_folder` / `rejected_name_reason` / `has_link_below`、`folder_check.rs::leads_to_network`）
 
@@ -1204,6 +1212,20 @@ ods は `<text:p>` の表示文字列を読むため、この項目の対象外�
 **残る限界**: 調べてから開くまでの間に差し替えられると防げない（`docs/KNOWN_LIMITATIONS.md`「検索中にリンクへ差し替えられたファイルは、リンク先が読まれることがある」）。ドライブ文字はローカルとして扱うので、ネットワークドライブを指すリンクは断らない（ドライブ文字での指定を認めているのと同じ）。
 **トレードオフ**: 1 万ファイル（100 フォルダ）の列挙は、`walkdir` の約 304ms に対して約 331ms（2026-12-26、release、中央値。前後を交互には測っていない）。並列走査のクレート `jwalk`（非推奨）・`dua-core`（特定アプリ専用）・`ignore`（書き換えの割に効果が見込めない）は 2026-09-14 に検討し、不採用とした。
 **回帰テスト**: `searcher.rs` の `walk_never_opens_*`・`walk_does_not_connect_through_a_trailing_dot_folder_beside_a_unc_link`・`drilldown_*`、`folder_check.rs` の `tests`、`app.rs` の `start_search_refuses_*`・`drilldown_search_uses_the_folder_of_the_results`
+
+#### DP-PARSER-18: **OOXML のパートは、`_rels` の関係の種類で探す**（`opc.rs`）
+
+**結論**: docx・xlsx・pptx のパートの名前は規格上自由で、Office は `_rels` の種類（`Type`）でパートを探す。パーサーも `_rels/.rels` から本体を、本体とその下の rels から各パートを探す。種類の URI は、Transitional・Strict・Microsoft 拡張の URI（一覧は `opc.rs` の `kind`）と、ASCII の大文字小文字を区別せずに全体を比べる。末尾だけを比べると、別の URI を付けたおとりのパートを先に拾う。
+**参照先の解決**: ZIP の全エントリ名の索引をファイルごとに 1 回作る（`opc::Package`）。バイト単位で一致するエントリを先に使い、無ければ `%XX` を復号して ASCII の大文字小文字をそろえた名前で一致するものを使う（OPC では同じパートを指す。該当が複数あれば ZIP の中で最初のもの）。`_rels` のファイルも同じ方法で探す。`TargetMode="External"` の参照はパートとして読まない。`Target` が空の参照は無いものとして扱い（`Id` でも引けない）、`Type` は前後の空白を除いて比べる。ZIP に、そろえると同じになる別々の名前のエントリがあるときは、どれを指すのか決められないので、ファイルにつき 1 件通知する（フォルダのエントリは数えない）。
+**パスの長さの上限**: 相対の `Target` は rels のパスの長さとの合計、`/` で始まる `Target` はその長さが 4,096 バイトを超えたら、正規化も検索もせず「参照先のパスが長すぎます」と通知する。長い名前のパートの rels に参照が大量にあると、参照の数だけ長い文字列を組み立てて時間がかかるため。今まで読めていたパートを読まなくなることがあるので、名前の部分一致だけで拾う参照でも通知する。External の判定はこれより先に行う。
+**S-5**: 解決した参照先は、今までどおり形式のフォルダ（`xl/`・`word/`・`ppt/`）の外なら読まない。フォルダ名の大文字小文字は区別しない。文書のプロパティだけはフォルダを問わない（形式のフォルダの外に置かれるのが普通で、.NET の `System.IO.Packaging` は `package/services/metadata/core-properties/*.psmdcp` に書く）。
+**通知**: 種類が一致する参照（xlsx のシートと pptx のスライドは `r:id` が指す参照）は、参照先がフォルダの外、ZIP に無い、External、パスが長すぎるのいずれかなら、スキップ一覧に理由を出す（DP-PARSER-16）。
+**役割の重複**: その rels で扱う種類のどれかに一致した参照には、別の役割の部分一致を使わない（スライドの rels で種類が `chart` なら、名前に `comment` があってもコメントとしては読まない）。扱わない種類（`image` など）の参照には部分一致を使う。docx の固定の名前の収集では、本体と、種類で見つけたパートを除く。同じパートを 2 つの種類の参照が指していれば、両方の役割で読む。
+**1 つしか使わないパート**（本体・共有文字列・スタイル）: 文書順で最初の読める参照を使い、無ければ固定の名前を読む。同じ種類の参照が別々のパートを 2 つ以上指していたら通知する。
+**固定の名前と部分一致を残す理由**: rels が無いファイルや種類を書かないファイル、種類の URI が想定と違うファイルで、今まで検索できていた内容を減らさないため。複数ありうるパート（ヘッダー・コメント・脚注・スライド・マスターなど）は、種類で見つけたものを先に、固定の名前（`word/header*.xml`・`ppt/slides/slide*.xml` など）と Target の部分一致で見つかる残りを後に検索する。同じ役割では同じパートを 2 回読まない。例外として pptx のマスターとレイアウトは、固定の名前のパートを参照の有無にかかわらず ZIP の中の順で並べ、別名のパートをその前に置く（通常のファイルで結果の順が参照の書き順に左右されないようにするため）。部分一致だけで拾う参照は、パスが長すぎる場合を除き通知しない（画像やハイパーリンクの Target が一致することがあるため）。文書のプロパティは、種類で見つからないときだけ固定の名前を読む。
+**スライドの番号と非表示**: 番号は `p:sldIdLst` の中の順番（1 から）で、参照先を読めない `p:sldId` も 1 つと数える。一覧に無いスライドは、その後にファイル名の番号で検索する。非表示かどうかは番号ではなくエントリ名で覚える（番号は重なることがあるため）。ノートに対応するスライドは、ノートを参照するスライド、ノートの rels の参照先、ノートのファイル名と番号が同じ `ppt/slides/slideN.xml` の順で決め、そのスライドの番号と非表示の状態を使う。どれも無ければ、ノートのファイル名の番号で検索する（除外しない）。表示するスライドが 1 つでも参照していれば検索する。
+**残る限界**: (1) 種類の URI が `opc.rs` の一覧に無く、名前も一致しないパートは、通知なしに漏れる。(2) ヘッダーや脚注の rels が指すグラフ・SmartArt、pptx のマスター・レイアウト・ノートの rels が指すグラフ・SmartArt、グラフの中の図形（`chartUserShapes`）は、検索しない。(3) xlsx のスレッド形式のコメント（`threadedComments`）は、本文を取り出さない。Excel は同じ内容を旧形式のコメントにも書くので、両方を検索すると同じコメントが 2 件ヒットするため。(4) 細工したファイルを Office で開いたときの扱いとは突き合わせていない。(5) 非表示のスライドだけが参照するノートは、ノートの rels が表示中のスライドを指していても、`exclude_hidden` のときに通知なしに除外する（スライドからの参照を優先するため。PowerPoint がどちらのノートとして扱うかは未確認）。
+**回帰テスト**: `tests/integration/part_names.rs`。
 
 ### 非同期処理・スレッド
 

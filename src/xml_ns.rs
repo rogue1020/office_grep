@@ -243,6 +243,7 @@ fn is_read_element(local_name: &str) -> bool {
             | "si"
             | "slicer"
             | "sld"
+            | "sldId"
             | "sp"
             | "span"
             | "strike"

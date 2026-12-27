@@ -2,6 +2,7 @@ use quick_xml::XmlVersion;
 use quick_xml::events::{BytesEnd, BytesRef, BytesStart};
 use std::io::Read;
 
+use crate::opc::{Kind, Package, ROOT_RELS, kind};
 use crate::xml_util::{Truncated, XmlParseHandler, finish, run_xml_loop, run_xml_loop_with};
 
 /// quick-xml 0.39 では `&entity;` / `&#NN;` が `Event::GeneralRef` として分離される。
@@ -37,6 +38,9 @@ pub const MAX_ENTRY_BYTES: u64 = 50 * 1024 * 1024;
 /// 警告に名前を出すパートの数。超えたぶんは件数だけ示す
 const MAX_REPORTED_PART_FAILURES: usize = 5;
 
+/// 保持する理由の数の上限。超えたことだけを覚え、超えたぶんは保持しない
+const MAX_RECORDED_PART_FAILURES: usize = 100;
+
 /// 読めなかったパートの記録。失敗してもファイルの検索を続けられるパートを
 /// [`PartFailures::read`] で読み、最後に [`PartFailures::into_warnings`] で
 /// スキップ一覧に載せる警告にする（`ARCHITECTURE.md` DP-PARSER-16）。
@@ -47,6 +51,8 @@ const MAX_REPORTED_PART_FAILURES: usize = 5;
 pub struct PartFailures {
     /// パート名 → 理由。同じパートを複数回読んでも 1 件にまとまり、並びも固定される
     by_part: std::collections::BTreeMap<String, String>,
+    /// 上限を超えて、保持しなかった理由があるか
+    overflowed: bool,
 }
 
 impl PartFailures {
@@ -55,7 +61,7 @@ impl PartFailures {
         match read_zip_entry_result(zf, name) {
             Ok(xml) => xml,
             Err(reason) => {
-                self.by_part.insert(name.to_string(), reason);
+                self.insert(name, reason);
                 None
             }
         }
@@ -63,7 +69,24 @@ impl PartFailures {
 
     /// 読み取り以外で分かった失敗を記録する（パートの参照先が無いなど）。
     pub fn record(&mut self, key: &str, reason: String) {
-        self.by_part.insert(key.to_string(), reason);
+        self.insert(key, reason);
+    }
+
+    /// 理由の文をキーにして記録する。上限を超えた後は、文を作らない。
+    pub(crate) fn record_with(&mut self, reason: impl FnOnce() -> String) {
+        if self.overflowed {
+            return;
+        }
+        let reason = reason();
+        self.insert(&reason.clone(), reason);
+    }
+
+    fn insert(&mut self, key: &str, reason: String) {
+        if self.by_part.len() < MAX_RECORDED_PART_FAILURES || self.by_part.contains_key(key) {
+            self.by_part.insert(key.to_string(), reason);
+        } else {
+            self.overflowed = true;
+        }
     }
 
     /// XML が途中で壊れていたパートの部分結果を受け取り、理由を記録する。
@@ -74,8 +97,8 @@ impl PartFailures {
         match r {
             Ok(v) => v,
             Err(t) => {
-                self.by_part.insert(
-                    part.to_string(),
+                self.insert(
+                    part,
                     format!("{part}: XML が途中で壊れています（{}）", t.cause),
                 );
                 t.partial
@@ -98,7 +121,10 @@ impl PartFailures {
             .into_values()
             .take(MAX_REPORTED_PART_FAILURES)
             .collect();
-        if rest > 0 {
+        if self.overflowed {
+            // 保持しなかった理由は重複を除けないので、確かな 1 件だけを足す
+            reasons.push(format!("ほか {} 件以上", rest + 1));
+        } else if rest > 0 {
             reasons.push(format!("ほか {rest} 件"));
         }
         vec![format!(
@@ -375,45 +401,130 @@ fn parse_app_props(xml: &str) -> Result<Props, Truncated<Props>> {
     parse_labeled_props(xml, &[("Company", "会社名"), ("Manager", "管理者")])
 }
 
-/// docProps/{core,custom,app}.xml をまとめて (フィールド名, 値) のリストにする。
-/// 3パートすべてが省略可能なため、存在するものだけを core → custom → app の順で連結する
+/// 文書のプロパティ（core / custom / app）をまとめて (フィールド名, 値) のリストにする。
+/// パートは `_rels/.rels` の種類で探し、無ければ `docProps/` の固定の名前を読む。
+/// 3種類すべてが省略可能なため、存在するものだけを core → custom → app の順で連結する
 /// （並び順を固定しないと検索結果の行順がファイルごとにぶれる）。
 pub fn read_doc_props(
     zf: &mut zip::ZipArchive<std::fs::File>,
     failures: &mut PartFailures,
 ) -> Vec<(String, String)> {
+    let package = Package::new(zf, failures);
+    read_package_doc_props(&package, zf, failures)
+}
+
+/// [`read_doc_props`] の、作成済みの索引を使う版（パーサーはこちらを使う）
+pub(crate) fn read_package_doc_props(
+    package: &Package,
+    zf: &mut zip::ZipArchive<std::fs::File>,
+    failures: &mut PartFailures,
+) -> Vec<(String, String)> {
     type PropParser = fn(&str) -> Result<Props, Truncated<Props>>;
-    const PARTS: &[(&str, PropParser)] = &[
-        ("docProps/core.xml", parse_core_props),
-        ("docProps/custom.xml", parse_custom_props),
-        ("docProps/app.xml", parse_app_props),
+    const PARTS: &[(Kind, &str, PropParser)] = &[
+        (kind::CORE_PROPS, "docProps/core.xml", parse_core_props),
+        (
+            kind::CUSTOM_PROPS,
+            "docProps/custom.xml",
+            parse_custom_props,
+        ),
+        (kind::APP_PROPS, "docProps/app.xml", parse_app_props),
     ];
     let mut out = Vec::new();
-    for (entry, parse) in PARTS {
-        if let Some(xml) = failures.read(zf, entry) {
-            out.extend(failures.absorb(entry, parse(&xml)));
+    for (kind, fixed, parse) in PARTS {
+        // プロパティは形式のフォルダの外に置かれるので、フォルダを問わない
+        let mut entries = package.typed(
+            ROOT_RELS,
+            package.root(),
+            kind,
+            None,
+            "ドキュメントプロパティ",
+            failures,
+        );
+        if entries.is_empty() {
+            entries.push(package.entry_or(fixed));
+        }
+        for entry in entries {
+            if let Some(xml) = failures.read(zf, &entry) {
+                out.extend(failures.absorb(&entry, parse(&xml)));
+            }
         }
     }
     out
 }
 
-/// rels XML をパースして (id, target) の HashMap を返す
-/// xlsx/docx/pptx の各 .rels ファイルに共通して使用する
+/// rels XML をパースする。xlsx/docx/pptx の各 .rels ファイルに共通して使用する
 ///
 /// 打ち切りは `Err(Truncated)` で返し、`partial` に打ち切りまでに読めた分を持つ。
 pub fn parse_rels(xml: &str) -> Result<Rels, Truncated<Rels>> {
     let mut handler = RelsHandler::default();
     let r = run_xml_loop_with(xml, &mut handler, true);
-    finish(r, handler.map)
+    finish(r, handler.rels)
 }
 
-/// rels の (Id → Target) の対応。
-pub type Rels = std::collections::HashMap<String, String>;
+/// rels の 1 件の参照
+#[derive(Debug, Default)]
+pub struct Relationship {
+    pub id: String,
+    pub rel_type: String,
+    pub target: String,
+    /// `TargetMode="External"`
+    pub external: bool,
+}
+
+impl Relationship {
+    /// 種類が `kind` のいずれかの URI と一致するか。ASCII の大文字小文字は区別せず、
+    /// URI 全体を比べる（末尾だけの一致では、別の URI を先に拾う）
+    pub(crate) fn is(&self, kind: &[&str]) -> bool {
+        let rel_type = self.rel_type.trim();
+        kind.iter().any(|k| k.eq_ignore_ascii_case(rel_type))
+    }
+}
+
+/// rels の参照の一覧。文書順の一覧と、Id からの検索の両方を持つ。
+#[derive(Debug, Default)]
+pub struct Rels {
+    list: Vec<Relationship>,
+    /// Id → `list` の位置。同じ Id は後のものが勝つ。空の Id は入れない
+    by_id: std::collections::HashMap<String, usize>,
+}
+
+impl Rels {
+    /// すべての参照（文書順。Id が重複するものや空のものも含む）
+    pub fn iter(&self) -> std::slice::Iter<'_, Relationship> {
+        self.list.iter()
+    }
+
+    pub fn relationship(&self, id: &str) -> Option<&Relationship> {
+        self.by_id.get(id).map(|&i| &self.list[i])
+    }
+
+    /// Id が指す Target
+    pub fn get(&self, id: &str) -> Option<&String> {
+        self.relationship(id).map(|r| &r.target)
+    }
+
+    /// Id の数
+    pub fn len(&self) -> usize {
+        self.by_id.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_id.is_empty()
+    }
+}
+
+impl std::ops::Index<&str> for Rels {
+    type Output = String;
+
+    fn index(&self, id: &str) -> &String {
+        &self.list[self.by_id[id]].target
+    }
+}
 
 /// `parse_rels` 用ハンドラー。
 #[derive(Default)]
 struct RelsHandler {
-    map: std::collections::HashMap<String, String>,
+    rels: Rels,
 }
 
 impl RelsHandler {
@@ -421,28 +532,29 @@ impl RelsHandler {
         if e.local_name().as_ref() != "Relationship" {
             return;
         }
-        let mut id = String::new();
-        let mut target = String::new();
+        let mut rel = Relationship::default();
         for attr in e.attributes().flatten() {
+            let value = || {
+                attr.normalized_value(XmlVersion::Implicit1_0)
+                    .unwrap_or_default()
+                    .to_string()
+            };
             match attr.key.local_name().as_ref() {
-                "Id" => {
-                    id = attr
-                        .normalized_value(XmlVersion::Implicit1_0)
-                        .unwrap_or_default()
-                        .to_string()
-                }
-                "Target" => {
-                    target = attr
-                        .normalized_value(XmlVersion::Implicit1_0)
-                        .unwrap_or_default()
-                        .to_string()
-                }
+                "Id" => rel.id = value(),
+                "Type" => rel.rel_type = value(),
+                "Target" => rel.target = value(),
+                "TargetMode" => rel.external = value().eq_ignore_ascii_case("External"),
                 _ => {}
             }
         }
-        if !id.is_empty() {
-            self.map.insert(id, target);
+        // 参照先の無いものは、一覧にも索引にも入れない
+        if rel.target.is_empty() {
+            return;
         }
+        if !rel.id.is_empty() {
+            self.rels.by_id.insert(rel.id.clone(), self.rels.list.len());
+        }
+        self.rels.list.push(rel);
     }
 }
 
@@ -472,16 +584,17 @@ pub fn make_rels_path(entry_path: &str) -> String {
 /// target が "/" で始まる場合（OPC スペック上の絶対パートURI）は base_dir を無視し、
 /// ZIP ルートからのパスとして扱う
 pub fn normalize_zip_path(rels_path: &str, target: &str) -> String {
-    let base_dir = rels_path
-        .rsplitn(2, "/_rels/")
-        .last()
-        .unwrap_or("")
-        .to_string();
+    // パッケージ全体の rels（`_rels/.rels`）の基準は ZIP のルート
+    let base_dir = if rels_path.starts_with("_rels/") {
+        ""
+    } else {
+        rels_path.rsplitn(2, "/_rels/").last().unwrap_or("")
+    };
 
     let mut components: Vec<&str> = if target.starts_with('/') {
         Vec::new()
     } else {
-        base_dir.split('/').collect()
+        base_dir.split('/').filter(|c| !c.is_empty()).collect()
     };
     for part in target.split('/') {
         match part {
@@ -565,6 +678,36 @@ mod tests {
         );
         // components が空になった後に etc/passwd が積まれる
         assert_eq!(result, "etc/passwd");
+    }
+
+    #[test]
+    fn normalize_zip_path_from_the_package_rels_starts_at_the_root() {
+        assert_eq!(
+            normalize_zip_path("_rels/.rels", "word/document.xml"),
+            "word/document.xml"
+        );
+        assert_eq!(
+            normalize_zip_path("_rels/.rels", "/xl/workbook.xml"),
+            "xl/workbook.xml"
+        );
+    }
+
+    #[test]
+    fn parse_rels_keeps_document_order_type_and_target_mode() {
+        let rels = parse_rels(
+            r#"<Relationships><Relationship Id="b" Type="t1" Target="1" TargetMode="EXTERNAL"/><Relationship Type="t2" Target="2"/><Relationship Id="b" Target="3" TargetMode="Internal"/></Relationships>"#,
+        )
+        .unwrap();
+        let got: Vec<_> = rels
+            .iter()
+            .map(|r| (r.rel_type.as_str(), r.target.as_str(), r.external))
+            .collect();
+        assert_eq!(
+            got,
+            [("t1", "1", true), ("t2", "2", false), ("", "3", false)]
+        );
+        assert_eq!(rels["b"], "3");
+        assert!(!rels.is_empty());
     }
 
     #[test]
@@ -1018,10 +1161,10 @@ mod xml_loop_migration_characterization {
               <Relationship Id=\"rId1\" Target=\"dup.xml\"/>\n\
             </Relationships>";
         let got = parse_rels(xml).unwrap();
-        assert_eq!(got.len(), 3);
+        assert_eq!(got.len(), 2);
         assert_eq!(got["rId1"], "dup.xml"); // 同じ Id は後勝ち
         assert_eq!(got["rId2"], "b&c.xml"); // 属性値の実体参照は解決される
-        assert_eq!(got["rId3"], ""); // Target 無しは空文字列
+        assert!(got.relationship("rId3").is_none()); // Target の無い参照は残さない
     }
 }
 
@@ -1098,6 +1241,87 @@ mod truncation_failure_tests {
         let a = warnings[0].find("a.xml").expect("a.xml");
         let b = warnings[0].find("b.xml").expect("b.xml");
         assert!(a < b, "{warnings:?}");
+    }
+
+    /// `n` 件の別々のパートを記録した [`PartFailures`]
+    fn recorded(n: usize) -> PartFailures {
+        let mut failures = PartFailures::default();
+        for i in 0..n {
+            failures.record(&format!("{i:03}"), format!("理由{i:03}"));
+        }
+        failures
+    }
+
+    fn only_warning(failures: PartFailures) -> String {
+        let warnings = failures.into_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        warnings[0].clone()
+    }
+
+    fn five_reasons_and(rest: &str) -> String {
+        format!(
+            "ファイルの一部を読めませんでした（理由000、理由001、理由002、理由003、理由004、{rest}）。読めた部分だけを検索しました"
+        )
+    }
+
+    #[test]
+    fn warning_counts_exactly_up_to_the_recording_limit() {
+        assert_eq!(only_warning(recorded(100)), five_reasons_and("ほか 95 件"));
+    }
+
+    #[test]
+    fn reasons_beyond_the_recording_limit_are_only_counted() {
+        assert_eq!(
+            only_warning(recorded(101)),
+            five_reasons_and("ほか 96 件以上")
+        );
+        // 保持しているキーの上書きは、件数に数えない
+        let mut failures = recorded(99);
+        failures.record_with(|| "理由999".to_string());
+        failures.record("000", "理由000".to_string());
+        failures.record_with(|| "理由999".to_string());
+        assert_eq!(only_warning(failures), five_reasons_and("ほか 95 件"));
+        // 上限を超えた分は保持しないので、名前順で先になるキーも表示されない
+        let mut failures = recorded(100);
+        failures.record("!", "理由!".to_string());
+        assert_eq!(only_warning(failures), five_reasons_and("ほか 96 件以上"));
+    }
+
+    #[test]
+    fn absorb_and_read_obey_the_recording_limit() {
+        let mut failures = recorded(100);
+        let _ = failures.absorb("!", truncated(vec![], eof(1)));
+        assert_eq!(only_warning(failures), five_reasons_and("ほか 96 件以上"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.zip");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        zip.start_file("!", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        std::io::Write::write_all(&mut zip, &[0xff]).unwrap();
+        zip.finish().unwrap();
+        let mut zf = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let mut failures = recorded(100);
+        assert_eq!(failures.read(&mut zf, "!"), None);
+        assert_eq!(only_warning(failures), five_reasons_and("ほか 96 件以上"));
+    }
+
+    #[test]
+    fn reasons_are_not_built_once_the_limit_is_exceeded() {
+        let mut failures = recorded(101);
+        failures.record_with(|| unreachable!("上限を超えた後は理由を作らない"));
+        assert_eq!(only_warning(failures), five_reasons_and("ほか 96 件以上"));
+    }
+
+    #[test]
+    fn parse_rels_skips_relationships_without_a_target() {
+        let rels = parse_rels(
+            r#"<Relationships><Relationship Id="a" Target="x"/><Relationship Id="a" Target=""/><Relationship Id="b"/></Relationships>"#,
+        )
+        .unwrap();
+        assert_eq!(rels.iter().count(), 1);
+        assert_eq!(rels.len(), 1);
+        assert_eq!(rels.get("a").map(String::as_str), Some("x"));
     }
 
     #[test]

@@ -1,19 +1,19 @@
 use quick_xml::events::{BytesEnd, BytesStart};
 use regex::Regex;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use zip::ZipArchive;
 
 use crate::criteria::SearchCriteria;
 use crate::matcher::{MATCH_CONTEXT_CHARS, highlight_match};
+use crate::opc::{Kind, Package, Unreadable, kind};
 use crate::result::{ItemType, MatchResult};
 use crate::xml_util::{
-    DmlRunState, TextBuffer, Truncated, XmlParseHandler, XmlTruncated, collect_attr_values,
-    collect_shape_attr_values, collect_tag_texts, concat_partial, extract_chart_texts,
-    extract_diagram_texts, finish, map_partial, run_xml_loop,
+    DmlRunState, TextBuffer, Truncated, XmlParseHandler, XmlTruncated, attr_str,
+    collect_attr_values, collect_shape_attr_values, collect_tag_texts, concat_partial,
+    extract_chart_texts, extract_diagram_texts, finish, map_partial, run_xml_loop,
 };
-use crate::zip_util::{
-    PartFailures, make_rels_path, normalize_zip_path, parse_rels, read_doc_props, zip_names,
-};
+use crate::zip_util::{PartFailures, Rels, read_package_doc_props};
 
 /// pptx コメントパート（レガシー `ppt/comments/*.xml`・モダン `ppt/commentThreads/*.xml`
 /// のいずれか）からコメント本文を抽出する。
@@ -331,6 +331,209 @@ fn is_slide_hidden(xml: &str) -> Result<bool, Truncated<bool>> {
     }
 }
 
+// ─── extract_slide_ids ────────────────────────────────────────────────────
+
+/// `presentation.xml` の `p:sldIdLst` から、`p:sldId` の `r:id` を順に取り出す。
+struct SlideIdHandler {
+    /// 開いている要素のローカル名が `sldIdLst` かどうか（根からの順）
+    open: Vec<bool>,
+    ids: Vec<Option<String>>,
+}
+
+impl XmlParseHandler for SlideIdHandler {
+    fn on_start(&mut self, e: &BytesStart<'_>) {
+        let local = e.local_name();
+        if local.as_ref() == "sldId" {
+            // `p:sldId` には数値の `id` と `r:id` があるので、接頭辞の付いた方を読む
+            let rid = e
+                .attributes()
+                .flatten()
+                .find(|a| a.key.prefix().is_some() && a.key.local_name().as_ref() == "id")
+                .map(|a| attr_str(&a.value));
+            // `p14:sldId` は `r:id` を持たず、根の直下の `sldIdLst` にも無いので数えない
+            if rid.is_some() || (self.open.len() == 2 && self.open[1]) {
+                self.ids.push(rid);
+            }
+        }
+        self.open.push(local.as_ref() == "sldIdLst");
+    }
+    fn on_text(&mut self, _text: &str) {}
+    fn on_end(&mut self, _e: &BytesEnd<'_>) {
+        self.open.pop();
+    }
+}
+
+#[allow(clippy::type_complexity)] // extract_hf_placeholders と同じ理由
+fn extract_slide_ids(xml: &str) -> Result<Vec<Option<String>>, Truncated<Vec<Option<String>>>> {
+    let mut handler = SlideIdHandler {
+        open: Vec::new(),
+        ids: Vec::new(),
+    };
+    finish(run_xml_loop(xml, &mut handler), handler.ids)
+}
+
+/// 検索するスライド
+struct Slide {
+    entry: String,
+    number: usize,
+}
+
+/// 検索するスライドを、番号の順で返す。番号は `p:sldIdLst` の中の順番（1 から）。
+/// 一覧に無いスライドは、後にファイル名の番号で並べる。
+fn list_slides(
+    package: &Package,
+    rels_path: &str,
+    rels: &Rels,
+    ids: &[Option<String>],
+    failures: &mut PartFailures,
+) -> Vec<Slide> {
+    let mut slides = Vec::new();
+    let mut seen = HashSet::new();
+    let mut listed = HashSet::new();
+    for (i, rid) in ids.iter().enumerate() {
+        let number = i + 1;
+        let rel = rid.as_deref().and_then(|id| {
+            listed.insert(id);
+            rels.relationship(id)
+        });
+        let reason = match rel.map(|rel| package.locate(rels_path, rel, Some("ppt/"))) {
+            Some(Ok(entry)) => {
+                if seen.insert(entry.to_string()) {
+                    slides.push(Slide {
+                        entry: entry.to_string(),
+                        number,
+                    });
+                }
+                continue;
+            }
+            None => "がありません".to_string(),
+            Some(Err(Unreadable::External(_))) => "が外部を指しています".to_string(),
+            Some(Err(Unreadable::Outside(_))) => "が ppt/ の外にあります".to_string(),
+            Some(Err(Unreadable::Missing(path))) => format!(" {path} がありません"),
+            Some(Err(Unreadable::TooLong)) => "のパスが長すぎます".to_string(),
+        };
+        failures.record(
+            &format!("スライド{number}"),
+            format!("スライド{number}の参照先{reason}"),
+        );
+    }
+
+    let mut rest: Vec<String> = rels
+        .iter()
+        .filter(|rel| rel.is(kind::SLIDE) && !listed.contains(rel.id.as_str()))
+        .filter_map(|rel| {
+            package.pick(
+                rels_path,
+                rel,
+                Some("ppt/"),
+                true,
+                false,
+                "スライド",
+                failures,
+            )
+        })
+        .collect();
+    rest.extend(named_parts(package, "ppt/slides/slide").cloned());
+    let mut rest: Vec<Slide> = rest
+        .into_iter()
+        .filter(|entry| seen.insert(entry.clone()))
+        .map(|entry| Slide {
+            number: slide_number(&entry),
+            entry,
+        })
+        .collect();
+    rest.sort_by_key(|s| s.number);
+    slides.extend(rest);
+    slides
+}
+
+/// `prefix` で始まる固定の名前のパートか
+fn is_named_part(entry: &str, prefix: &str) -> bool {
+    entry.starts_with(prefix) && entry.ends_with(".xml") && !entry.contains("/_rels/")
+}
+
+/// 固定の名前（`prefix` で始まる `.xml`）のパート
+fn named_parts<'a>(package: &'a Package, prefix: &'a str) -> impl Iterator<Item = &'a String> {
+    package
+        .names()
+        .iter()
+        .filter(move |n| is_named_part(n, prefix))
+}
+
+/// マスター/レイアウトを検索する順にする。固定の名前でないパートを参照順に先に並べ、
+/// 固定の名前のパートは、参照の有無にかかわらず ZIP の中の順で後に並べる
+/// （固定の名前だけのファイルで、結果の順を参照の書き順に左右されないようにする）。
+fn master_order(package: &Package, referenced: Vec<String>, prefix: &str) -> Vec<String> {
+    referenced
+        .into_iter()
+        .filter(|entry| !is_named_part(entry, prefix))
+        .chain(named_parts(package, prefix).cloned())
+        .collect()
+}
+
+/// ノートを参照しているスライド
+struct Referrer {
+    number: usize,
+    hidden: bool,
+}
+
+/// ノートに対応するスライドの番号。非表示のスライドのノートで、検索しないときは `None`。
+///
+/// 参照元のスライド、ノートの rels の参照先、ファイル名の番号が同じ `slideN.xml` の順で決める。
+/// どれでも分からなければ、ファイル名の番号で検索する（除外しない）。
+#[allow(clippy::too_many_arguments)]
+fn note_slide_number(
+    package: &Package,
+    zf: &mut ZipArchive<std::fs::File>,
+    note: &str,
+    referrers: &[Referrer],
+    slide_numbers: &HashMap<&str, usize>,
+    hidden_entries: &HashSet<&str>,
+    failures: &mut PartFailures,
+) -> Option<usize> {
+    if !referrers.is_empty() {
+        // 表示するスライドが 1 つでもあれば検索する
+        return referrers.iter().find(|r| !r.hidden).map(|r| r.number);
+    }
+
+    let (rels_path, rels) = package.rels_of(zf, note, failures);
+    let typed = rels.iter().find_map(|rel| {
+        package.pick(
+            &rels_path,
+            rel,
+            Some("ppt/"),
+            rel.is(kind::SLIDE),
+            false,
+            "ノートのスライド",
+            failures,
+        )
+    });
+    let target = typed.or_else(|| {
+        rels.iter()
+            .find(|rel| !rel.external && rel.target.to_lowercase().contains("slides/slide"))
+            .and_then(|rel| package.path_of(&rels_path, rel, "ノートのスライド", failures))
+    });
+    let entry = target.or_else(|| {
+        let same_number = format!("ppt/slides/slide{}.xml", slide_number(note));
+        package
+            .find(&same_number)
+            .filter(|entry| slide_numbers.contains_key(entry))
+            .map(str::to_string)
+    });
+    let Some(entry) = entry else {
+        return Some(slide_number(note));
+    };
+    if hidden_entries.contains(entry.as_str()) {
+        return None;
+    }
+    Some(
+        slide_numbers
+            .get(entry.as_str())
+            .copied()
+            .unwrap_or_else(|| slide_number(&entry)),
+    )
+}
+
 /// .pptx / .ppsx / .pptm / .ppsm / .potx / .potm ファイルを検索する
 pub fn search_pptx_file(
     file_path: &Path,
@@ -379,8 +582,11 @@ pub fn search_pptx_file_with_warnings(
         });
     };
 
+    // パートの索引と `_rels/.rels`
+    let package = Package::new(&mut zf, &mut failures);
+
     // --- ドキュメントプロパティ ---
-    for (field, value) in read_doc_props(&mut zf, &mut failures) {
+    for (field, value) in read_package_doc_props(&package, &mut zf, &mut failures) {
         if let Some(h) = highlight_match(
             &value,
             pattern,
@@ -398,10 +604,12 @@ pub fn search_pptx_file_with_warnings(
         }
     }
 
-    // --- セクション名 ---
-    if let Some(pres_xml) = failures.read(&mut zf, "ppt/presentation.xml") {
+    // --- セクション名とスライドの一覧 ---
+    let presentation = package.main_part("ppt/", "ppt/presentation.xml", &mut failures);
+    let mut slide_ids = Vec::new();
+    if let Some(pres_xml) = failures.read(&mut zf, &presentation) {
         for name in failures.absorb(
-            "ppt/presentation.xml",
+            &presentation,
             collect_attr_values(&pres_xml, &["section"], "name"),
         ) {
             if let Some(h) =
@@ -417,192 +625,224 @@ pub fn search_pptx_file_with_warnings(
                 );
             }
         }
+        slide_ids = failures.absorb(&presentation, extract_slide_ids(&pres_xml));
     }
+    let (pres_rels_path, pres_rels) = package.rels_of(&mut zf, &presentation, &mut failures);
+    let slides = list_slides(
+        &package,
+        &pres_rels_path,
+        &pres_rels,
+        &slide_ids,
+        &mut failures,
+    );
 
-    // ZIP 内エントリ一覧を取得してスライド・ノートのパスを収集
-    let names = zip_names(&zf);
-
-    // スライドファイルを番号順にソート
-    let mut slide_names: Vec<&str> = names
-        .iter()
-        .filter(|n| {
-            n.starts_with("ppt/slides/slide") && n.ends_with(".xml") && !n.contains("/_rels/")
-        })
-        .map(|s| s.as_str())
-        .collect();
-    slide_names.sort_by_key(|n| slide_number(n));
-
-    // ノートファイルをスライド番号順にソート
-    let mut notes_names: Vec<&str> = names
-        .iter()
-        .filter(|n| {
-            n.starts_with("ppt/notesSlides/notesSlide")
-                && n.ends_with(".xml")
-                && !n.contains("/_rels/")
-        })
-        .map(|s| s.as_str())
-        .collect();
-    notes_names.sort_by_key(|n| slide_number(n));
-
-    // 非表示スライド（show="0"）の番号。exclude_hidden=true のときノート除外にも使う
-    let mut hidden_slides: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    // 非表示スライド（show="0"）。exclude_hidden=true のときノート除外にも使う
+    let mut hidden_entries: HashSet<&str> = HashSet::new();
+    // スライドから参照されるノート（見つけた順）と、その参照元
+    let mut notes: Vec<String> = Vec::new();
+    let mut referrers: HashMap<String, Vec<Referrer>> = HashMap::new();
+    // スライドの rels が指すレイアウト（多くのスライドが同じものを指すので、重複は持たない）
+    let mut slide_layouts: Vec<String> = Vec::new();
+    let mut seen_slide_layouts: HashSet<String> = HashSet::new();
 
     // ─── スライド本文を検索 ───
-    for slide_name in &slide_names {
-        let slide_num = slide_number(slide_name);
-        let xml = match failures.read(&mut zf, slide_name) {
-            Some(x) => x,
-            None => continue,
-        };
-        if criteria.exclude_hidden && failures.absorb(slide_name, is_slide_hidden(&xml)) {
-            hidden_slides.insert(slide_num);
-            continue;
+    for slide in &slides {
+        let slide_name = slide.entry.as_str();
+        let xml = failures.read(&mut zf, slide_name);
+        let hidden = criteria.exclude_hidden
+            && xml
+                .as_deref()
+                .is_some_and(|xml| failures.absorb(slide_name, is_slide_hidden(xml)));
+        if hidden {
+            hidden_entries.insert(slide_name);
         }
-        let section = format!("スライド{}", slide_num);
+        let section = format!("スライド{}", slide.number);
 
-        for para in failures.absorb(
-            slide_name,
-            extract_paragraphs(&xml, criteria.skip_strikethrough),
-        ) {
-            if let Some(h) =
-                highlight_match(&para, pattern, criteria.ignore_width(), MATCH_CONTEXT_CHARS)
-            {
-                add(
-                    &mut results,
-                    &section,
-                    String::new(),
-                    ItemType::Text,
-                    h,
-                    para,
-                );
-            }
-        }
-
-        for descr in failures.absorb(
-            slide_name,
-            collect_shape_attr_values(&xml, &["cNvPr"], "descr", criteria.exclude_hidden),
-        ) {
-            if let Some(h) = highlight_match(
-                &descr,
-                pattern,
-                criteria.ignore_width(),
-                MATCH_CONTEXT_CHARS,
+        if let Some(xml) = xml.filter(|_| !hidden) {
+            for para in failures.absorb(
+                slide_name,
+                extract_paragraphs(&xml, criteria.skip_strikethrough),
             ) {
-                add(
-                    &mut results,
-                    &section,
-                    "図形(代替テキスト)".to_string(),
-                    ItemType::AltText,
-                    h,
-                    descr,
-                );
+                if let Some(h) =
+                    highlight_match(&para, pattern, criteria.ignore_width(), MATCH_CONTEXT_CHARS)
+                {
+                    add(
+                        &mut results,
+                        &section,
+                        String::new(),
+                        ItemType::Text,
+                        h,
+                        para,
+                    );
+                }
+            }
+
+            for descr in failures.absorb(
+                slide_name,
+                collect_shape_attr_values(&xml, &["cNvPr"], "descr", criteria.exclude_hidden),
+            ) {
+                if let Some(h) = highlight_match(
+                    &descr,
+                    pattern,
+                    criteria.ignore_width(),
+                    MATCH_CONTEXT_CHARS,
+                ) {
+                    add(
+                        &mut results,
+                        &section,
+                        "図形(代替テキスト)".to_string(),
+                        ItemType::AltText,
+                        h,
+                        descr,
+                    );
+                }
+            }
+
+            for name in failures.absorb(
+                slide_name,
+                collect_shape_attr_values(&xml, &["cNvPr"], "name", criteria.exclude_hidden),
+            ) {
+                if let Some(h) =
+                    highlight_match(&name, pattern, criteria.ignore_width(), MATCH_CONTEXT_CHARS)
+                {
+                    add(
+                        &mut results,
+                        &section,
+                        "図形".to_string(),
+                        ItemType::ShapeName,
+                        h,
+                        name,
+                    );
+                }
             }
         }
 
-        for name in failures.absorb(
-            slide_name,
-            collect_shape_attr_values(&xml, &["cNvPr"], "name", criteria.exclude_hidden),
-        ) {
-            if let Some(h) =
-                highlight_match(&name, pattern, criteria.ignore_width(), MATCH_CONTEXT_CHARS)
+        // スライドの rels から、ノート・レイアウト・chart・SmartArt・コメントを辿る。
+        // 非表示のスライドも、ノートとレイアウトの参照は読む
+        let (slide_rels_path, rels) = package.rels_of(&mut zf, slide_name, &mut failures);
+        let mut seen: HashSet<(&str, String)> = HashSet::new();
+        for rel in rels.iter() {
+            let target_lower = rel.target.to_lowercase();
+            let is_xml = target_lower.ends_with(".xml");
+            let mut pick = |role: &'static str, typed: bool, by_name: bool| {
+                package
+                    .pick(
+                        &slide_rels_path,
+                        rel,
+                        Some("ppt/"),
+                        typed,
+                        by_name,
+                        role,
+                        &mut failures,
+                    )
+                    .filter(|entry| seen.insert((role, entry.clone())))
+            };
+            // ここで扱う種類の参照は、名前が一致しても別の役割では読まない
+            let typed_here = [
+                kind::NOTES_SLIDE,
+                kind::SLIDE_LAYOUT,
+                kind::CHART,
+                kind::CHART_EX,
+                kind::DIAGRAM_DATA,
+                kind::COMMENTS,
+                kind::MODERN_COMMENTS,
+            ]
+            .iter()
+            .any(|k| rel.is(k));
+            if let Some(note) = pick("ノート", rel.is(kind::NOTES_SLIDE), false) {
+                let list = referrers.entry(note.clone()).or_insert_with(|| {
+                    notes.push(note);
+                    Vec::new()
+                });
+                list.push(Referrer {
+                    number: slide.number,
+                    hidden,
+                });
+            }
+            slide_layouts.extend(
+                pick("レイアウト", rel.is(kind::SLIDE_LAYOUT), false)
+                    .filter(|layout| seen_slide_layouts.insert(layout.clone())),
+            );
+            if hidden {
+                continue;
+            }
+            // Target は部分一致で見るので、`chart_logo.png` のような画像を拡張子で除く
+            let chart = pick(
+                "グラフ",
+                rel.is(kind::CHART) || rel.is(kind::CHART_EX),
+                !typed_here && is_xml && target_lower.contains("chart"),
+            );
+            let diagram = pick(
+                "図表",
+                rel.is(kind::DIAGRAM_DATA),
+                !typed_here && target_lower.contains("diagrams/data"),
+            );
+            let comment = pick(
+                "コメント",
+                rel.is(kind::COMMENTS) || rel.is(kind::MODERN_COMMENTS),
+                !typed_here && is_xml && target_lower.contains("comment"),
+            );
+            if let Some(chart_path) = chart
+                && let Some(chart_xml) = failures.read(&mut zf, &chart_path)
             {
-                add(
-                    &mut results,
-                    &section,
-                    "図形".to_string(),
-                    ItemType::ShapeName,
-                    h,
-                    name,
-                );
+                for text in failures.absorb(&chart_path, extract_chart_texts(&chart_xml)) {
+                    if let Some(h) = highlight_match(
+                        &text,
+                        pattern,
+                        criteria.ignore_width(),
+                        MATCH_CONTEXT_CHARS,
+                    ) {
+                        add(
+                            &mut results,
+                            &section,
+                            "グラフ".to_string(),
+                            ItemType::Chart,
+                            h,
+                            text,
+                        );
+                    }
+                }
             }
-        }
-
-        // スライドの rels から chart / SmartArt を辿る
-        // slide_name 例: "ppt/slides/slide1.xml"
-        // → rels: "ppt/slides/_rels/slide1.xml.rels"
-        let slide_rels_path = make_rels_path(slide_name);
-        if let Some(rels_xml) = failures.read(&mut zf, &slide_rels_path) {
-            let rels = failures.absorb(&slide_rels_path, parse_rels(&rels_xml));
-            for target in rels.values() {
-                let target_lower = target.to_lowercase();
-                // Target は部分一致で見るので、`chart_logo.png` のような画像を拡張子で除く
-                if target_lower.ends_with(".xml") && target_lower.contains("chart") {
-                    let chart_path = normalize_zip_path(&slide_rels_path, target);
-                    if !chart_path.starts_with("ppt/") {
-                        continue;
-                    }
-                    if let Some(chart_xml) = failures.read(&mut zf, &chart_path) {
-                        for text in failures.absorb(&chart_path, extract_chart_texts(&chart_xml)) {
-                            if let Some(h) = highlight_match(
-                                &text,
-                                pattern,
-                                criteria.ignore_width(),
-                                MATCH_CONTEXT_CHARS,
-                            ) {
-                                add(
-                                    &mut results,
-                                    &section,
-                                    "グラフ".to_string(),
-                                    ItemType::Chart,
-                                    h,
-                                    text,
-                                );
-                            }
-                        }
+            if let Some(diagram_path) = diagram
+                && let Some(diagram_xml) = failures.read(&mut zf, &diagram_path)
+            {
+                for text in failures.absorb(&diagram_path, extract_diagram_texts(&diagram_xml)) {
+                    if let Some(h) = highlight_match(
+                        &text,
+                        pattern,
+                        criteria.ignore_width(),
+                        MATCH_CONTEXT_CHARS,
+                    ) {
+                        add(
+                            &mut results,
+                            &section,
+                            "図表".to_string(),
+                            ItemType::Diagram,
+                            h,
+                            text,
+                        );
                     }
                 }
-                if target_lower.contains("diagrams/data") {
-                    let diagram_path = normalize_zip_path(&slide_rels_path, target);
-                    if !diagram_path.starts_with("ppt/") {
-                        continue;
-                    }
-                    if let Some(diagram_xml) = failures.read(&mut zf, &diagram_path) {
-                        for text in
-                            failures.absorb(&diagram_path, extract_diagram_texts(&diagram_xml))
-                        {
-                            if let Some(h) = highlight_match(
-                                &text,
-                                pattern,
-                                criteria.ignore_width(),
-                                MATCH_CONTEXT_CHARS,
-                            ) {
-                                add(
-                                    &mut results,
-                                    &section,
-                                    "図表".to_string(),
-                                    ItemType::Diagram,
-                                    h,
-                                    text,
-                                );
-                            }
-                        }
-                    }
-                }
-                if target_lower.ends_with(".xml") && target_lower.contains("comment") {
-                    let comment_path = normalize_zip_path(&slide_rels_path, target);
-                    if !comment_path.starts_with("ppt/") {
-                        continue;
-                    }
-                    if let Some(comment_xml) = failures.read(&mut zf, &comment_path) {
-                        for text in
-                            failures.absorb(&comment_path, extract_pptx_comment_texts(&comment_xml))
-                        {
-                            if let Some(h) = highlight_match(
-                                &text,
-                                pattern,
-                                criteria.ignore_width(),
-                                MATCH_CONTEXT_CHARS,
-                            ) {
-                                add(
-                                    &mut results,
-                                    &section,
-                                    "コメント".to_string(),
-                                    ItemType::Comment,
-                                    h,
-                                    text,
-                                );
-                            }
-                        }
+            }
+            if let Some(comment_path) = comment
+                && let Some(comment_xml) = failures.read(&mut zf, &comment_path)
+            {
+                for text in failures.absorb(&comment_path, extract_pptx_comment_texts(&comment_xml))
+                {
+                    if let Some(h) = highlight_match(
+                        &text,
+                        pattern,
+                        criteria.ignore_width(),
+                        MATCH_CONTEXT_CHARS,
+                    ) {
+                        add(
+                            &mut results,
+                            &section,
+                            "コメント".to_string(),
+                            ItemType::Comment,
+                            h,
+                            text,
+                        );
                     }
                 }
             }
@@ -610,42 +850,39 @@ pub fn search_pptx_file_with_warnings(
     }
 
     // ─── 発表者ノートを検索 ───
-    for notes_name in &notes_names {
-        // notesSlideM.xml の M は「M番目に作成されたノートパート」の番号であり、
-        // 対応するスライド番号ではない（OOXML ではパート名は不透明）。
-        // 例: notesSlide1.xml が slide11.xml に対応することがある。
-        // 真の対応関係は notesSlide の rels（relationships/slide の Target）が持つため、
-        // rels を読んで逆引きする。rels が読めない／slide への参照がない場合のみ、
-        // ファイル名由来の番号にフォールバックする
-        // （このフォールバックは rels 逆引きを追加する前の slide_number() ベースの
-        //   挙動をそのまま踏襲するための後方互換目的であり、除外判定にもこの番号を
-        //   そのまま使う。rels が壊れている・欠けている稀なケースでは、この番号が
-        //   実際のスライドと一致せず誤除外／除外漏れが起こり得ることを許容している）。
-        let notes_rels_path = make_rels_path(notes_name);
-        let slide_num = failures
-            .read(&mut zf, &notes_rels_path)
-            .map(|rels_xml| failures.absorb(&notes_rels_path, parse_rels(&rels_xml)))
-            .and_then(|rels| {
-                rels.values()
-                    .find(|target| target.to_lowercase().contains("slides/slide"))
-                    .map(|target| normalize_zip_path(&notes_rels_path, target))
-            })
-            .map(|slide_path| slide_number(&slide_path))
-            .unwrap_or_else(|| slide_number(notes_name));
+    // notesSlideM.xml の M は作成順の番号で、対応するスライド番号ではない
+    let mut unreferenced: Vec<&String> = named_parts(&package, "ppt/notesSlides/notesSlide")
+        .filter(|n| !referrers.contains_key(*n))
+        .collect();
+    unreferenced.sort_by_key(|n| slide_number(n));
+    notes.extend(unreferenced.into_iter().cloned());
 
-        if hidden_slides.contains(&slide_num) {
+    let slide_numbers: HashMap<&str, usize> = slides
+        .iter()
+        .map(|s| (s.entry.as_str(), s.number))
+        .collect();
+    let mut numbered_notes: Vec<(usize, String)> = Vec::new();
+    for note in notes {
+        let number = note_slide_number(
+            &package,
+            &mut zf,
+            &note,
+            referrers.get(&note).map_or(&[], Vec::as_slice),
+            &slide_numbers,
+            &hidden_entries,
+            &mut failures,
+        );
+        numbered_notes.extend(number.map(|n| (n, note)));
+    }
+    // 対応するスライドの番号順
+    numbered_notes.sort_by_key(|(number, _)| *number);
+
+    for (number, note) in &numbered_notes {
+        let Some(xml) = failures.read(&mut zf, note) else {
             continue;
-        }
-        let xml = match failures.read(&mut zf, notes_name) {
-            Some(x) => x,
-            None => continue,
         };
-        let section = format!("スライド{}", slide_num);
-
-        for para in failures.absorb(
-            notes_name,
-            extract_paragraphs(&xml, criteria.skip_strikethrough),
-        ) {
+        let section = format!("スライド{number}");
+        for para in failures.absorb(note, extract_paragraphs(&xml, criteria.skip_strikethrough)) {
             if let Some(h) =
                 highlight_match(&para, pattern, criteria.ignore_width(), MATCH_CONTEXT_CHARS)
             {
@@ -663,23 +900,73 @@ pub fn search_pptx_file_with_warnings(
 
     // ─── マスター/レイアウト系パートを検索 ───
     // 4種とも「ヘッダー・フッタープレースホルダー」＋「それ以外の段落」という同じ構造で、
-    // 差分は ZIP エントリのパス接頭辞とセクション表示名だけなので表で回す。
-    // `_rels/` 除外は接頭辞判定だけでも弾けるが（`ppt/slideMasters/_rels/...` は
-    // `ppt/slideMasters/slideMaster` で始まらない）、意図を残すため条件は落とさない。
-    const MASTER_PARTS: &[(&str, &str)] = &[
-        ("ppt/slideMasters/slideMaster", "スライドマスター"),
-        ("ppt/slideLayouts/slideLayout", "レイアウト"),
-        ("ppt/notesMasters/notesMaster", "ノートマスター"),
-        ("ppt/handoutMasters/handoutMaster", "配布資料マスター"),
-    ];
-    let skip_st = criteria.skip_strikethrough;
-    for (prefix, section) in MASTER_PARTS {
-        let part_names: Vec<String> = names
-            .iter()
-            .filter(|n| n.starts_with(prefix) && n.ends_with(".xml") && !n.contains("/_rels/"))
-            .cloned()
-            .collect();
+    // 差分は参照元の種類、固定の名前の接頭辞、セクション表示名だけ。
+    // どれも、種類と固定の名前の両方で探し、同じパートは 1 回だけ検索する（順は master_order）
+    let mut from_presentation = |kind: Kind, role: &str, prefix: &str| {
+        let found = package.typed(
+            &pres_rels_path,
+            &pres_rels,
+            kind,
+            Some("ppt/"),
+            role,
+            &mut failures,
+        );
+        master_order(&package, found, prefix)
+    };
+    let mut slide_masters = from_presentation(
+        kind::SLIDE_MASTER,
+        "スライドマスター",
+        "ppt/slideMasters/slideMaster",
+    );
+    let mut notes_masters = from_presentation(
+        kind::NOTES_MASTER,
+        "ノートマスター",
+        "ppt/notesMasters/notesMaster",
+    );
+    let mut handout_masters = from_presentation(
+        kind::HANDOUT_MASTER,
+        "配布資料マスター",
+        "ppt/handoutMasters/handoutMaster",
+    );
 
+    let mut seen_masters = HashSet::new();
+    slide_masters.retain(|entry| seen_masters.insert(entry.clone()));
+    // レイアウトは、スライドマスターとスライドの両方から参照される
+    let mut layouts = Vec::new();
+    let mut seen_layouts = HashSet::new();
+    for master in &slide_masters {
+        let (rels_path, rels) = package.rels_of(&mut zf, master, &mut failures);
+        let found = package.typed(
+            &rels_path,
+            &rels,
+            kind::SLIDE_LAYOUT,
+            Some("ppt/"),
+            "レイアウト",
+            &mut failures,
+        );
+        layouts.extend(
+            found
+                .into_iter()
+                .filter(|entry| seen_layouts.insert(entry.clone())),
+        );
+    }
+    layouts.extend(
+        slide_layouts
+            .into_iter()
+            .filter(|entry| seen_layouts.insert(entry.clone())),
+    );
+    let mut layouts = master_order(&package, layouts, "ppt/slideLayouts/slideLayout");
+    layouts.retain(|entry| seen_masters.insert(entry.clone()));
+    notes_masters.retain(|entry| seen_masters.insert(entry.clone()));
+    handout_masters.retain(|entry| seen_masters.insert(entry.clone()));
+
+    let skip_st = criteria.skip_strikethrough;
+    for (section, part_names) in [
+        ("スライドマスター", slide_masters),
+        ("レイアウト", layouts),
+        ("ノートマスター", notes_masters),
+        ("配布資料マスター", handout_masters),
+    ] {
         for part_name in &part_names {
             let Some(xml) = failures.read(&mut zf, part_name) else {
                 continue;
@@ -742,6 +1029,20 @@ impl crate::parser_registry::FileSearcher for PptxParser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 数えるのは、`r:id` のある `sldId` と、根の直下の `sldIdLst` にある `sldId` だけ
+    #[test]
+    fn slide_ids_count_entries_with_a_relationship_or_directly_in_the_list() {
+        let xml = r#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:p14="http://schemas.microsoft.com/office/powerpoint/2010/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+<p:sldMasterIdLst><p:sldMasterId id="1"/><p:sldId id="2"/></p:sldMasterIdLst>
+<p:sldIdLst><p:sldId id="256" r:id="rId1"/><p:sldId id="257"/></p:sldIdLst>
+<p:custShowLst><p:custShow><p:sldId id="258" r:id="rId2"/></p:custShow></p:custShowLst>
+<p:extLst><p:ext><p14:sectionLst><p14:section name="s"><p14:sldIdLst><p14:sldId id="256"/></p14:sldIdLst></p14:section></p14:sectionLst></p:ext></p:extLst>
+</p:presentation>"#;
+        let ids = extract_slide_ids(xml).unwrap();
+        let ids: Vec<_> = ids.iter().map(Option::as_deref).collect();
+        assert_eq!(ids, [Some("rId1"), None, Some("rId2")]);
+    }
 
     /// 段落の外に並んだ `<a:t></a:t>` で、直前の文字列がバッファに積まれないこと。
     /// この分は結果に出ないので、バッファを直接見る

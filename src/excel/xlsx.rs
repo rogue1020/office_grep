@@ -1,4 +1,5 @@
 use regex::Regex;
+use std::collections::HashSet;
 use std::path::Path;
 use std::rc::Rc;
 use zip::ZipArchive;
@@ -12,15 +13,13 @@ use super::xlsx_xml::{
 };
 use crate::criteria::SearchCriteria;
 use crate::matcher::{MATCH_CONTEXT_CHARS, highlight_match};
+use crate::opc::{Package, Unreadable, kind};
 use crate::result::{ItemType, MatchResult};
 use crate::xml_util::{collect_shape_attr_values, extract_chart_texts};
 use crate::zip_util::{
-    PartFailures, make_rels_path, normalize_zip_path, parse_rels, read_doc_props,
-    read_zip_entry_result, require,
+    PartFailures, make_rels_path, parse_rels, read_package_doc_props, read_zip_entry_result,
+    require,
 };
-
-/// ブックの rels。シートの Target はこのパートを基準に解決する
-const WORKBOOK_RELS_PATH: &str = "xl/_rels/workbook.xml.rels";
 
 /// 共有文字列のセルのヒットで作る `full_value` の、1 ファイル（全シート）の合計の上限。
 ///
@@ -142,8 +141,11 @@ fn search_xlsx_with_shared_hit_limit(
         std::fs::File::open(file_path).map_err(|e| format!("ファイルを開けませんでした: {}", e))?;
     let mut zf = ZipArchive::new(file).map_err(|e| format!("ZIP展開失敗: {}", e))?;
 
+    // パートの索引と `_rels/.rels`
+    let package = Package::new(&mut zf, &mut failures);
+
     // --- ドキュメントプロパティ ---
-    for (field, value) in read_doc_props(&mut zf, &mut failures) {
+    for (field, value) in read_package_doc_props(&package, &mut zf, &mut failures) {
         if let Some(h) = highlight_match(
             &value,
             pattern,
@@ -161,12 +163,40 @@ fn search_xlsx_with_shared_hit_limit(
         }
     }
 
+    // --- 本体と、その rels ---
+    // 共有文字列・スタイル・シートの参照元なので、rels の読み取り失敗はファイル全体の Err にする
+    let workbook = package.main_part("xl/", "xl/workbook.xml", &mut failures);
+    let wb_rels_path = make_rels_path(&workbook);
+    let wb_rels_entry = package.entry_or(&wb_rels_path);
+    let wb_rels = match read_zip_entry_result(&mut zf, &wb_rels_entry)? {
+        Some(s) => require(&wb_rels_entry, parse_rels(&s))?,
+        None => Default::default(),
+    };
+    let styles = package.single(
+        &wb_rels_path,
+        &wb_rels,
+        kind::STYLES,
+        "xl/",
+        "xl/styles.xml",
+        "スタイル",
+        &mut failures,
+    );
+    let sst = package.single(
+        &wb_rels_path,
+        &wb_rels,
+        kind::SHARED_STRINGS,
+        "xl/",
+        "xl/sharedStrings.xml",
+        "共有文字列",
+        &mut failures,
+    );
+
     // --- セルスタイル取り消し線インデックス（Phase B）---
     // styles.xml は全セルの解釈を決めるので、読み取り失敗はファイル全体の Err にする
     // （取り消し線や日付の判定が効かないまま、誤ったヒットと取りこぼしを出さない）
     let strike_xf_indices = if criteria.skip_strikethrough {
-        match read_zip_entry_result(&mut zf, "xl/styles.xml")? {
-            Some(s) => require("xl/styles.xml", parse_strike_xf_indices(&s))?,
+        match read_zip_entry_result(&mut zf, &styles)? {
+            Some(s) => require(&styles, parse_strike_xf_indices(&s))?,
             None => std::collections::HashSet::new(),
         }
     } else {
@@ -178,26 +208,22 @@ fn search_xlsx_with_shared_hit_limit(
     // 存在したうえでの読み取りエラー・S-2 の上限超過は検索ヒット漏れを招くため
     // Err として返す。この使い分けのために ZIP を直接開くと S-2 の実読み取り量
     // 制限を自前で持つことになるので、read_zip_entry_result 側に寄せている。
-    let shared_strings: Vec<Rc<str>> = match read_zip_entry_result(&mut zf, "xl/sharedStrings.xml")?
-    {
+    let shared_strings: Vec<Rc<str>> = match read_zip_entry_result(&mut zf, &sst)? {
         None => Vec::new(),
-        Some(s) => require(
-            "xl/sharedStrings.xml",
-            parse_shared_strings(&s, criteria.skip_strikethrough),
-        )?,
+        Some(s) => require(&sst, parse_shared_strings(&s, criteria.skip_strikethrough))?,
     };
 
     // --- シート一覧 ---
     // シート一覧がないと何も探せないので、読み取り失敗はファイル全体の Err にする
-    let workbook_xml = match read_zip_entry_result(&mut zf, "xl/workbook.xml")? {
+    let workbook_xml = match read_zip_entry_result(&mut zf, &workbook)? {
         Some(s) => s,
         None => {
-            return Err(
-                "xl/workbook.xml が見つかりません（ファイルが破損している可能性）".to_string(),
-            );
+            return Err(format!(
+                "{workbook} が見つかりません（ファイルが破損している可能性）"
+            ));
         }
     };
-    let sheets = require("xl/workbook.xml", parse_workbook_sheets(&workbook_xml))?;
+    let sheets = require(&workbook, parse_workbook_sheets(&workbook_xml))?;
     // 名前が空のシートは、workbook.xml での順番を表示する名前にする
     let sheet_labels: Vec<String> = sheets
         .iter()
@@ -214,7 +240,7 @@ fn search_xlsx_with_shared_hit_limit(
     // --- 名前付き範囲（include_formulas=true のとき）---
     if criteria.include_formulas {
         for (refers_to, name, local_sheet_id) in
-            require("xl/workbook.xml", parse_defined_names(&workbook_xml))?
+            require(&workbook, parse_defined_names(&workbook_xml))?
         {
             if let Some(h) =
                 highlight_match(&name, pattern, criteria.ignore_width(), MATCH_CONTEXT_CHARS)
@@ -237,17 +263,10 @@ fn search_xlsx_with_shared_hit_limit(
 
     // --- 日付の判定（DP-PARSER-14）---
     // 取り消し線の集合と違い、オプションに関係なく常に読む
-    let is_1904 = require("xl/workbook.xml", parse_date1904(&workbook_xml))?;
-    let date_xf_indices = match read_zip_entry_result(&mut zf, "xl/styles.xml")? {
-        Some(s) => require("xl/styles.xml", parse_date_xf_indices(&s))?,
+    let is_1904 = require(&workbook, parse_date1904(&workbook_xml))?;
+    let date_xf_indices = match read_zip_entry_result(&mut zf, &styles)? {
+        Some(s) => require(&styles, parse_date_xf_indices(&s))?,
         None => std::collections::HashSet::new(),
-    };
-
-    // --- workbook rels ---
-    // シート本体への参照なので、読み取り失敗はファイル全体の Err にする
-    let wb_rels = match read_zip_entry_result(&mut zf, WORKBOOK_RELS_PATH)? {
-        Some(s) => require(WORKBOOK_RELS_PATH, parse_rels(&s))?,
-        None => Default::default(),
     };
 
     // --- 各シートを処理 ---
@@ -277,7 +296,7 @@ fn search_xlsx_with_shared_hit_limit(
         }
 
         // シートの中身に辿り着けないときは、ヒットが漏れるので通知する（DP-PARSER-16）
-        let Some(sheet_target) = wb_rels.get(rid) else {
+        let Some(sheet_rel) = wb_rels.relationship(rid) else {
             failures.record(
                 sheet_name,
                 format!("シート「{sheet_name}」の参照先がありません"),
@@ -286,15 +305,23 @@ fn search_xlsx_with_shared_hit_limit(
         };
         // Target は相対パス（"worksheets/sheet1.xml"）のほか、絶対パスのこともある
         // （"/xl/worksheets/sheet1.xml"。openpyxl が書く形式）
-        let sheet_path = normalize_zip_path(WORKBOOK_RELS_PATH, sheet_target);
-        // S-5: 期待ディレクトリ外へのパスは拒否
-        if !sheet_path.starts_with("xl/") {
-            failures.record(
-                sheet_name,
-                format!("シート「{sheet_name}」の参照先が xl/ の外にあります"),
-            );
-            continue;
-        }
+        let sheet_path = match package.locate(&wb_rels_path, sheet_rel, Some("xl/")) {
+            Ok(entry) => entry.to_string(),
+            Err(unreadable) => {
+                let reason = match unreadable {
+                    Unreadable::External(_) => "が外部を指しています".to_string(),
+                    // S-5: 期待ディレクトリ外へのパスは拒否
+                    Unreadable::Outside(_) => "が xl/ の外にあります".to_string(),
+                    Unreadable::Missing(path) => format!(" {path} がありません"),
+                    Unreadable::TooLong => "のパスが長すぎます".to_string(),
+                };
+                failures.record(
+                    sheet_name,
+                    format!("シート「{sheet_name}」の参照先{reason}"),
+                );
+                continue;
+            }
+        };
 
         let sheet_xml = match read_zip_entry_result(&mut zf, &sheet_path) {
             Ok(Some(s)) => s,
@@ -450,198 +477,175 @@ fn search_xlsx_with_shared_hit_limit(
             }
         }
 
-        // コメントファイルは sheet rels から辿る
-        let sheet_rels_path = make_rels_path(&sheet_path);
+        // コメント・図形・テーブル・スライサーは sheet rels から辿る。
+        // 種類が一致する参照に加え、Target の部分一致で拾う参照も読む
+        let (sheet_rels_path, rels) = package.rels_of(&mut zf, &sheet_path, &mut failures);
+        // 1 つの rels の中の参照は、同じ役割では 1 回だけ読む
+        let mut seen: HashSet<(&str, String)> = HashSet::new();
+        for rel in rels.iter() {
+            // ここで扱う種類の参照は、名前が一致しても別の役割では読まない
+            let typed_here = [kind::COMMENTS, kind::DRAWING, kind::TABLE, kind::SLICER]
+                .iter()
+                .any(|k| rel.is(k));
+            // Target は部分一致で見るので、`chart_logo.png` のような画像を拡張子で除く
+            let target_lower = rel.target.to_lowercase();
+            let is_xml = target_lower.ends_with(".xml");
+            let mut pick = |role: &'static str, typed: bool, by_name: bool| {
+                package
+                    .pick(
+                        &sheet_rels_path,
+                        rel,
+                        Some("xl/"),
+                        typed,
+                        by_name,
+                        role,
+                        &mut failures,
+                    )
+                    .filter(|entry| seen.insert((role, entry.clone())))
+            };
+            let comment = pick(
+                "コメント",
+                rel.is(kind::COMMENTS),
+                !typed_here && is_xml && target_lower.contains("comments"),
+            );
+            let drawing = pick(
+                "図形",
+                rel.is(kind::DRAWING),
+                !typed_here && is_xml && target_lower.contains("drawing"),
+            );
+            let table = pick(
+                "テーブル",
+                rel.is(kind::TABLE),
+                !typed_here && target_lower.contains("tables/table"),
+            );
+            let slicer = pick(
+                "スライサー",
+                rel.is(kind::SLICER),
+                !typed_here && target_lower.contains("slicers/slicer"),
+            );
 
-        if let Some(rels_xml) = failures.read(&mut zf, &sheet_rels_path) {
-            let rels = failures.absorb(&sheet_rels_path, parse_rels(&rels_xml));
-            for target in rels.values() {
-                // Target は部分一致で見るので、`chart_logo.png` のような画像を拡張子で除く
-                let target_lower = target.to_lowercase();
-                if target_lower.ends_with(".xml") && target_lower.contains("comments") {
-                    let abs_path = normalize_zip_path(&sheet_rels_path, target);
-                    // S-5: 期待ディレクトリ外へのパスは拒否
-                    if !abs_path.starts_with("xl/") {
-                        continue;
-                    }
-                    if let Some(cmt_xml) = failures.read(&mut zf, &abs_path) {
-                        for (cell_ref, text) in
-                            failures.absorb(&abs_path, parse_comments_xml(&cmt_xml))
-                        {
-                            if let Some(h) = highlight_match(
-                                &text,
-                                pattern,
-                                criteria.ignore_width(),
-                                MATCH_CONTEXT_CHARS,
-                            ) {
-                                add(
-                                    &mut results,
-                                    sheet_name,
-                                    cell_ref,
-                                    ItemType::Comment,
-                                    h,
-                                    text,
-                                );
-                            }
-                        }
+            if let Some(abs_path) = comment
+                && let Some(cmt_xml) = failures.read(&mut zf, &abs_path)
+            {
+                for (cell_ref, text) in failures.absorb(&abs_path, parse_comments_xml(&cmt_xml)) {
+                    if let Some(h) = highlight_match(
+                        &text,
+                        pattern,
+                        criteria.ignore_width(),
+                        MATCH_CONTEXT_CHARS,
+                    ) {
+                        add(
+                            &mut results,
+                            sheet_name,
+                            cell_ref,
+                            ItemType::Comment,
+                            h,
+                            text,
+                        );
                     }
                 }
-                if target_lower.ends_with(".xml") && target_lower.contains("drawing") {
-                    let abs_path = normalize_zip_path(&sheet_rels_path, target);
-                    // S-5: 期待ディレクトリ外へのパスは拒否
-                    if !abs_path.starts_with("xl/") {
-                        continue;
-                    }
-                    if let Some(drw_xml) = failures.read(&mut zf, &abs_path) {
-                        for text in failures.absorb(
-                            &abs_path,
-                            extract_drawing_texts(&drw_xml, criteria.skip_strikethrough),
+            }
+            if let Some(abs_path) = drawing {
+                if let Some(drw_xml) = failures.read(&mut zf, &abs_path) {
+                    for text in failures.absorb(
+                        &abs_path,
+                        extract_drawing_texts(&drw_xml, criteria.skip_strikethrough),
+                    ) {
+                        if let Some(h) = highlight_match(
+                            &text,
+                            pattern,
+                            criteria.ignore_width(),
+                            MATCH_CONTEXT_CHARS,
                         ) {
-                            if let Some(h) = highlight_match(
-                                &text,
-                                pattern,
-                                criteria.ignore_width(),
-                                MATCH_CONTEXT_CHARS,
-                            ) {
-                                add(
-                                    &mut results,
-                                    sheet_name,
-                                    "図形".to_string(),
-                                    ItemType::DrawingTextBox,
-                                    h,
-                                    text,
-                                );
-                            }
+                            add(
+                                &mut results,
+                                sheet_name,
+                                "図形".to_string(),
+                                ItemType::DrawingTextBox,
+                                h,
+                                text,
+                            );
                         }
-                        // 代替テキスト（cNvPr の descr 属性）
-                        for descr in failures.absorb(
-                            &abs_path,
-                            collect_shape_attr_values(
-                                &drw_xml,
-                                &["cNvPr"],
-                                "descr",
-                                criteria.exclude_hidden,
-                            ),
+                    }
+                    // 代替テキスト（cNvPr の descr 属性）
+                    for descr in failures.absorb(
+                        &abs_path,
+                        collect_shape_attr_values(
+                            &drw_xml,
+                            &["cNvPr"],
+                            "descr",
+                            criteria.exclude_hidden,
+                        ),
+                    ) {
+                        if let Some(h) = highlight_match(
+                            &descr,
+                            pattern,
+                            criteria.ignore_width(),
+                            MATCH_CONTEXT_CHARS,
                         ) {
-                            if let Some(h) = highlight_match(
-                                &descr,
-                                pattern,
-                                criteria.ignore_width(),
-                                MATCH_CONTEXT_CHARS,
-                            ) {
-                                add(
-                                    &mut results,
-                                    sheet_name,
-                                    "図形(代替テキスト)".to_string(),
-                                    ItemType::AltText,
-                                    h,
-                                    descr,
-                                );
-                            }
-                        }
-                        // 図形名（cNvPr の name 属性）
-                        for name in failures.absorb(
-                            &abs_path,
-                            collect_shape_attr_values(
-                                &drw_xml,
-                                &["cNvPr"],
-                                "name",
-                                criteria.exclude_hidden,
-                            ),
-                        ) {
-                            if let Some(h) = highlight_match(
-                                &name,
-                                pattern,
-                                criteria.ignore_width(),
-                                MATCH_CONTEXT_CHARS,
-                            ) {
-                                add(
-                                    &mut results,
-                                    sheet_name,
-                                    "図形".to_string(),
-                                    ItemType::ShapeName,
-                                    h,
-                                    name,
-                                );
-                            }
+                            add(
+                                &mut results,
+                                sheet_name,
+                                "図形(代替テキスト)".to_string(),
+                                ItemType::AltText,
+                                h,
+                                descr,
+                            );
                         }
                     }
-                    // drawing rels から chart を辿る
-                    // abs_path 例: "xl/drawings/drawing1.xml"
-                    // → rels: "xl/drawings/_rels/drawing1.xml.rels"
-                    let drw_rels_path = make_rels_path(&abs_path);
-                    if let Some(drw_rels_xml) = failures.read(&mut zf, &drw_rels_path) {
-                        let drw_rels = failures.absorb(&drw_rels_path, parse_rels(&drw_rels_xml));
-                        for chart_target in drw_rels.values() {
-                            let chart_target_lower = chart_target.to_lowercase();
-                            if chart_target_lower.ends_with(".xml")
-                                && chart_target_lower.contains("chart")
-                            {
-                                let chart_path = normalize_zip_path(&drw_rels_path, chart_target);
-                                if !chart_path.starts_with("xl/") {
-                                    continue;
-                                }
-                                if let Some(chart_xml) = failures.read(&mut zf, &chart_path) {
-                                    for text in failures
-                                        .absorb(&chart_path, extract_chart_texts(&chart_xml))
-                                    {
-                                        if let Some(h) = highlight_match(
-                                            &text,
-                                            pattern,
-                                            criteria.ignore_width(),
-                                            MATCH_CONTEXT_CHARS,
-                                        ) {
-                                            add(
-                                                &mut results,
-                                                sheet_name,
-                                                "グラフ".to_string(),
-                                                ItemType::Chart,
-                                                h,
-                                                text,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if target_lower.contains("tables/table") {
-                    let table_path = normalize_zip_path(&sheet_rels_path, target);
-                    // S-5: 期待ディレクトリ外へのパスは拒否
-                    if !table_path.starts_with("xl/") {
-                        continue;
-                    }
-                    if let Some(table_xml) = failures.read(&mut zf, &table_path)
-                        && let Some(name) =
-                            failures.absorb(&table_path, parse_table_name(&table_xml))
-                        && let Some(h) = highlight_match(
+                    // 図形名（cNvPr の name 属性）
+                    for name in failures.absorb(
+                        &abs_path,
+                        collect_shape_attr_values(
+                            &drw_xml,
+                            &["cNvPr"],
+                            "name",
+                            criteria.exclude_hidden,
+                        ),
+                    ) {
+                        if let Some(h) = highlight_match(
                             &name,
                             pattern,
                             criteria.ignore_width(),
                             MATCH_CONTEXT_CHARS,
-                        )
-                    {
-                        add(
-                            &mut results,
-                            sheet_name,
-                            "(テーブル名)".to_string(),
-                            ItemType::TableName,
-                            h,
-                            name,
-                        );
+                        ) {
+                            add(
+                                &mut results,
+                                sheet_name,
+                                "図形".to_string(),
+                                ItemType::ShapeName,
+                                h,
+                                name,
+                            );
+                        }
                     }
                 }
-                if target_lower.contains("slicers/slicer") {
-                    let slicer_path = normalize_zip_path(&sheet_rels_path, target);
-                    // S-5: 期待ディレクトリ外へのパスは拒否
-                    if !slicer_path.starts_with("xl/") {
+                // drawing rels から chart を辿る
+                // abs_path 例: "xl/drawings/drawing1.xml"
+                // → rels: "xl/drawings/_rels/drawing1.xml.rels"
+                let (drw_rels_path, drw_rels) = package.rels_of(&mut zf, &abs_path, &mut failures);
+                let mut seen_charts = HashSet::new();
+                for chart_rel in drw_rels.iter() {
+                    let chart_target_lower = chart_rel.target.to_lowercase();
+                    let Some(chart_path) = package.pick(
+                        &drw_rels_path,
+                        chart_rel,
+                        Some("xl/"),
+                        chart_rel.is(kind::CHART) || chart_rel.is(kind::CHART_EX),
+                        chart_target_lower.ends_with(".xml")
+                            && chart_target_lower.contains("chart"),
+                        "グラフ",
+                        &mut failures,
+                    ) else {
+                        continue;
+                    };
+                    if !seen_charts.insert(chart_path.clone()) {
                         continue;
                     }
-                    if let Some(slicer_xml) = failures.read(&mut zf, &slicer_path) {
-                        for name in failures.absorb(&slicer_path, parse_slicer_names(&slicer_xml)) {
+                    if let Some(chart_xml) = failures.read(&mut zf, &chart_path) {
+                        for text in failures.absorb(&chart_path, extract_chart_texts(&chart_xml)) {
                             if let Some(h) = highlight_match(
-                                &name,
+                                &text,
                                 pattern,
                                 criteria.ignore_width(),
                                 MATCH_CONTEXT_CHARS,
@@ -649,13 +653,49 @@ fn search_xlsx_with_shared_hit_limit(
                                 add(
                                     &mut results,
                                     sheet_name,
-                                    "(スライサー名)".to_string(),
-                                    ItemType::Slicer,
+                                    "グラフ".to_string(),
+                                    ItemType::Chart,
                                     h,
-                                    name,
+                                    text,
                                 );
                             }
                         }
+                    }
+                }
+            }
+            if let Some(table_path) = table
+                && let Some(table_xml) = failures.read(&mut zf, &table_path)
+                && let Some(name) = failures.absorb(&table_path, parse_table_name(&table_xml))
+                && let Some(h) =
+                    highlight_match(&name, pattern, criteria.ignore_width(), MATCH_CONTEXT_CHARS)
+            {
+                add(
+                    &mut results,
+                    sheet_name,
+                    "(テーブル名)".to_string(),
+                    ItemType::TableName,
+                    h,
+                    name,
+                );
+            }
+            if let Some(slicer_path) = slicer
+                && let Some(slicer_xml) = failures.read(&mut zf, &slicer_path)
+            {
+                for name in failures.absorb(&slicer_path, parse_slicer_names(&slicer_xml)) {
+                    if let Some(h) = highlight_match(
+                        &name,
+                        pattern,
+                        criteria.ignore_width(),
+                        MATCH_CONTEXT_CHARS,
+                    ) {
+                        add(
+                            &mut results,
+                            sheet_name,
+                            "(スライサー名)".to_string(),
+                            ItemType::Slicer,
+                            h,
+                            name,
+                        );
                     }
                 }
             }

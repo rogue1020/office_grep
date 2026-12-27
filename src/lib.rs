@@ -8,6 +8,7 @@ pub mod folder_check;
 pub mod matcher;
 pub mod odf;
 pub mod office_opener;
+mod opc;
 pub mod parser_registry;
 pub mod pdf;
 pub mod powerpoint;

@@ -93,6 +93,7 @@ mod nesting_and_empty_elements;
 mod odf_integration;
 mod odf_styles;
 mod office_integration;
+mod part_names;
 mod pdf_memory;
 mod pdf_table_duplicate;
 mod pptx_parser;
