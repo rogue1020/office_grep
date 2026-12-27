@@ -276,10 +276,7 @@ fn is_slide_hidden(xml: &str) -> Result<bool, Truncated<bool>> {
             Err(e) => {
                 return Err(Truncated {
                     partial: false,
-                    cause: XmlTruncated::Malformed {
-                        pos: reader.buffer_position(),
-                        message: e.to_string(),
-                    },
+                    cause: XmlTruncated::malformed(reader.buffer_position(), &e),
                 });
             }
             _ => {}

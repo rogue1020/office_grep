@@ -1146,6 +1146,19 @@ pub enum XmlTruncated {
     TooDeep { limit: usize },
 }
 
+/// 構文エラーの文言の文字数の上限。quick-xml の文言には要素名がそのまま入る
+const MAX_SYNTAX_ERROR_CHARS: usize = 200;
+
+impl XmlTruncated {
+    /// quick-xml のエラーから作る。文言は `MAX_SYNTAX_ERROR_CHARS` 文字までにする。
+    pub(crate) fn malformed(pos: u64, err: &quick_xml::Error) -> Self {
+        XmlTruncated::Malformed {
+            pos,
+            message: crate::zip_util::shorten_middle(err.to_string(), MAX_SYNTAX_ERROR_CHARS),
+        }
+    }
+}
+
 impl std::fmt::Display for XmlTruncated {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -1294,10 +1307,7 @@ pub(crate) fn run_xml_loop_with(
                 break XmlTruncated::UnexpectedEof { open: depth };
             }
             Err(e) => {
-                break XmlTruncated::Malformed {
-                    pos: reader.buffer_position(),
-                    message: e.to_string(),
-                };
+                break XmlTruncated::malformed(reader.buffer_position(), &e);
             }
             _ => {}
         }
@@ -2069,6 +2079,27 @@ mod truncation_tests {
         assert_eq!(map_partial(ok(vec!["a", "b"]), len).unwrap(), 2);
         let t = map_partial(err(vec!["a"], 3), len).unwrap_err();
         assert_eq!((t.partial, t.cause), (1, eof(3)));
+    }
+
+    #[test]
+    fn malformed_message_is_bounded_and_keeps_both_ends() {
+        let name = "a".repeat(100_000);
+        let mut handler = Recorder::default();
+        let Err(XmlTruncated::Malformed { message, .. }) =
+            run_xml_loop(&format!("<r><{name}>x</b></r>"), &mut handler)
+        else {
+            panic!("構文エラーになるはず");
+        };
+        let short = {
+            let mut handler = Recorder::default();
+            match run_xml_loop("<r><a>x</b></r>", &mut handler) {
+                Err(XmlTruncated::Malformed { message, .. }) => message,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(message.chars().count(), 200, "{message}");
+        assert_eq!(message[..10], short[..10]);
+        assert!(message.ends_with(&short[short.len() - 3..]), "{message}");
     }
 
     #[test]

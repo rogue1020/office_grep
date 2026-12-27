@@ -41,6 +41,40 @@ const MAX_REPORTED_PART_FAILURES: usize = 5;
 /// 保持する理由の数の上限。超えたことだけを覚え、超えたぶんは保持しない
 const MAX_RECORDED_PART_FAILURES: usize = 100;
 
+/// 保持する理由 1 件の文字数の上限。パート名やシート名はファイルの中の文字列なので、
+/// いくらでも長くできる
+const MAX_REASON_CHARS: usize = 500;
+
+/// `max` 文字を超える文字列の中ほどを `…` に置き換えて、`max` 文字にする。
+///
+/// 理由の文は、長い名前の後に失敗の内容が続くことが多いので、末尾も残す。
+pub(crate) fn shorten_middle(s: String, max: usize) -> String {
+    let chars = s.chars().count();
+    if chars <= max {
+        return s;
+    }
+    let head = max / 2;
+    let tail = max - head - 1;
+    s.chars()
+        .take(head)
+        .chain(std::iter::once('…'))
+        .chain(s.chars().skip(chars - tail))
+        .collect()
+}
+
+/// 記録のキーを `MAX_REASON_CHARS` 文字程度に収める。長いキーどうしを混同しないように、
+/// 切ったときは元のキーのハッシュ値を付ける。
+fn bounded_key(key: &str) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let short = shorten_middle(key.to_string(), MAX_REASON_CHARS);
+    if short == key {
+        return short;
+    }
+    let mut hasher = DefaultHasher::new();
+    key.hash(&mut hasher);
+    format!("{short}{:016x}", hasher.finish())
+}
+
 /// 読めなかったパートの記録。失敗してもファイルの検索を続けられるパートを
 /// [`PartFailures::read`] で読み、最後に [`PartFailures::into_warnings`] で
 /// スキップ一覧に載せる警告にする（`ARCHITECTURE.md` DP-PARSER-16）。
@@ -82,8 +116,10 @@ impl PartFailures {
     }
 
     fn insert(&mut self, key: &str, reason: String) {
-        if self.by_part.len() < MAX_RECORDED_PART_FAILURES || self.by_part.contains_key(key) {
-            self.by_part.insert(key.to_string(), reason);
+        let key = bounded_key(key);
+        if self.by_part.len() < MAX_RECORDED_PART_FAILURES || self.by_part.contains_key(&key) {
+            self.by_part
+                .insert(key, shorten_middle(reason, MAX_REASON_CHARS));
         } else {
             self.overflowed = true;
         }
@@ -1241,6 +1277,46 @@ mod truncation_failure_tests {
         let a = warnings[0].find("a.xml").expect("a.xml");
         let b = warnings[0].find("b.xml").expect("b.xml");
         assert!(a < b, "{warnings:?}");
+    }
+
+    #[test]
+    fn shorten_middle_keeps_both_ends_within_the_limit() {
+        let s = |v: &str| v.to_string();
+        assert_eq!(shorten_middle(s("あいうえお"), 5), "あいうえお");
+        assert_eq!(shorten_middle(s("あいうえおか"), 5), "あい…おか");
+        assert_eq!(shorten_middle(s("abcdefg"), 6), "abc…fg");
+        assert_eq!(shorten_middle(s(""), 5), "");
+    }
+
+    #[test]
+    fn recorded_reasons_and_keys_are_bounded() {
+        let long = "あ".repeat(10_000);
+        let mut failures = PartFailures::default();
+        failures.record(&long, format!("シート「{long}」の参照先がありません"));
+        let _ = failures.absorb(&format!("{long}.xml"), truncated(vec![], eof(1)));
+        failures.record_with(|| format!("{long} の参照先が長すぎます"));
+        for (key, reason) in &failures.by_part {
+            assert!(key.chars().count() <= MAX_REASON_CHARS + 20, "{key}");
+            assert_eq!(reason.chars().count(), MAX_REASON_CHARS);
+        }
+        let warning = only_warning(failures);
+        for end in [
+            "」の参照先がありません",
+            "XML が途中で壊れています（1 個の要素が閉じられないまま終わっています）",
+            " の参照先が長すぎます",
+        ] {
+            assert!(warning.contains(end), "{warning}");
+        }
+    }
+
+    #[test]
+    fn long_keys_that_differ_only_in_the_middle_are_separate_entries() {
+        let key = |c: &str| format!("{}{c}{}", "a".repeat(5_000), "a".repeat(5_000));
+        let mut failures = PartFailures::default();
+        failures.record(&key("x"), "理由x".into());
+        failures.record(&key("y"), "理由y".into());
+        failures.record(&key("x"), "理由x".into());
+        assert_eq!(failures.by_part.len(), 2);
     }
 
     /// `n` 件の別々のパートを記録した [`PartFailures`]

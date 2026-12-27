@@ -851,6 +851,15 @@ fn build_thread_pool(
     }
 }
 
+/// スキップ一覧・対象外一覧に載せる理由 1 件の文字数の上限。ファイルの中の文字列が入ることが
+/// あり、一覧は検索が終わっても残る。`PartFailures` の警告（5 件分）は切らない大きさにする
+const MAX_LISTED_REASON_CHARS: usize = 3_000;
+
+/// 理由の文を、一覧に載せる長さに収める。
+fn listed_reason(reason: String) -> String {
+    crate::zip_util::shorten_middle(reason, MAX_LISTED_REASON_CHARS)
+}
+
 /// ファイル検索の失敗理由を対応する `SearchMsg` に振り分けて送る。
 ///
 /// 並列パスと逐次パスで完全に同一の処理なのでここに集約する。
@@ -865,10 +874,10 @@ fn send_file_error(
     let relative = relative_display_path(file_path, &criteria.folder_path);
     match reason {
         FileSearchError::Binary(msg) => {
-            let _ = sender.send(SearchMsg::NotTarget(relative, msg));
+            let _ = sender.send(SearchMsg::NotTarget(relative, listed_reason(msg)));
         }
         FileSearchError::Skipped(msg) => {
-            let _ = sender.send(SearchMsg::Skipped(relative, msg));
+            let _ = sender.send(SearchMsg::Skipped(relative, listed_reason(msg)));
         }
     }
 }
@@ -885,7 +894,7 @@ fn send_file_warnings(
     }
     let relative = relative_display_path(file_path, &criteria.folder_path);
     for w in warnings {
-        let _ = sender.send(SearchMsg::Skipped(relative.clone(), w));
+        let _ = sender.send(SearchMsg::Skipped(relative.clone(), listed_reason(w)));
     }
 }
 
@@ -1316,6 +1325,30 @@ mod tests {
             ..Default::default()
         };
         assert!(main_search_patterns(&empty).is_err());
+    }
+
+    #[test]
+    fn reasons_sent_to_the_lists_are_bounded() {
+        let (tx, rx) = mpsc::channel();
+        let criteria = SearchCriteria::default();
+        let path = Path::new("a.xlsx");
+        let long = || format!("先頭{}末尾", "あ".repeat(10_000));
+        send_file_warnings(&tx, &criteria, path, vec![long()]);
+        send_file_error(&tx, &criteria, path, FileSearchError::Skipped(long()));
+        send_file_error(&tx, &criteria, path, FileSearchError::Binary(long()));
+        drop(tx);
+        let got: Vec<String> = rx
+            .iter()
+            .map(|m| match m {
+                SearchMsg::Skipped(_, r) | SearchMsg::NotTarget(_, r) => r,
+                _ => panic!("理由以外が届いた"),
+            })
+            .collect();
+        assert_eq!(got.len(), 3);
+        for r in got {
+            assert_eq!(r.chars().count(), 3_000);
+            assert!(r.starts_with("先頭") && r.ends_with("末尾"));
+        }
     }
 
     #[test]

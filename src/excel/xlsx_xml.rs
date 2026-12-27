@@ -120,10 +120,7 @@ pub(crate) fn parse_date1904(xml: &str) -> Result<bool, Truncated<bool>> {
                 break XmlTruncated::UnexpectedEof { open: depth };
             }
             Err(e) => {
-                break XmlTruncated::Malformed {
-                    pos: reader.buffer_position(),
-                    message: e.to_string(),
-                };
+                break XmlTruncated::malformed(reader.buffer_position(), &e);
             }
             _ => {}
         }
