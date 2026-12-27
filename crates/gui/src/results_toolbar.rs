@@ -6,8 +6,8 @@
 use egui::{Align, Color32, Layout, RichText, TextStyle, Ui};
 
 use crate::app::{
-    AppState, PROGRESS_BAR_WIDTH, SKIPPED_LIST_MAX_HEIGHT, SkippedTab, ViewMode, show_skipped_list,
-    term_hits_note,
+    AppState, PROGRESS_BAR_WIDTH, SKIPPED_LIST_MAX_HEIGHT, SkippedTab, ViewMode,
+    show_not_target_list, show_skipped_list, term_hits_note,
 };
 use office_grep::app_logic::shorten_path;
 
@@ -24,6 +24,10 @@ const FILTER_WIDTH_NARROW: f32 = 110.0;
 const PROCESSING_FILE_MIN_WIDTH: f32 = 120.0;
 /// 幅の見積もりの誤差（丸め・枠線）を吸収する余裕。足りないよりはみ出すほうが悪いので多めに取る。
 const FIT_SLACK: f32 = 8.0;
+/// 対象外・スキップのポップオーバーの中身の幅。見出しの開閉やスクロールで変わらないように固定する。
+const SKIPPED_LIST_WIDTH: f32 = 620.0;
+/// ポップオーバーとウィンドウの端の間に残す幅（枠と余白のぶんを含む）。
+const SKIPPED_LIST_WINDOW_MARGIN: f32 = 40.0;
 
 /// 絞り込み欄のアクセシブルな名前。
 pub(crate) const FILTER_FIELD_LABEL: &str = "結果を絞り込み";
@@ -43,7 +47,7 @@ pub(crate) fn rerun_label(n: usize) -> String {
 /// ツールバー各要素の幅（layout_no_wrap で測った値）。
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ToolbarWidths {
-    /// 省かない要素（ドリルダウン表示・件数・ファイル数と秒・スキップ）と要素間の余白の合計。
+    /// 省かない要素（ドリルダウン表示・件数・ファイル数と秒）と要素間の余白の合計。
     pub fixed: f32,
     pub badges: f32,
     pub terms: f32,
@@ -52,6 +56,9 @@ pub(crate) struct ToolbarWidths {
     pub toggle: f32,
     pub rerun_full: f32,
     pub rerun_icon: f32,
+    /// エラー・対象外のボタン。`skip_short` は省くときの幅（片方しか無ければ `skip_full` と同じ）。
+    pub skip_full: f32,
+    pub skip_short: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,15 +67,18 @@ pub(crate) struct ToolbarPlan {
     pub terms: bool,
     pub filter_narrow: bool,
     pub rerun_icon: bool,
+    pub skip_compact: bool,
 }
 
-/// spec §5-4 の順で省く: 形式バッジ → 語ごとの表示 → 絞り込み欄を狭く → 再検索をアイコンに。
+/// spec §5-4 の順で省く: 形式バッジ → 語ごとの表示 → 絞り込み欄を狭く → 再検索をアイコンに →
+/// エラー・対象外のボタンを短く。
 pub(crate) fn toolbar_plan(w: &ToolbarWidths, available: f32) -> ToolbarPlan {
     let mut p = ToolbarPlan {
         badges: true,
         terms: true,
         filter_narrow: false,
         rerun_icon: false,
+        skip_compact: false,
     };
     let total = |p: &ToolbarPlan| {
         w.fixed
@@ -85,12 +95,18 @@ pub(crate) fn toolbar_plan(w: &ToolbarWidths, available: f32) -> ToolbarPlan {
             } else {
                 w.rerun_full
             }
+            + if p.skip_compact {
+                w.skip_short
+            } else {
+                w.skip_full
+            }
     };
-    let steps: [fn(&mut ToolbarPlan); 4] = [
+    let steps: [fn(&mut ToolbarPlan); 5] = [
         |p| p.badges = false,
         |p| p.terms = false,
         |p| p.filter_narrow = true,
         |p| p.rerun_icon = true,
+        |p| p.skip_compact = true,
     ];
     for step in steps {
         if total(&p) <= available {
@@ -111,6 +127,22 @@ fn text_width(ui: &Ui, text: &str, style: &TextStyle) -> f32 {
 /// ボタンの幅（文字幅 + 左右の余白）。
 fn button_width(ui: &Ui, text: &str) -> f32 {
     text_width(ui, text, &TextStyle::Button) + 2.0 * ui.spacing().button_padding.x
+}
+
+/// エラー・対象外のボタンの文言と、幅が足りないときの短い文言。件数が 0 の側は出さない。
+fn skip_button_texts(errors: usize, not_target: usize) -> (String, String) {
+    let full = match (errors, not_target) {
+        (0, 0) => String::new(),
+        (e, 0) => format!("⚠ エラー {e} 件"),
+        (0, n) => format!("対象外 {n} 件"),
+        (e, n) => format!("⚠ エラー {e} 件 · 対象外 {n} 件"),
+    };
+    let short = if errors > 0 && not_target > 0 {
+        format!("⚠ {errors} · 📁 {not_target}")
+    } else {
+        full.clone()
+    };
+    (full, short)
 }
 
 /// 結果ツールバーを描く。`draw_app` が `Panel::top` の中で呼ぶ。
@@ -194,7 +226,9 @@ fn done_row(ui: &mut Ui, state: &mut AppState) {
     let has_results = !state.search.results.is_empty();
     let filtering = !state.result_filename_filter.is_empty();
     let drill_n = state.drilldown_files.len();
-    let skip_n = state.search.skipped_files.len() + state.search.not_target_files.len();
+    let err_n = state.search.skipped_files.len();
+    let nt_n = state.search.not_target_files.len();
+    let skip_n = err_n + nt_n;
 
     let drill_text = format!("🔍 {drill_n} ファイルに限定中");
     let release_text = "解除";
@@ -211,7 +245,7 @@ fn done_row(ui: &mut Ui, state: &mut AppState) {
         Some(secs) => format!("{} ファイル · {secs:.1} 秒", summary.matched_files),
         None => format!("{} ファイル", summary.matched_files),
     };
-    let skip_text = format!("⚠ スキップ {skip_n} 件");
+    let (skip_text, skip_short_text) = skip_button_texts(err_n, nt_n);
     // 形式別の内訳（0 件の形式は出さない）。ラベルは行のバッジ（`format_badge`）と同じ。
     let badges: Vec<(&str, &str, usize)> = [
         ("XLS", "Excel", summary.excel_hits),
@@ -243,10 +277,13 @@ fn done_row(ui: &mut Ui, state: &mut AppState) {
     } else {
         0.0
     };
-    let skip_w = if skip_n > 0 {
-        button_width(ui, &skip_text) + sp
+    let (skip_full, skip_short) = if skip_n > 0 {
+        (
+            button_width(ui, &skip_text) + sp,
+            button_width(ui, &skip_short_text) + sp,
+        )
     } else {
-        0.0
+        (0.0, 0.0)
     };
     let widths = ToolbarWidths {
         fixed: drill_w
@@ -254,7 +291,6 @@ fn done_row(ui: &mut Ui, state: &mut AppState) {
             + sp
             + text_width(ui, &stats_text, &small)
             + sp
-            + skip_w
             + FIT_SLACK,
         badges: badges
             .iter()
@@ -271,6 +307,8 @@ fn done_row(ui: &mut Ui, state: &mut AppState) {
         toggle: button_width(ui, VIEW_GROUPED_LABEL) + button_width(ui, VIEW_LIST_LABEL) + sp,
         rerun_full: button_width(ui, &rerun_name),
         rerun_icon: button_width(ui, "⟳"),
+        skip_full,
+        skip_short,
     };
     let plan = if has_results {
         toolbar_plan(&widths, ui.available_width())
@@ -281,6 +319,7 @@ fn done_row(ui: &mut Ui, state: &mut AppState) {
             terms: true,
             filter_narrow: false,
             rerun_icon: false,
+            skip_compact: false,
         }
     };
 
@@ -346,7 +385,18 @@ fn done_row(ui: &mut Ui, state: &mut AppState) {
         let btn = ui
             .scope_builder(
                 egui::UiBuilder::new().scope_id(egui::Id::unique("skipped_button")),
-                |ui| ui.button(skip_text),
+                |ui| {
+                    if !plan.skip_compact || skip_short_text == skip_text {
+                        return ui.button(&skip_text);
+                    }
+                    // 短くしても、読み上げる名前とホバーは長い文言のままにする
+                    let enabled = ui.is_enabled();
+                    let resp = ui.button(&skip_short_text);
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, enabled, &skip_text)
+                    });
+                    resp.on_hover_text(&skip_text)
+                },
             )
             .inner;
         skipped_popover(&btn, state);
@@ -470,14 +520,14 @@ fn done_row(ui: &mut Ui, state: &mut AppState) {
     );
 }
 
-/// 「⚠ スキップ N 件」のポップオーバー。Area なのでレイアウトを押さない。
+/// エラー・対象外の件数のボタンが開くポップオーバー。Area なのでレイアウトを押さない。
 fn skipped_popover(btn: &egui::Response, state: &mut AppState) {
     egui::Popup::from_toggle_button_response(btn)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| show_skipped_contents(ui, state, SKIPPED_LIST_MAX_HEIGHT));
 }
 
-/// スキップ一覧の中身（エラー / 対象外の 2 タブ + 仮想化された一覧）。
+/// ポップオーバーの中身（エラー / 対象外の 2 タブ + 仮想化された一覧）。
 pub(crate) fn show_skipped_contents(ui: &mut Ui, state: &mut AppState, max_height: f32) {
     let err_count = state.search.skipped_files.len();
     let nt_count = state.search.not_target_files.len();
@@ -492,6 +542,8 @@ pub(crate) fn show_skipped_contents(ui: &mut Ui, state: &mut AppState, max_heigh
     } else {
         state.skipped_tab
     };
+    let window_width = ui.ctx().content_rect().width();
+    ui.set_width(SKIPPED_LIST_WIDTH.min(window_width - SKIPPED_LIST_WINDOW_MARGIN));
     ui.horizontal(|ui| {
         if err_count > 0
             && ui
@@ -515,18 +567,19 @@ pub(crate) fn show_skipped_contents(ui: &mut Ui, state: &mut AppState, max_heigh
         }
     });
     match tab {
-        SkippedTab::Errors => show_skipped_list(
-            ui,
-            "skipped_errors_grid",
-            &state.search.skipped_files,
-            max_height,
-        ),
-        SkippedTab::NotTarget => show_skipped_list(
-            ui,
-            "skipped_nt_grid",
-            &state.search.not_target_files,
-            max_height,
-        ),
+        SkippedTab::Errors => {
+            let items = &state.search.skipped_files;
+            let order = state.skipped_cache.error_order(items);
+            show_skipped_list(ui, items, order, max_height);
+        }
+        SkippedTab::NotTarget => {
+            let items = &state.search.not_target_files;
+            let list = state.skipped_cache.not_target_list(items);
+            if let Some(group) = show_not_target_list(ui, items, list, max_height) {
+                state.skipped_cache.toggle(group);
+                ui.ctx().request_repaint();
+            }
+        }
     }
 }
 
@@ -536,9 +589,10 @@ mod tests {
     use crate::app::show_skipped_list;
     use crate::input_panel::{CHIP_ADVANCED, RESET_LABEL};
     use crate::test_support::{
-        EXCEL_HIT_CELL_LABEL, app_harness, default_window, min_window, state_with_one_excel_hit,
+        EXCEL_HIT_CELL_LABEL, app_harness, click_at, default_window, drawn_text_colors, min_window,
+        state_with_one_excel_hit,
     };
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
     use std::path::PathBuf;
 
     fn widths() -> ToolbarWidths {
@@ -551,6 +605,8 @@ mod tests {
             toggle: 110.0,
             rerun_full: 170.0,
             rerun_icon: 28.0,
+            skip_full: 0.0,
+            skip_short: 0.0,
         }
     }
 
@@ -564,7 +620,8 @@ mod tests {
                 badges: true,
                 terms: true,
                 filter_narrow: false,
-                rerun_icon: false
+                rerun_icon: false,
+                skip_compact: false
             }
         );
         assert_eq!(
@@ -573,7 +630,8 @@ mod tests {
                 badges: false,
                 terms: true,
                 filter_narrow: false,
-                rerun_icon: false
+                rerun_icon: false,
+                skip_compact: false
             }
         );
         let no_badges = full - w.badges;
@@ -583,7 +641,8 @@ mod tests {
                 badges: false,
                 terms: false,
                 filter_narrow: false,
-                rerun_icon: false
+                rerun_icon: false,
+                skip_compact: false
             }
         );
         let no_terms = no_badges - w.terms;
@@ -593,7 +652,8 @@ mod tests {
                 badges: false,
                 terms: false,
                 filter_narrow: true,
-                rerun_icon: false
+                rerun_icon: false,
+                skip_compact: false
             }
         );
         let narrow = no_terms - (w.filter_full - w.filter_narrow);
@@ -603,7 +663,8 @@ mod tests {
                 badges: false,
                 terms: false,
                 filter_narrow: true,
-                rerun_icon: true
+                rerun_icon: true,
+                skip_compact: false
             }
         );
     }
@@ -627,8 +688,12 @@ mod tests {
         format!("bad{i}.docx")
     }
 
-    fn skip_button_label(n: usize) -> String {
-        format!("⚠ スキップ {n} 件")
+    fn skip_button_label(errors: usize, not_target: usize) -> String {
+        match (errors, not_target) {
+            (e, 0) => format!("⚠ エラー {e} 件"),
+            (0, n) => format!("対象外 {n} 件"),
+            (e, n) => format!("⚠ エラー {e} 件 · 対象外 {n} 件"),
+        }
     }
 
     /// 上限に当たるだけのスキップ件数。`SKIPPED_LIST_MAX_HEIGHT` / 行ピッチ より多ければよい。
@@ -685,7 +750,7 @@ mod tests {
                     "閉じているのに一覧の行が描かれている（{case}）"
                 );
 
-                h.get_by_label(&skip_button_label(count)).click();
+                h.get_by_label(&skip_button_label(count, 0)).click();
                 h.run();
                 let opened = h.get_by_label(EXCEL_HIT_CELL_LABEL).rect().bottom();
                 assert_eq!(closed, opened, "一覧を開くと 1 行目が動く（{case}）");
@@ -717,7 +782,7 @@ mod tests {
             h.query_by_label_contains("XLS 19999").is_some(),
             "前提: 広い幅では形式バッジが出ている"
         );
-        h.get_by_label(&skip_button_label(999)).click();
+        h.get_by_label(&skip_button_label(999, 0)).click();
         h.run_steps(3);
         assert!(
             h.query_by_label("x0.xlsx").is_some(),
@@ -764,10 +829,11 @@ mod tests {
             .build_ui(move |ui| {
                 crate::theme::configure_context(ui.ctx());
                 let top = ui.cursor().top();
+                let order: Vec<usize> = (0..count).collect();
                 show_skipped_list(
                     ui,
-                    "t",
                     &state.search.skipped_files,
+                    &order,
                     SKIPPED_LIST_MAX_HEIGHT,
                 );
                 h2.set(ui.min_rect().bottom() - top);
@@ -832,12 +898,16 @@ mod tests {
     fn assert_toolbar_fits(state: AppState, case: &str) {
         let mut h = app_harness(min_window(), state);
         h.run_steps(3);
-        assert_toolbar_parts_fit(&h, case);
+        assert_toolbar_parts_fit(&h, &skip_button_label(999, 0), case);
     }
 
     /// スキップから右寄せの部品までが重ならず、再検索の右端が最小ウィンドウ内に収まる。
-    fn assert_toolbar_parts_fit(h: &egui_kittest::Harness<'static, AppState>, case: &str) {
-        let skip = h.get_by_label(&skip_button_label(999)).rect();
+    fn assert_toolbar_parts_fit(
+        h: &egui_kittest::Harness<'static, AppState>,
+        skip_label: &str,
+        case: &str,
+    ) {
+        let skip = h.get_by_label(skip_label).rect();
         let filter = h.get_by_label(FILTER_FIELD_LABEL).rect();
         let grouped = h.get_by_label(VIEW_GROUPED_LABEL).rect();
         let list = h.get_by_label(VIEW_LIST_LABEL).rect();
@@ -913,7 +983,7 @@ mod tests {
         h.run_steps(3);
         let drill = h.get_by_label("🔍 9999 ファイルに限定中").rect();
         let release = h.get_by_label("解除").rect();
-        let skip = h.get_by_label(&skip_button_label(999)).rect();
+        let skip = h.get_by_label(&skip_button_label(999, 0)).rect();
         assert!(
             drill.right() <= release.left(),
             "限定中と解除が重なる（{case}）"
@@ -922,7 +992,7 @@ mod tests {
             release.right() <= skip.left(),
             "解除 {release:?} とスキップ {skip:?} が重なる（{case}）"
         );
-        assert_toolbar_parts_fit(&h, &case);
+        assert_toolbar_parts_fit(&h, &skip_button_label(999, 0), &case);
     }
 
     #[test]
@@ -1406,7 +1476,7 @@ mod tests {
 
         // ツールバー: 左の情報（限定中・スキップ）と右寄せの部品が重ならず、ウィンドウ内。
         let drill = h.get_by_label("🔍 1 ファイルに限定中").rect();
-        let skip = h.get_by_label(&skip_button_label(999)).rect();
+        let skip = h.get_by_label(&skip_button_label(999, 0)).rect();
         let filter = h.get_by_label(FILTER_FIELD_LABEL).rect();
         let rerun = h.get_by_label_contains("ファイルで再検索").rect();
         assert!(
@@ -1424,5 +1494,474 @@ mod tests {
             "再検索ボタンの右端 {} がウィンドウ外",
             rerun.right()
         );
+    }
+
+    // ─── 対象外・スキップの件数のボタンと、理由ごとの一覧 ───
+
+    /// エラーが `errors` 件、対象外が `not_target` 件の完了状態。結果 1 件つき。
+    fn state_with_counts(errors: usize, not_target: usize) -> AppState {
+        let mut state = state_with_skipped(errors);
+        state.search.not_target_files = (0..not_target)
+            .map(|i| (format!("n{i}.png"), "理由".to_owned()))
+            .collect();
+        state
+    }
+
+    #[test]
+    fn skip_button_shows_only_the_kinds_that_exist() {
+        for (errors, not_target, want) in [
+            (3, 128, "⚠ エラー 3 件 · 対象外 128 件"),
+            (3, 0, "⚠ エラー 3 件"),
+            (0, 128, "対象外 128 件"),
+        ] {
+            let mut h = app_harness(default_window(), state_with_counts(errors, not_target));
+            h.run();
+            assert!(h.query_by_label(want).is_some(), "{want:?} が出ていない");
+            assert!(
+                !drawn_text_colors(&h, want).is_empty(),
+                "{want:?} が描かれていない"
+            );
+        }
+    }
+
+    #[test]
+    fn toolbar_plan_shortens_the_skip_button_last() {
+        let w = ToolbarWidths {
+            skip_full: 200.0,
+            skip_short: 60.0,
+            ..widths()
+        };
+        let all_omitted = w.fixed + w.filter_narrow + w.toggle + w.rerun_icon + w.skip_full;
+        let p = toolbar_plan(&w, all_omitted);
+        assert!(p.rerun_icon && !p.skip_compact);
+        let p = toolbar_plan(&w, all_omitted - 1.0);
+        assert!(p.rerun_icon && p.skip_compact);
+    }
+
+    /// 最大桁の件数に、対象外 5 桁を足した状態。
+    fn state_with_longest_toolbar_and_not_target(all_hit: bool, cancelled: bool) -> AppState {
+        let mut state = state_with_longest_toolbar(all_hit, cancelled);
+        state.search.not_target_files = (0..99_999)
+            .map(|i| (format!("n{i}.png"), "理由".to_owned()))
+            .collect();
+        state
+    }
+
+    fn assert_toolbar_fits_with_not_target(all_hit: bool, cancelled: bool, drilled_down: bool) {
+        let mut state = state_with_longest_toolbar_and_not_target(all_hit, cancelled);
+        if drilled_down {
+            state.drilldown_files = (0..9_999)
+                .map(|i| PathBuf::from(format!("C:/tmp/d{i}.xlsx")))
+                .collect();
+        }
+        let case = format!(
+            "対象外 99999 / ドリルダウン {drilled_down} / 全語ヒット {all_hit} / 中断 {cancelled}"
+        );
+        let mut h = app_harness(min_window(), state);
+        h.run_steps(3);
+        let label = skip_button_label(999, 99_999);
+        if drilled_down {
+            let release = h.get_by_label("解除").rect();
+            let skip = h.get_by_label(&label).rect();
+            assert!(
+                release.right() <= skip.left(),
+                "解除とボタンが重なる（{case}）"
+            );
+        }
+        assert_toolbar_parts_fit(&h, &label, &case);
+    }
+
+    #[test]
+    fn toolbar_fits_the_minimum_width_with_many_not_target_files() {
+        assert_toolbar_fits_with_not_target(false, true, false);
+    }
+
+    #[test]
+    fn toolbar_fits_the_minimum_width_while_drilled_down_with_many_not_target_files() {
+        assert_toolbar_fits_with_not_target(false, true, true);
+    }
+
+    /// 幅が足りないと短い文言になるが、アクセシブルな名前とホバーは長い文言のまま。
+    #[test]
+    fn skip_button_shortens_but_keeps_its_name_and_hover() {
+        let long = skip_button_label(999, 99_999);
+        let short = "⚠ 999 · 📁 99999";
+        let mut state = state_with_longest_toolbar_and_not_target(false, false);
+        state.drilldown_files = vec![PathBuf::from("C:/tmp/d.xlsx")];
+        let mut h = app_harness(min_window(), state);
+        h.run_steps(3);
+        assert!(
+            !drawn_text_colors(&h, short).is_empty(),
+            "短い文言が出ていない"
+        );
+        assert!(drawn_text_colors(&h, &long).is_empty());
+
+        h.get_by_label(&long).hover();
+        h.run_steps(5);
+        assert!(
+            !drawn_text_colors(&h, &long).is_empty(),
+            "ホバーに長い文言が出ていない"
+        );
+
+        let mut wide = app_harness(
+            egui::vec2(1600.0, min_window().y),
+            state_with_longest_toolbar_and_not_target(false, false),
+        );
+        wide.run_steps(3);
+        assert!(!drawn_text_colors(&wide, &long).is_empty());
+        assert!(drawn_text_colors(&wide, short).is_empty());
+    }
+
+    /// 短い文言に変わっても、ポップオーバーは閉じない。
+    #[test]
+    fn skipped_popover_stays_open_while_the_button_shortens() {
+        let wide = egui::vec2(1600.0, min_window().y);
+        let mut h = app_harness(
+            wide,
+            state_with_longest_toolbar_and_not_target(false, false),
+        );
+        h.run_steps(3);
+        h.get_by_label(&skip_button_label(999, 99_999)).click();
+        h.run_steps(3);
+        assert!(h.query_by_label("x0.xlsx").is_some(), "前提: 開いている");
+
+        for size in [min_window(), wide] {
+            h.set_size(size);
+            h.run_steps(3);
+            assert!(h.query_by_label("x0.xlsx").is_some(), "閉じた（{size:?}）");
+        }
+    }
+
+    const REASON_A: &str = "理由A";
+    const REASON_B: &str = "理由B";
+
+    fn header_label(reason: &str, n: usize) -> String {
+        format!("{reason}  {n} 件")
+    }
+
+    /// 対象外が理由 A を `a` 件、理由 B を `b` 件持つ状態（エラーは無い）。
+    fn state_with_reasons(a: usize, b: usize) -> AppState {
+        let mut state = state_with_one_excel_hit();
+        state.search.not_target_files = (0..a)
+            .map(|i| (format!("a{i:05}.png"), REASON_A.to_owned()))
+            .chain((0..b).map(|i| (format!("b{i:05}.png"), REASON_B.to_owned())))
+            .collect();
+        state
+    }
+
+    /// ポップオーバーを開いたハーネス。
+    fn open_popover(size: egui::Vec2, state: AppState) -> egui_kittest::Harness<'static, AppState> {
+        let errors = state.search.skipped_files.len();
+        let not_target = state.search.not_target_files.len();
+        let mut h = app_harness(size, state);
+        h.run();
+        h.get_by_label(&skip_button_label(errors, not_target))
+            .click();
+        h.run();
+        h
+    }
+
+    fn is_expanded(h: &egui_kittest::Harness<'static, AppState>, label: &str) -> Option<bool> {
+        h.get_by_label(label).accesskit_node().data().is_expanded()
+    }
+
+    #[test]
+    fn not_target_headers_start_closed_and_open_on_click() {
+        let mut h = open_popover(default_window(), state_with_reasons(3, 2));
+        let a = header_label(REASON_A, 3);
+        let b = header_label(REASON_B, 2);
+        assert_eq!(is_expanded(&h, &a), Some(false));
+        assert_eq!(is_expanded(&h, &b), Some(false));
+        assert!(h.query_by_label("a00000.png").is_none());
+        assert!(!drawn_text_colors(&h, &format!("▶ {a}")).is_empty());
+        assert!(
+            h.get_by_label(&a).rect().top() < h.get_by_label(&b).rect().top(),
+            "件数の多い理由が上"
+        );
+
+        // 見出しは行全体を押せる
+        let rect = h.get_by_label(&a).rect();
+        assert!(
+            rect.width() > 500.0,
+            "見出しが行の幅いっぱいでない: {rect:?}"
+        );
+        click_at(&h, egui::pos2(rect.right() - 4.0, rect.center().y));
+        h.run();
+        assert_eq!(is_expanded(&h, &a), Some(true));
+        assert_eq!(is_expanded(&h, &b), Some(false));
+        assert!(h.query_by_label("a00000.png").is_some());
+        assert!(h.query_by_label("b00000.png").is_none());
+        assert!(!drawn_text_colors(&h, &format!("▼ {a}")).is_empty());
+        assert!(
+            h.get_by_label("a00000.png").rect().left() > h.get_by_label(&a).rect().left() + 10.0,
+            "ファイルは字下げする"
+        );
+
+        h.get_by_label(&a).click();
+        h.run();
+        assert_eq!(is_expanded(&h, &a), Some(false));
+        assert!(h.query_by_label("a00000.png").is_none());
+    }
+
+    #[test]
+    fn a_single_reason_starts_open_and_can_be_closed() {
+        let mut h = open_popover(default_window(), state_with_reasons(3, 0));
+        let a = header_label(REASON_A, 3);
+        assert_eq!(is_expanded(&h, &a), Some(true));
+        assert!(h.query_by_label("a00000.png").is_some());
+
+        h.get_by_label(&a).click();
+        h.run_steps(4);
+        assert_eq!(is_expanded(&h, &a), Some(false), "閉じた後に開き直さない");
+        assert!(h.query_by_label("a00000.png").is_none());
+    }
+
+    /// `label` の見出しにフォーカスが移るまで Tab を押す。
+    fn tab_to(h: &mut egui_kittest::Harness<'static, AppState>, label: &str) {
+        for _ in 0..40 {
+            h.key_press(egui::Key::Tab);
+            h.run();
+            if h.get_by_label(label).is_focused() {
+                return;
+            }
+        }
+        panic!("{label:?} に Tab で移れない");
+    }
+
+    #[test]
+    fn not_target_headers_are_toggled_from_the_keyboard() {
+        let mut h = open_popover(default_window(), state_with_reasons(3, 2));
+        let a = header_label(REASON_A, 3);
+        tab_to(&mut h, &a);
+        for key in [egui::Key::Enter, egui::Key::Space] {
+            h.key_press(key);
+            h.run();
+            assert_eq!(is_expanded(&h, &a), Some(true), "{key:?} で開く");
+            assert!(
+                h.get_by_label(&a).is_focused(),
+                "{key:?} の後もフォーカスが残る"
+            );
+            h.key_press(key);
+            h.run();
+            assert_eq!(is_expanded(&h, &a), Some(false), "{key:?} で閉じる");
+        }
+    }
+
+    /// 開いた理由のファイルが多く、隣の見出しが画面外でも、Tab と Shift+Tab で移れて開閉できる。
+    #[test]
+    fn tab_reaches_headers_outside_the_visible_rows() {
+        let mut h = open_popover(default_window(), state_with_reasons(1_000, 2));
+        let a = header_label(REASON_A, 1_000);
+        let b = header_label(REASON_B, 2);
+        tab_to(&mut h, &a);
+        h.key_press(egui::Key::Enter);
+        h.run();
+        h.key_press(egui::Key::Tab);
+        h.run();
+        assert!(h.get_by_label(&b).is_focused(), "画面外の見出しに移れない");
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert_eq!(is_expanded(&h, &b), Some(true));
+        assert!(
+            h.query_by_label("b00000.png").is_some(),
+            "フォーカスした見出しの位置までスクロールする"
+        );
+
+        h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Tab);
+        h.run();
+        assert!(
+            h.get_by_label(&a).is_focused(),
+            "表示範囲より上の見出しに戻れない"
+        );
+        assert!(
+            h.query_by_label("a00000.png").is_some(),
+            "上の見出しの位置までスクロールする"
+        );
+    }
+
+    #[test]
+    fn a_new_search_resets_the_opened_reasons() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = open_popover(default_window(), state_with_reasons(3, 2));
+        let a = header_label(REASON_A, 3);
+        h.get_by_label(&a).click();
+        h.run();
+        assert_eq!(is_expanded(&h, &a), Some(true), "前提");
+
+        let state = h.state_mut();
+        state.form.folder_path = dir.path().to_string_lossy().into_owned();
+        state.form.search_pattern = "x".to_owned();
+        assert!(state.start_search(), "前提: 検索が始まる");
+        // 実際の検索の結果は使わず、同じ対象外が届いた状態にする。検索中の表示のままだと
+        // ボタンが出ず、完了の通知が届く時機で結果が変わるので、中断してから入れる
+        let fresh = state_with_reasons(3, 2);
+        state.search.cancel();
+        state.search.reset();
+        state.search.search_done = true;
+        state.search.results = fresh.search.results;
+        state.search.not_target_files = fresh.search.not_target_files;
+        h.run_steps(3);
+        if h.query_by_label(&a).is_none() {
+            h.get_by_label(&skip_button_label(0, 5)).click();
+            h.run_steps(3);
+        }
+        assert_eq!(is_expanded(&h, &a), Some(false), "初期状態に戻る");
+    }
+
+    /// ポップオーバーの矩形。
+    fn popover_rect(h: &egui_kittest::Harness<'static, AppState>, inside: &str) -> egui::Rect {
+        let pos = h.get_by_label(inside).rect().center();
+        let layer = h.ctx.layer_id_at(pos).unwrap();
+        h.ctx.memory(|m| m.area_rect(layer.id)).unwrap()
+    }
+
+    /// 長いパスと理由を持つ状態。
+    fn state_with_long_entries() -> AppState {
+        let mut state = state_with_one_excel_hit();
+        let long = "とても長いフォルダ名".repeat(30);
+        state.search.not_target_files = (0..30)
+            .map(|i| (format!("{long}\\n{i:02}.png"), REASON_A.to_owned()))
+            .chain([(format!("{long}\\z.zip"), REASON_B.to_owned())])
+            .collect();
+        state.search.skipped_files = vec![(format!("{long}\\e.docx"), "壊れている".repeat(60))];
+        state.skipped_tab = SkippedTab::NotTarget;
+        state
+    }
+
+    #[test]
+    fn popover_width_does_not_change_and_fits_the_minimum_window() {
+        let mut h = open_popover(min_window(), state_with_long_entries());
+        let a = header_label(REASON_A, 30);
+        let fits = |r: egui::Rect| {
+            assert!(
+                r.left() >= 0.0 && r.right() <= min_window().x && r.bottom() <= min_window().y,
+                "ウィンドウからはみ出す: {r:?}"
+            );
+        };
+        let closed = popover_rect(&h, &a);
+        fits(closed);
+        // 中身の幅に、枠と余白のぶんを足した幅
+        assert!(
+            closed.width() >= SKIPPED_LIST_WIDTH && closed.width() < SKIPPED_LIST_WIDTH + 20.0,
+            "固定の幅になっていない: {closed:?}"
+        );
+        h.get_by_label(&a).click();
+        h.run_steps(4);
+        let opened = popover_rect(&h, &a);
+        fits(opened);
+        assert_eq!(closed.width(), opened.width(), "開閉で幅が変わる");
+
+        let inside = h.get_by_label(&a).rect().center();
+        h.event(egui::Event::PointerMoved(inside));
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -5_000.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: Default::default(),
+        });
+        h.run_steps(4);
+        let b = header_label(REASON_B, 1);
+        let scrolled = popover_rect(&h, &b);
+        fits(scrolled);
+        assert_eq!(closed.width(), scrolled.width(), "スクロールで幅が変わる");
+
+        h.get_by_label("⚠ エラー: 1 件").click();
+        h.run_steps(4);
+        let errors = popover_rect(&h, "⚠ エラー: 1 件");
+        fits(errors);
+        assert_eq!(closed.width(), errors.width(), "タブで幅が変わる");
+    }
+
+    /// 切れたパスと理由は、ホバーで全体が出る。
+    #[test]
+    fn truncated_paths_and_reasons_are_shown_in_full_on_hover() {
+        let long = "とても長いフォルダ名".repeat(30);
+        let path = format!("{long}\\e.docx");
+        let reason = "壊れている".repeat(60);
+        // エラータブの 2 列と、対象外タブのパス
+        for (target, tab) in [
+            (path.as_str(), SkippedTab::Errors),
+            (reason.as_str(), SkippedTab::Errors),
+            (path.as_str(), SkippedTab::NotTarget),
+        ] {
+            let mut state = state_with_one_excel_hit();
+            match tab {
+                SkippedTab::Errors => {
+                    state.search.skipped_files = vec![(path.clone(), reason.clone())];
+                }
+                SkippedTab::NotTarget => {
+                    state.search.not_target_files = vec![(path.clone(), REASON_A.to_owned())];
+                }
+            }
+            let mut h = open_popover(default_window(), state);
+            let count =
+                |h: &egui_kittest::Harness<'static, AppState>| h.query_all_by_label(target).count();
+            let before = count(&h);
+            h.get_by_label(target).hover();
+            h.run_steps(5);
+            assert!(count(&h) > before, "ホバーで全体が出ない");
+        }
+    }
+
+    /// 並べ替えと行の組み立ては、毎フレームは走らない。
+    #[test]
+    fn skipped_lists_are_not_rebuilt_every_frame() {
+        use office_grep::app_logic::skipped_build_runs;
+        let mut state = state_with_reasons(3, 2);
+        state.search.skipped_files = vec![("e.docx".to_owned(), "破損".to_owned())];
+        state.skipped_tab = SkippedTab::NotTarget;
+        let base = skipped_build_runs();
+        let mut h = open_popover(default_window(), state);
+        h.run_steps(4);
+        // 対象外タブ: 並べ替え 1 回 + 行の組み立て 1 回
+        assert_eq!(skipped_build_runs(), base + 2);
+
+        h.get_by_label(&header_label(REASON_A, 3)).click();
+        h.run_steps(4);
+        assert_eq!(skipped_build_runs(), base + 3, "開閉では行だけを作り直す");
+
+        h.get_by_label("⚠ エラー: 1 件").click();
+        h.run_steps(4);
+        assert_eq!(skipped_build_runs(), base + 4);
+        h.get_by_label("📁 対象外: 5 件").click();
+        h.run_steps(4);
+        assert_eq!(skipped_build_runs(), base + 4, "タブの往復では作り直さない");
+
+        h.state_mut()
+            .search
+            .not_target_files
+            .push(("c.png".to_owned(), REASON_A.to_owned()));
+        h.run_steps(4);
+        assert_eq!(skipped_build_runs(), base + 6, "件数が変わったら作り直す");
+        assert_eq!(is_expanded(&h, &header_label(REASON_A, 4)), Some(true));
+    }
+
+    /// 対象外タブは、開いた状態でも行が仮想化されている。
+    #[test]
+    fn open_not_target_groups_are_virtualized() {
+        let layouts = |n: usize| {
+            let mut h = open_popover(default_window(), state_with_reasons(n, 2));
+            h.get_by_label(&header_label(REASON_A, n)).click();
+            h.run_steps(3);
+            assert!(h.query_by_label("a00000.png").is_some(), "前提: 開いている");
+            h.query_all_by_label_contains(".png").count()
+        };
+        let small = layouts(100);
+        let large = layouts(10_000);
+        assert!(large < 30, "描くのは見えている行だけ: {large}");
+        assert_eq!(small, large);
+    }
+
+    /// 対象外タブのエラータブ側も、パス順で出す。
+    #[test]
+    fn errors_tab_lists_paths_in_order_and_keeps_arrival_order_within_a_path() {
+        let mut state = state_with_one_excel_hit();
+        state.search.skipped_files = [("b", "1"), ("A", "2"), ("a", "4"), ("a", "3")]
+            .map(|(p, r)| (p.to_owned(), format!("理由{r}")))
+            .to_vec();
+        let h = open_popover(default_window(), state);
+        let tops = ["理由2", "理由4", "理由3", "理由1"].map(|r| h.get_by_label(r).rect().top());
+        assert!(tops.windows(2).all(|w| w[0] < w[1]), "{tops:?}");
     }
 }

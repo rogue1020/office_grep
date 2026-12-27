@@ -250,6 +250,7 @@ UI フォーム入力・表示制御・ファイル保存通知のみを保持�
 | `ime_committed_this_frame` | `bool` | IME 確定が今フレームで発生したフラグ |
 | `field_left_by_click_this_frame` / `field_left_by_click_last_frame` | `Option<egui::Id>` | 今 / 直前のフレームに、マウスの押下かクリックでフォーカスを失った入力欄（「IME 制御」参照） |
 | `skipped_tab` | `SkippedTab` | スキップ一覧ポップオーバーのタブの記憶（⚠ エラー / 📁 対象外）。開閉は egui が持つので開閉フラグは無い |
+| `skipped_cache` | `SkippedCache` | エラー・対象外の一覧の並べ替え、表示行、開いている理由。件数か開閉が変わったときだけ作り直し、新しい検索で消す（DP-UI-16）。ランタイムのみ |
 | `search_elapsed_secs` | `Option<f64>` | 検索にかかった秒数（完了・中断の時点で確定）。結果ツールバーの表示用 |
 | `result_filename_filter` | `String` | 結果のファイル名絞り込み文字列（結果ツールバーの欄） |
 | `open_path` / `open_office` | `fn` ポインタ | ファイル・フォルダ／Office を開く処理。テストが記録用の関数に差し替える（`test_support`） |
@@ -624,7 +625,7 @@ normalize_zip_path(rels_path, target) -> String   ← ZIP 内パス文字列を�
        └─ start_search(criteria, sender, cancel) でバックグラウンドスレッド起動
 
 バックグラウンドスレッド（searcher.rs）
-  ├─ walk_folder（走査エラーは Skipped、リンクは追跡せず NotTarget: DP-PARSER-13。扱えない名前も NotTarget: DP-PARSER-17）→ 拡張子フィルタ（3層）→ サイズフィルタ（S-6。超過した未知拡張子は先頭でバイナリ判定: DP-PARSER-12）→ グロブフィルタ（S-7）
+  ├─ walk_folder（走査エラーは Skipped、リンクは追跡せず NotTarget、`~$` のファイルも NotTarget: DP-PARSER-13。扱えない名前も NotTarget: DP-PARSER-17）→ 拡張子フィルタ（3層）→ サイズフィルタ（S-6。超過した未知拡張子は先頭でバイナリ判定: DP-PARSER-12）→ グロブフィルタ（S-7）
   │   拡張子フィルタ3層: ①既知Office→収集 ②BINARY_EXTS→「対象外」スキップ ③未知+target_text→収集（NULL判定は後段）
   ├─ .doc/.ppt を seq_files、それ以外を other_files に分離
   ├─ other_files: rayon par_iter → search_file_with_timeout()
@@ -711,11 +712,12 @@ eframe::App::ui(ui, frame)  [app.rs]  ※ egui 0.34: update→ui に移行
        │           │    + Button: キャンセル (Esc)（右寄せの子 Ui を `UiBuilder::scope_id` で id 固定。前の件数・処理中が出入りするため）
        │           └─ 完了後 done_row()（左から）: [🔍 N ファイルに限定中｜解除（ドリルダウン中）]
        │                件数 / 「N ファイル · X.X 秒」/ 語別の「⚠ ヒットなし N 語」「✔ 全 N 語ヒット」
-       │                （term_hits_note()）/ 形式別内訳バッジ（XLS 84 …。表示のみ）/ 「⚠ スキップ N 件」
+       │                （term_hits_note()）/ 形式別内訳バッジ（XLS 84 …。表示のみ）/ 「⚠ エラー N 件 · 対象外 M 件」
        │                （ボタンは `UiBuilder::scope_id` で id 固定。前の形式バッジ・語別表示が幅で出入りするため。
        │                `push_id` は子の自動 id に親のカウンタが混ざるので効かない）
-       │                （ポップオーバー: 2タブ（⚠ エラー / 📁 対象外）。`show_skipped_list` は
-       │                `ScrollArea::show_rows` + `egui::Grid` で行仮想化 → DP-UI-1。上限 SKIPPED_LIST_MAX_HEIGHT）
+       │                （ポップオーバー: 2タブ（⚠ エラー: `show_skipped_list` / 📁 対象外: `show_not_target_list`、
+       │                理由の見出しつき → DP-UI-16）。どちらも `ScrollArea::show_rows` で行仮想化 → DP-UI-1。
+       │                高さの上限 SKIPPED_LIST_MAX_HEIGHT、幅は SKIPPED_LIST_WIDTH に固定）
        │                右寄せ: 絞り込み欄（widgets::ime_text_field_with_id で id 固定。前に出入りする × で自動 id がずれないため）/ × / 「ファイル別｜一覧」トグル
        │                （選ばれていない側にも枠を描き、隙間なく並べて内側の角を落とした 1 組。`selectable_label` は選ばれていない側を
        │                枠のない文字で描き、押せる部品に見えないため。`view_toggle_is_a_segmented_pair`。選ばれている側は色に加えて
@@ -726,8 +728,9 @@ eframe::App::ui(ui, frame)  [app.rs]  ※ egui 0.34: update→ui に移行
        │                「この N ファイルで再検索」。右寄せの子 Ui ごと `UiBuilder::scope_id` で id 固定（左の部品が幅で出入りしても
        │                トグル・再検索のフォーカスが外れないため）。
        │                幅が足りないときの省略は純粋関数 `toolbar_plan`（`ToolbarWidths` は layout_no_wrap の実測）:
-       │                形式バッジ → 語別表示 → 絞り込み欄を 110pt に縮める → 再検索をアイコン化の順。
-       │                省いた情報は件数ラベルのホバーに回す。「⚠ スキップ」と件数は省かない
+       │                形式バッジ → 語別表示 → 絞り込み欄を 110pt に縮める → 再検索をアイコン化 →
+       │                エラーと対象外のボタンを「⚠ N · 📁 M」に縮める（読み上げる名前は変えない）の順。
+       │                省いた情報は件数ラベルのホバーに回す。エラーと対象外の件数は省かない
        │
        ├─ Panel::bottom("status_bar")  Label: ステータス（⚠ 始まりは warn_fg_color）。件数は出さない
        │
@@ -1133,7 +1136,7 @@ UI 再設計（2026-10）で、詳細設定をインラインで開閉する仕�
 
 各パーサーは `file_name` に一時的に basename を入れるが、`search_file()` 最後でルートからの相対パスに差し替える。
 
-相対パスは `searcher::relative_display_path` が作る（結果の `file_name`・スキップ／対象外の通知・走査エラーで共通）。区切りは Windows の `\`（Windows 専用ツールで、検索フォルダ欄やエクスプローラーの表記と揃えるため。2026-10 に `/` から変更）。例: `subdir1\subdir2\報告書.xlsx`。ZIP 内のパス（`zip_util.rs`）は仕様どおり `/` のままで、別物。`\`（0x5C）は数字より大きいので、フォルダ順の並べ替えでは `a\b` が `a1` より後ろに来る（`/` だった頃は前。DP-SORT-1 の連鎖は文字列比較のまま）。
+相対パスは `searcher::relative_display_path` が作る（結果の `file_name`・スキップ／対象外の通知・走査エラーで共通）。検索ルート自体を指すと空になるので、通知では `notice_path` が絶対パスに替える。区切りは Windows の `\`（Windows 専用ツールで、検索フォルダ欄やエクスプローラーの表記と揃えるため。2026-10 に `/` から変更）。例: `subdir1\subdir2\報告書.xlsx`。ZIP 内のパス（`zip_util.rs`）は仕様どおり `/` のままで、別物。`\`（0x5C）は数字より大きいので、フォルダ順の並べ替えでは `a\b` が `a1` より後ろに来る（`/` だった頃は前。DP-SORT-1 の連鎖は文字列比較のまま）。
 
 #### DP-PARSER-5: **ドリルダウン時はフォルダを走査しない**（リンクへの差し替えは調べる: DP-PARSER-17）
 
@@ -1182,7 +1185,8 @@ UI 再設計（2026-10）で、詳細設定をインラインで開閉する仕�
 #### DP-PARSER-13: **フォルダ走査で拾えなかったものは必ず通知する**（`searcher.rs::enumerate_target_files` / `walk_error_msg`）
 
 走査エラー（アクセス拒否のサブフォルダ・存在しないルート等）は `Skipped`（理由「フォルダを読み取れません（OS のエラー文）」）として通知する。以前は `filter_map(|e| e.ok())` で捨てていたため、読めなかったフォルダが「該当なし」と区別できなかった（DP-PARSER-11 と同じ「無言の取りこぼしを作らない」原則）。
-シンボリックリンク・ジャンクションは追跡しない。リンク先が `\\server\share` だと S-9（UNC 拒否）を迂回して SMB 認証が走るため。ツリー内を指すリンクによる重複ヒットも防げる。追跡しないリンクは `NotTarget`（理由「リンク（シンボリックリンク・ジャンクションは追跡しない）」）として通知する。ジャンクションの `file_type` は dir ではなく symlink なので、フォルダ除外パターンはリンクにも名前で適用する（除外したリンクで対象外一覧を埋めないため）。検索ルート自体がリンクの場合は、行き先がローカルなら追跡する（ネットワーク上なら検索を始めない: DP-PARSER-17）。
+シンボリックリンク・ジャンクションは追跡しない。リンク先が `\\server\share` だと S-9（UNC 拒否）を迂回して SMB 認証が走るため。ツリー内を指すリンクによる重複ヒットも防げる。追跡しないリンクは `NotTarget`（理由「リンク（シンボリックリンク・ジャンクションは追跡しない）」）として通知する。ジャンクションの `file_type` は dir ではなく symlink なので、フォルダ除外パターンはリンクにも名前で適用する（除外したリンクで対象外一覧を埋めないため）。検索ルート自体がリンクの場合は、行き先がローカルのフォルダなら中を検索し、対象外には載せない（ネットワーク上なら検索を始めない: DP-PARSER-17）。
+`~$` で始まるファイル（Office の一時ファイル）は、種別の設定に関わらず読まずに `NotTarget` として通知する。拡張子の判定より先に調べる。`~$` で始まるフォルダは走査する。
 **回帰テスト**: `tests/integration/search_conditions.rs` の `test_unreadable_folder_is_reported_as_skipped` / `test_junction_is_not_followed_and_reported_as_not_target` / `test_excluded_junction_is_not_reported`（ジャンクションは管理者権限なしで作れるため、こちらで検証する）。走査エラーのテストは「存在しないルート」で代用しており、サブフォルダのエラーを相対パスで表示する分岐は未テスト（アクセス拒否フォルダを移植性のある形で作れないため）。
 
 #### DP-PARSER-14: **表計算の数値セルは格納値で、日付・時刻の書式のセルは日付の書き方で照合する**（`excel/date_text.rs` / `excel/xlsx_xml.rs::parse_date_xf_indices`・`is_date_format_code`・`parse_date1904`・`parse_sheet_cells_with_dates` / `excel/xls.rs::cell_search_texts`）
@@ -1677,13 +1681,13 @@ egui に依存しないので core 側の高速テストに載る。**テスト�
 
 ### UI 描画
 
-#### DP-UI-1: **スキップ一覧の行仮想化は `ScrollArea::show_rows` が担う**（`app.rs::show_skipped_list`）
+#### DP-UI-1: **スキップ一覧の行仮想化は `ScrollArea::show_rows` が担う**（`app.rs::show_skipped_list`・`show_not_target_list`）
 
 **結論**: スキップ一覧は `ScrollArea::show_rows` で描画する。**行仮想化のための選択であって見た目のためではない**。
 **壊れ方**: 素のループに戻すとレイアウトコストが件数に比例して毎フレームかかる（10万件で 141ms ≒ 7fps。仮想化ありは件数によらず 0.02ms）。**一度この仮想化は失われている** — `TableBuilder::rows()` が同時に仮想化 API でもある点が簡素化の棚卸しから漏れた。
 **回帰テスト**: `app.rs::skipped_panel_tests`（描画図形数ではなくレイアウト済みテキスト数を見る）
 
-エラー/対象外の2タブは同じ2列リストなので1関数に集約し、`show_rows`（可視行の範囲だけを渡す API）で描画する。**`show_rows` は行仮想化のための選択であって見た目のためではない** —`ScrollArea::show()` + 全件ループに戻すとレイアウトコストが件数に比例して**毎フレーム**かかる（実測: 1千件 1.1ms / 1万件 12ms / 10万件 141ms ≒ 7fps。仮想化ありは件数によらず 0.02ms）。`not_target_files` は検索対象外の拡張子をすべて積むため容易に数万件へ達する。**この仮想化は一度失われている**: 2026-03-24 に `TableBuilder::rows()` で導入したものを、2026-04-09 のコミットが「ソート・行選択・ヘッダーが不要だから `TableBuilder` は過剰」という理由で素のループへ置き換えた。TableBuilder が過剰という判断自体は妥当だったが、**`.rows()` が同時に仮想化 API でもある点が機能の棚卸しから漏れた**。同じ簡素化判断が再び来ても気づけるよう、意図をコメントに明示したうえで回帰テスト（`app.rs::skipped_panel_tests`）で固定する。テストは描画された図形数ではなく**レイアウトされたテキスト数**（`Context::fonts` → `num_galleys_in_cache`）を見る: `ScrollArea` が描画をクリップするため図形数は仮想化の有無で変わらず、コストがかかるのはレイアウト段階だから。行ピッチは `text_style_height(Body)` と `spacing().interact_size.y` の**大きい方**を渡す: `Grid` の行高は `max(ウィジェット高, min_row_height)` で `min_row_height` の既定が `interact_size.y`（= 18.0）であり、Body の行高（フォント次第でおよそ 16）より大きいため下限側が効く。`text_style_height` だけを渡すと約10%短く見積もり、コンテンツ高がスクロール位置によって揺れてスクロールバーのつまみ寸法と最大オフセットが安定しない（行が欠落することはない。`Ui::scope_dyn` が子 Ui の実 `min_rect` でコンテンツ高を上書きするため）。縞模様は `Grid::start_row(range.start)` で絶対行番号に位相を合わせる（可視範囲の先頭から数え直すとスクロール時に縞が反転する）。
+エラータブ（`show_skipped_list`）と対象外タブ（`show_not_target_list`、DP-UI-16）は、どちらも `show_rows`（可視行の範囲だけを渡す API）で描画する。**`show_rows` は行仮想化のための選択であって見た目のためではない** —`ScrollArea::show()` + 全件ループに戻すとレイアウトコストが件数に比例して**毎フレーム**かかる（実測: 1千件 1.1ms / 1万件 12ms / 10万件 141ms ≒ 7fps。仮想化ありは件数によらず 0.02ms）。`not_target_files` は検索対象外の拡張子をすべて積むため容易に数万件へ達する。**この仮想化は一度失われている**: 2026-03-24 に `TableBuilder::rows()` で導入したものを、2026-04-09 のコミットが「ソート・行選択・ヘッダーが不要だから `TableBuilder` は過剰」という理由で素のループへ置き換えた。TableBuilder が過剰という判断自体は妥当だったが、**`.rows()` が同時に仮想化 API でもある点が機能の棚卸しから漏れた**。同じ簡素化判断が再び来ても気づけるよう、意図をコメントに明示したうえで回帰テスト（`app.rs::skipped_panel_tests`）で固定する。テストは描画された図形数ではなく**レイアウトされたテキスト数**（`Context::fonts` → `num_galleys_in_cache`）を見る: `ScrollArea` が描画をクリップするため図形数は仮想化の有無で変わらず、コストがかかるのはレイアウト段階だから。行ピッチは `text_style_height(Body)` と `spacing().interact_size.y` の**大きい方**にし、行の矩形も同じ高さで確保する（`skipped_list_metrics`）。`show_rows` に渡す高さと実際の行の高さがずれると、コンテンツ高がスクロール位置によって揺れてスクロールバーのつまみ寸法と最大オフセットが安定しない（行が欠落することはない。`Ui::scope_dyn` が子 Ui の実 `min_rect` でコンテンツ高を上書きするため）。縞模様は絶対行番号の偶奇で決める（可視範囲の先頭から数え直すとスクロール時に縞が反転する）。
 
 #### DP-UI-2: **`#![windows_subsystem = "windows"]`**
 
@@ -1839,6 +1843,15 @@ TextEdit の内側の余白は、0.36 ではウィジェット内の固定値 `(
 **トレードオフ**: 全文の 20,000 文字より後ろにある一致は、抜粋でしか見られない。一致の位置を結果に持たせていないので、一致の周辺を切り出すには UI スレッドで全文を照合し直す必要があり、採らなかった。完了時の並べ替え（1 回だけ）は件数に比例したまま、複数のスレッドで行う（`docs/PERFORMANCE.md`「結果テーブルのソート」）。
 **回帰テスト**: `detail_pane.rs` の `full_text_is_cut_with_a_note_only_above_the_limit` / `full_text_is_marked_once_per_selected_row_and_cleared_by_a_new_search`、`app.rs` の `summary_is_recomputed_only_when_counts_change` / `save_data_shares_the_results_instead_of_copying_them` / `save_data_keeps_the_results_of_when_it_was_taken_after_a_new_search`、`result.rs` の `shared_results_are_copied_only_when_changed`、`search_controller.rs` の `term_hits_counts_each_row_once_and_gives_duplicate_terms_the_same_count`
 **関連**: 抜粋の長さは DP-PARSER-15、行の仮想化は DP-UI-1、1 ファイルのヒットの上限は DP-PARSER-21。
+
+#### DP-UI-16: **対象外の一覧は理由ごとの見出しでまとめ、エラーと対象外の件数は合計しない**（`app.rs::show_not_target_list`・`SkippedCache` / `app_logic.rs::group_by_reason`・`skipped_rows`）
+
+**結論**: 対象外は数万件になりうるが、理由は数種類の固定の文言なので、理由の見出し（件数つき）でまとめ、最初は閉じておく。理由が 1 種類だけなら開いておく。エラーの理由はサイズやページ番号を含みファイルごとに違うので、まとめずにパスと理由の 2 列で出す。ボタンの件数を分けるのは、対処の要るエラーが対象外の件数に埋もれないようにするため。
+**コスト**: 並べ替えとまとめは一覧を開いたときに 1 回だけ行う（2026-12-27、release の実測で 50 万件 約 0.2 秒）。毎フレームの処理は、表示中の行と理由の数にだけ比例する（DP-UI-15）。
+**見出し**: 画面外の見出しも毎フレーム登録する。登録しないと、開いた一覧より下の見出しに Tab で移れない。
+**2 列の幅**: `egui::Grid` は長いパスで列が広がり、スクロールで幅が変わるので使わず、行の矩形を分けて置く。
+**見送った案**: 並べ替えのできる表を別ウィンドウで開く。確認だけの用途には大がかりなため。後から足せるように、まとめる処理は egui に依存しない `app_logic.rs` に置いた。
+**回帰テスト**: `results_toolbar.rs` の `not_target_headers_start_closed_and_open_on_click` / `tab_reaches_headers_outside_the_visible_rows` / `popover_width_does_not_change_and_fits_the_minimum_window` / `skipped_lists_are_not_rebuilt_every_frame`
 
 ### ビルド・依存管理
 

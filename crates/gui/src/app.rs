@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use office_grep::app_logic::{
-    FilterOrderKey, GroupOrder, ResultColumn, ResultRow, SortOrderKey, build_criteria,
-    bundle_grouped_rows, cancel_message, compute_folder_order, compute_sorted_order,
-    drilldown_files, filter_sorted_order,
+    FilterOrderKey, GroupOrder, ReasonGroup, ResultColumn, ResultRow, SkippedRow, SortOrderKey,
+    build_criteria, bundle_grouped_rows, cancel_message, compute_folder_order,
+    compute_sorted_order, drilldown_files, filter_sorted_order, group_by_reason, path_order,
+    skipped_rows,
 };
 use office_grep::result::SharedResults;
 use office_grep::search_controller::{SearchController, SearchSummary};
@@ -235,6 +236,76 @@ pub(crate) enum SkippedTab {
     NotTarget,
 }
 
+/// 対象外タブの、理由ごとのまとまりと表示行。
+pub(crate) struct NotTargetList {
+    /// 作った時点の件数
+    len: usize,
+    pub(crate) groups: Vec<ReasonGroup>,
+    pub(crate) rows: Vec<SkippedRow>,
+}
+
+/// 対象外・スキップの一覧の並べ替えと表示行のキャッシュ。件数か開閉が変わったときだけ作り直し、
+/// 新しい検索で消す（DP-UI-15・DP-UI-16）。
+#[derive(Default)]
+pub(crate) struct SkippedCache {
+    /// エラータブ: (作った時点の件数, パス順の添字)
+    errors: Option<(usize, Vec<usize>)>,
+    not_target: Option<NotTargetList>,
+    /// 開いている理由。`None` は初期状態を決める前
+    open: Option<HashSet<String>>,
+}
+
+impl SkippedCache {
+    pub(crate) fn error_order(&mut self, items: &[(String, String)]) -> &[usize] {
+        if self.errors.as_ref().is_some_and(|(n, _)| *n != items.len()) {
+            self.errors = None;
+        }
+        &self
+            .errors
+            .get_or_insert_with(|| (items.len(), path_order(items)))
+            .1
+    }
+
+    pub(crate) fn not_target_list(&mut self, items: &[(String, String)]) -> &NotTargetList {
+        if self
+            .not_target
+            .as_ref()
+            .is_some_and(|l| l.len != items.len())
+        {
+            self.not_target = None;
+        }
+        let open = &mut self.open;
+        self.not_target.get_or_insert_with(|| {
+            let groups = group_by_reason(items);
+            // 理由が 1 種類だけなら、開いておく
+            let open = open.get_or_insert_with(|| match groups.as_slice() {
+                [only] => HashSet::from([only.reason.clone()]),
+                _ => HashSet::new(),
+            });
+            let rows = skipped_rows(&groups, open);
+            NotTargetList {
+                len: items.len(),
+                groups,
+                rows,
+            }
+        })
+    }
+
+    /// `group` 番目の理由の開閉を切り替えて、表示行を作り直す。
+    pub(crate) fn toggle(&mut self, group: usize) {
+        let (Some(list), Some(open)) = (&mut self.not_target, &mut self.open) else {
+            return;
+        };
+        let Some(g) = list.groups.get(group) else {
+            return;
+        };
+        if !open.remove(&g.reason) {
+            open.insert(g.reason.clone());
+        }
+        list.rows = skipped_rows(&list.groups, open);
+    }
+}
+
 /// 結果の表示形式。トグルは状態だけを変える（検索中の描画は T8 が一覧に固定する）。
 #[derive(PartialEq, Eq, Clone, Copy, Debug, Default)]
 pub(crate) enum ViewMode {
@@ -369,6 +440,8 @@ pub struct AppState {
 
     // ─── スキップ一覧ポップオーバーのタブの記憶（開閉は egui が持つ）───
     pub(crate) skipped_tab: SkippedTab,
+    /// 一覧の並べ替えと表示行。新しい検索で消す。
+    pub(crate) skipped_cache: SkippedCache,
 
     // ─── 検索にかかった秒数（完了・中断の時点で確定。結果ツールバーの表示用）───
     pub(crate) search_elapsed_secs: Option<f64>,
@@ -472,6 +545,7 @@ impl Default for AppState {
             field_left_by_click_this_frame: None,
             field_left_by_click_last_frame: None,
             skipped_tab: SkippedTab::Errors,
+            skipped_cache: SkippedCache::default(),
             search_elapsed_secs: None,
             view_mode: ViewMode::default(),
             result_filename_filter: String::new(),
@@ -818,6 +892,7 @@ impl AppState {
         self.cached_rows = Vec::new();
         self.cached_summary = None;
         self.cached_full_text = None;
+        self.skipped_cache = SkippedCache::default();
         self.collapsed.clear();
         self.collapsed_rev += 1;
         self.selected = None;
@@ -1400,41 +1475,21 @@ pub(crate) fn handle_input_field_enter(ui: &Ui, response: &egui::Response, state
     }
 }
 
-/// スキップ一覧（エラー / 対象外タブ共通）の2列リストを描画する。
+/// 対象外・スキップの一覧の行の高さと、表示の高さ（内容の高さと上限の小さいほう）。
+/// 行が無いか、1 行も入らない予算しか無いときは `None`。
 ///
-/// **`show_rows()` は行仮想化 API であり、見た目のための選択ではない。**
-/// `ScrollArea::show()` + 全件ループに戻すと、レイアウトコストが件数に比例して
-/// **毎フレーム**かかる（実測: 1千件 1.1ms / 1万件 12ms / 10万件 141ms ≒ 7fps）。
-/// `not_target_files` は検索対象外の拡張子をすべて積むため容易に数万件へ達する。
-///
-/// 2026-04-09 のコミットが「ソート・行選択・ヘッダーが不要だから `TableBuilder` は過剰」
-/// という理由で `body.rows()`（= 仮想化 API）ごと素のループへ置き換え、この仮想化を
-/// 意図せず失った経緯がある。TableBuilder が過剰という判断自体は妥当だったが、
-/// `.rows()` が同時に仮想化 API でもある点が見落とされた。
-/// 回帰テスト: `skipped_panel_tests::skipped_panel_rows_are_virtualized`
-pub(crate) fn show_skipped_list(
-    ui: &mut Ui,
-    grid_id: &str,
-    items: &[(String, String)],
-    max_height: f32,
-) {
-    // Grid の行ピッチと show_rows の見積もりを一致させる。ずれるとコンテンツ高が
+/// 本番では常に `SKIPPED_LIST_MAX_HEIGHT`（240）が渡るので、予算不足は起こらない。予算 0 でも
+/// `show_rows` は 1 行ぶんに満たない高さを消費するため、描いても読めないだけになる。
+fn skipped_list_metrics(ui: &Ui, rows: usize, max_height: f32) -> Option<(f32, f32)> {
+    // `show_rows` に渡す行の高さと、実際に確保する行の高さを一致させる。ずれるとコンテンツ高が
     // スクロール位置によって揺れ、スクロールバーのつまみ寸法と最大オフセットが安定しない。
-    //
-    // Grid の行高は `max(ウィジェット高, min_row_height)` で、`min_row_height` の既定は
-    // `interact_size.y`（= 18.0。egui `grid.rs` の `unwrap_or_else`）。
-    // Body の行高（フォント次第でおよそ 16）より大きいため、**下限側が効く**。
-    // `text_style_height` だけを渡すと約10%短く見積もることになる。
+    // Body の行高だけだと、`interact_size.y` を下回って低く見積もる。
     let row_height = ui
         .text_style_height(&egui::TextStyle::Body)
         .max(ui.spacing().interact_size.y);
-    // 1 行も入らない予算しか無いときは描かない（防御）。本番では常に `SKIPPED_LIST_MAX_HEIGHT`（240）が
-    // 渡るのでここには届かない。予算 0 でも `show_rows` は 1 行ぶんに満たない高さを消費するため、
-    // 描いても読めないだけになる。
-    if items.is_empty() || max_height < row_height {
-        return;
+    if rows == 0 || max_height < row_height {
+        return None;
     }
-
     // 高さは「内容の高さと上限の小さいほう」に**固定**する（上下限を同じ値で挟む）。
     // 可用領域に委ねると、パネルの高さが内容から決まる作りと噛み合って不動点にハマり、
     // 既定 `min_scrolled_size`（64px）の床でしか止まらない。修正前はこの床のせいで
@@ -1442,31 +1497,212 @@ pub(crate) fn show_skipped_list(
     // （詳細: `ARCHITECTURE.md`「永続化される UI 状態に注意」）。
     // 回帰テスト: `results_toolbar::tests::skipped_list_viewport_fits_every_row_under_the_cap`
     //
-    // 内容高は `show_rows` の内部式と同じものを使う（`scroll_area.rs:966`:
-    // `(row_height + item_spacing.y) * n - item_spacing.y`）。行間を落とすと
-    // ビューポートが内容より短くなり、上限に当たらない件数でも常にスクロールバーが出て
-    // 最終行が数 px 切れる。
+    // 内容高は `show_rows` の内部式と同じ `(row_height + item_spacing.y) * n - item_spacing.y`。
+    // 行間を落とすと、上限に当たらない件数でも常にスクロールバーが出て最終行が切れる。
     let spacing = ui.spacing().item_spacing.y;
-    let content_height = ((row_height + spacing) * items.len() as f32 - spacing).max(0.0);
-    let height = content_height.min(max_height);
+    let content_height = ((row_height + spacing) * rows as f32 - spacing).max(0.0);
+    Some((row_height, content_height.min(max_height)))
+}
+
+/// 一覧のスクロール領域。高さは [`skipped_list_metrics`] の値に固定し、幅は使える幅いっぱいにする。
+fn skipped_scroll_area(salt: &str, height: f32) -> egui::ScrollArea {
     egui::ScrollArea::vertical()
+        .id_salt(salt)
         .max_height(height)
         .min_scrolled_height(height)
-        .show_rows(ui, row_height, items.len(), |ui, range| {
-            // start_row で縞模様の位相を絶対行番号に合わせる（スクロールで縞が反転しないように）
-            let start = range.start;
-            egui::Grid::new(grid_id)
-                .striped(true)
-                .min_col_width(300.0)
-                .start_row(start)
-                .show(ui, |ui| {
-                    for (path, reason) in &items[range] {
-                        ui.add(egui::Label::new(path).truncate());
-                        ui.label(reason);
-                        ui.end_row();
+        .auto_shrink([false, true])
+}
+
+/// 一覧の 1 行の幅。右端に重ねて描かれるスクロールバーのぶんを空ける。
+fn skipped_row_width(ui: &Ui) -> f32 {
+    (ui.available_width() - ui.spacing().scroll.bar_width).max(0.0)
+}
+
+/// 行の中の `rect` に、切り詰めた 1 行の文字を置く。切れたときはホバーで全体が出る。
+fn skipped_cell(ui: &mut Ui, rect: egui::Rect, text: &str) {
+    let mut cell = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    cell.add(egui::Label::new(text).truncate());
+}
+
+/// 縞模様。絶対の行番号で決めるので、スクロールで縞が反転しない。
+fn skipped_stripe(ui: &Ui, rect: egui::Rect, row: usize) {
+    if row % 2 == 1 {
+        ui.painter()
+            .rect_filled(rect, 0.0, ui.visuals().faint_bg_color);
+    }
+}
+
+/// エラータブの 2 列（パス・理由）の一覧。`order` はパス順の添字。
+///
+/// **`show_rows()` は行仮想化 API であり、見た目のための選択ではない。**
+/// `ScrollArea::show()` + 全件ループに戻すと、レイアウトコストが件数に比例して
+/// **毎フレーム**かかる（実測: 1千件 1.1ms / 1万件 12ms / 10万件 141ms ≒ 7fps）。
+///
+/// 2026-04-09 のコミットが「ソート・行選択・ヘッダーが不要だから `TableBuilder` は過剰」
+/// という理由で `body.rows()`（= 仮想化 API）ごと素のループへ置き換え、この仮想化を
+/// 意図せず失った経緯がある。TableBuilder が過剰という判断自体は妥当だったが、
+/// `.rows()` が同時に仮想化 API でもある点が見落とされた。
+/// 回帰テスト: `skipped_panel_tests::skipped_panel_errors_tab_is_virtualized`
+pub(crate) fn show_skipped_list(
+    ui: &mut Ui,
+    items: &[(String, String)],
+    order: &[usize],
+    max_height: f32,
+) {
+    let Some((row_height, height)) = skipped_list_metrics(ui, order.len(), max_height) else {
+        return;
+    };
+    skipped_scroll_area("skipped_errors", height).show_rows(
+        ui,
+        row_height,
+        order.len(),
+        |ui, range| {
+            let width = skipped_row_width(ui);
+            let gap = ui.spacing().item_spacing.x;
+            let path_width = ((width - gap) / 2.0).floor().max(0.0);
+            for row in range {
+                let (path, reason) = &items[order[row]];
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(width, row_height), egui::Sense::hover());
+                skipped_stripe(ui, rect, row);
+                let (left, mut right) = rect.split_left_right_at_x(rect.left() + path_width);
+                right.min.x = (right.min.x + gap).min(right.max.x);
+                skipped_cell(ui, left, path);
+                skipped_cell(ui, right, reason);
+            }
+        },
+    );
+}
+
+/// 理由の見出し。行全体を押せて、Tab で移動して Enter / Space でも開閉できる。押されたら `true`。
+fn reason_header(
+    ui: &mut Ui,
+    rect: egui::Rect,
+    reason: &str,
+    count: usize,
+    expanded: bool,
+) -> bool {
+    // 画面外の見出しも Tab の移動先にするので、id は並びや位置に依存させない
+    let resp = ui.interact(
+        rect,
+        egui::Id::unique(("skipped_reason_header", reason)),
+        egui::Sense::click(),
+    );
+    let text = format!("{reason}  {count} 件");
+    let enabled = ui.is_enabled();
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::DisclosureTriangle, enabled, &text));
+    ui.ctx()
+        .accesskit_node_builder(resp.id, |node| node.set_expanded(expanded));
+    if resp.gained_focus() && !ui.input(|i| i.pointer.any_pressed() || i.pointer.any_down()) {
+        ui.scroll_to_rect(rect, None);
+    }
+    let clicked = resp.clicked();
+    if !ui.is_rect_visible(rect) {
+        return clicked;
+    }
+    let visuals = *ui.style().interact(&resp);
+    if resp.hovered() || resp.has_focus() {
+        ui.painter().rect(
+            rect,
+            visuals.corner_radius,
+            visuals.weak_bg_fill,
+            visuals.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+    }
+    let glyph = if expanded {
+        crate::results_view::GLYPH_EXPANDED
+    } else {
+        crate::results_view::GLYPH_COLLAPSED
+    };
+    let galley = egui::WidgetText::from(egui::RichText::new(format!("{glyph} {text}")).strong())
+        .into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            (rect.width() - 4.0).max(0.0),
+            egui::TextStyle::Body,
+        );
+    let elided = galley.elided;
+    let pos = egui::pos2(rect.left() + 2.0, rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley(pos, galley, visuals.text_color());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if elided {
+        resp.on_hover_text(text);
+    }
+    clicked
+}
+
+/// 対象外タブの一覧（理由の見出しと、開いた見出しの下のファイル）。押された見出しの
+/// 理由の番号を返す。
+///
+/// ファイルの行は `show_rows` で仮想化する。見出しは理由の数だけなので、画面外のものも毎フレーム
+/// 登録して Tab で移動できるようにする。
+pub(crate) fn show_not_target_list(
+    ui: &mut Ui,
+    items: &[(String, String)],
+    list: &NotTargetList,
+    max_height: f32,
+) -> Option<usize> {
+    let (row_height, height) = skipped_list_metrics(ui, list.rows.len(), max_height)?;
+    // 見出しの行番号。開いている理由のファイル数を足して求める（理由の数に比例）
+    let mut headers = Vec::with_capacity(list.groups.len());
+    let mut row = 0;
+    for (group, g) in list.groups.iter().enumerate() {
+        let expanded = matches!(
+            list.rows.get(row),
+            Some(SkippedRow::Header { expanded: true, .. })
+        );
+        headers.push((row, group, expanded));
+        row += 1 + if expanded { g.indices.len() } else { 0 };
+    }
+
+    let mut toggled = None;
+    skipped_scroll_area("skipped_not_target", height).show_rows(
+        ui,
+        row_height,
+        list.rows.len(),
+        |ui, range| {
+            let width = skipped_row_width(ui);
+            let indent = ui.spacing().indent;
+            let pitch = row_height + ui.spacing().item_spacing.y;
+            let origin = ui.max_rect().min;
+            let rect_of = |row: usize| {
+                let top = origin.y + (row as f32 - range.start as f32) * pitch;
+                egui::Rect::from_min_size(egui::pos2(origin.x, top), egui::vec2(width, row_height))
+            };
+            let mut header = |ui: &mut Ui, &(row, group, expanded): &(usize, usize, bool)| {
+                let g = &list.groups[group];
+                if reason_header(ui, rect_of(row), &g.reason, g.indices.len(), expanded) {
+                    toggled = Some(group);
+                }
+            };
+            // Tab の順が行の順になるように、表示範囲より前の見出しから順に登録する
+            for h in headers.iter().filter(|h| h.0 < range.start) {
+                header(ui, h);
+            }
+            for row in range.clone() {
+                let rect = rect_of(row);
+                ui.allocate_exact_size(egui::vec2(width, row_height), egui::Sense::hover());
+                match list.rows[row] {
+                    SkippedRow::Header { group, expanded } => header(ui, &(row, group, expanded)),
+                    SkippedRow::File { index } => {
+                        skipped_stripe(ui, rect, row);
+                        let mut inner = rect;
+                        inner.min.x = (inner.min.x + indent).min(inner.max.x);
+                        skipped_cell(ui, inner, &items[index].0);
                     }
-                });
-        });
+                }
+            }
+            for h in headers.iter().filter(|h| h.0 >= range.end) {
+                header(ui, h);
+            }
+        },
+    );
+    toggled
 }
 
 /// 統計バー末尾に足す「語ごとのヒット」表示（A2 複数語検索）。

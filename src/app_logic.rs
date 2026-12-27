@@ -1150,6 +1150,90 @@ pub fn build_grouped_rows(
     }
 }
 
+// ─── 対象外・スキップの一覧 ───
+
+/// 一覧の 1 理由ぶん。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReasonGroup {
+    pub reason: String,
+    /// この理由の項目の添字（入力に対するもの）。パス順。
+    pub indices: Vec<usize>,
+}
+
+/// 対象外の一覧の 1 行。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkippedRow {
+    /// `group` は `group_by_reason` の結果の添字。
+    Header { group: usize, expanded: bool },
+    /// `index` は入力の添字。
+    File { index: usize },
+}
+
+thread_local! {
+    static SKIPPED_BUILD_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// これまでにこのスレッドで走った、一覧の並べ替えと行の組み立ての回数（診断用）。
+/// 毎フレーム作り直していないことをテストで確かめるために公開している。
+pub fn skipped_build_runs() -> usize {
+    SKIPPED_BUILD_RUNS.with(|c| c.get())
+}
+
+fn count_skipped_build() {
+    SKIPPED_BUILD_RUNS.with(|c| c.set(c.get() + 1));
+}
+
+/// (パス, 理由) の添字を、パス順（大文字小文字を区別しない。同じなら元の文字列順）に並べる。
+/// 同じパスの項目は届いた順を保つ。
+pub fn path_order(items: &[(String, String)]) -> Vec<usize> {
+    count_skipped_build();
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    // 安定ソートなので、同じパスは添字順のまま残る
+    order.par_sort_by_cached_key(|&i| (items[i].0.to_lowercase(), items[i].0.as_str()));
+    order
+}
+
+/// (パス, 理由) を理由ごとにまとめる。件数の多い順、同数なら理由の文字列順。
+pub fn group_by_reason(items: &[(String, String)]) -> Vec<ReasonGroup> {
+    let mut groups: Vec<ReasonGroup> = Vec::new();
+    let mut positions: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for index in path_order(items) {
+        let reason = items[index].1.as_str();
+        let group = *positions.entry(reason).or_insert_with(|| {
+            groups.push(ReasonGroup {
+                reason: reason.to_owned(),
+                indices: Vec::new(),
+            });
+            groups.len() - 1
+        });
+        groups[group].indices.push(index);
+    }
+    groups.sort_by(|a, b| {
+        b.indices
+            .len()
+            .cmp(&a.indices.len())
+            .then_with(|| a.reason.cmp(&b.reason))
+    });
+    groups
+}
+
+/// 一覧の表示行を作る。`open` にある理由は、見出しの下にファイルの行を並べる。
+pub fn skipped_rows(
+    groups: &[ReasonGroup],
+    open: &std::collections::HashSet<String>,
+) -> Vec<SkippedRow> {
+    count_skipped_build();
+    let mut rows = Vec::new();
+    for (group, g) in groups.iter().enumerate() {
+        let expanded = open.contains(&g.reason);
+        rows.push(SkippedRow::Header { group, expanded });
+        if expanded {
+            rows.extend(g.indices.iter().map(|&index| SkippedRow::File { index }));
+        }
+    }
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2821,5 +2905,95 @@ mod tests {
     fn grouped_rows_empty_visible_is_empty() {
         let rs = vec![at("a.txt", "1行")];
         assert!(build_grouped_rows(&rs, &[], &HashSet::new(), GroupOrder::Sorted).is_empty());
+    }
+
+    fn skipped(items: &[(&str, &str)]) -> Vec<(String, String)> {
+        items
+            .iter()
+            .map(|(p, r)| (p.to_string(), r.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn path_order_ignores_case_then_uses_the_original_text() {
+        let items = skipped(&[("b.txt", ""), ("A.txt", ""), ("a.txt", ""), ("C", "")]);
+        assert_eq!(path_order(&items), [1, 2, 0, 3]);
+    }
+
+    #[test]
+    fn path_order_keeps_arrival_order_for_the_same_path() {
+        let items = skipped(&[("b", "3"), ("a", "2"), ("a", "1"), ("a", "3")]);
+        assert_eq!(path_order(&items), [1, 2, 3, 0]);
+    }
+
+    #[test]
+    fn group_by_reason_orders_by_count_then_reason_and_sorts_paths() {
+        let items = skipped(&[
+            ("z", "少"),
+            ("c", "多"),
+            ("B", "同b"),
+            ("a", "多"),
+            ("y", "同a"),
+            ("b", "多"),
+            ("d", "同b"),
+            ("x", "同a"),
+        ]);
+        let groups = group_by_reason(&items);
+        let got: Vec<(&str, Vec<usize>)> = groups
+            .iter()
+            .map(|g| (g.reason.as_str(), g.indices.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("多", vec![3, 5, 1]),
+                ("同a", vec![7, 4]),
+                ("同b", vec![2, 6]),
+                ("少", vec![0]),
+            ]
+        );
+    }
+
+    #[test]
+    fn group_by_reason_of_nothing_is_empty() {
+        assert!(group_by_reason(&[]).is_empty());
+        assert!(path_order(&[]).is_empty());
+        assert!(skipped_rows(&[], &HashSet::new()).is_empty());
+    }
+
+    #[test]
+    fn skipped_rows_lists_files_only_under_open_reasons() {
+        let items = skipped(&[("b", "x"), ("a", "x"), ("c", "y")]);
+        let groups = group_by_reason(&items);
+        let closed = skipped_rows(&groups, &HashSet::new());
+        assert_eq!(
+            closed,
+            [
+                SkippedRow::Header {
+                    group: 0,
+                    expanded: false
+                },
+                SkippedRow::Header {
+                    group: 1,
+                    expanded: false
+                },
+            ]
+        );
+        let open: HashSet<String> = ["x".to_owned()].into_iter().collect();
+        assert_eq!(
+            skipped_rows(&groups, &open),
+            [
+                SkippedRow::Header {
+                    group: 0,
+                    expanded: true
+                },
+                SkippedRow::File { index: 1 },
+                SkippedRow::File { index: 0 },
+                SkippedRow::Header {
+                    group: 1,
+                    expanded: false
+                },
+            ]
+        );
     }
 }

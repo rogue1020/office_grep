@@ -146,18 +146,24 @@ pub(crate) fn relative_display_path(path: &Path, root: &Path) -> String {
     path.trim_prefix(root).to_string_lossy().into_owned()
 }
 
-/// 走査エラー（アクセス拒否・存在しないルート等）をスキップ通知に変換する。
+/// 対象外・スキップの通知に載せるパス。検索ルートからの相対表記。
 ///
-/// パスは他の通知と同じく検索ルートからの相対表記。ルート自体のエラーは相対パスが
-/// 空になるため、絶対パスのまま表示する。
-fn walk_error_msg(path: &Path, err: &std::io::Error, root: &Path) -> SearchMsg {
+/// ルート自体を指すときは相対パスが空になるため、絶対パスのまま表示する。
+fn notice_path(path: &Path, root: &Path) -> String {
     let relative = relative_display_path(path, root);
-    let shown = if relative.is_empty() {
+    if relative.is_empty() {
         path.to_string_lossy().into_owned()
     } else {
         relative
-    };
-    SearchMsg::Skipped(shown, format!("フォルダを読み取れません（{err}）"))
+    }
+}
+
+/// 走査エラー（アクセス拒否・存在しないルート等）をスキップ通知に変換する。
+fn walk_error_msg(path: &Path, err: &std::io::Error, root: &Path) -> SearchMsg {
+    SearchMsg::Skipped(
+        notice_path(path, root),
+        format!("フォルダを読み取れません（{err}）"),
+    )
 }
 
 /// 名前をそのまま扱えないファイル・フォルダの、対象外の理由。扱えるなら `None`。
@@ -179,6 +185,9 @@ const RESERVED_DEVICE_NAMES: &[&str] = &[
     "COM9", "COM¹", "COM²", "COM³", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8",
     "LPT9", "LPT¹", "LPT²", "LPT³", "CONIN$", "CONOUT$",
 ];
+
+/// Office が編集中に作る一時ファイルを対象外にするときの理由。
+const OFFICE_TEMP_REASON: &str = "Office の一時ファイル（~$ で始まる名前）";
 
 /// リンクを対象外にするときの理由。
 const LINK_REASON: &str = "リンク（シンボリックリンク・ジャンクションは追跡しない）";
@@ -231,8 +240,8 @@ fn walk_folder<E>(
         let _ = sender.send(walk_error_msg(path, err, root));
     };
     let not_target = |path: &Path, reason: &str| {
-        let relative = relative_display_path(path, root);
-        let _ = sender.send(SearchMsg::NotTarget(relative, reason.to_string()));
+        let shown = notice_path(path, root);
+        let _ = sender.send(SearchMsg::NotTarget(shown, reason.to_string()));
     };
 
     let file_type = match std::fs::symlink_metadata(root) {
@@ -240,13 +249,12 @@ fn walk_folder<E>(
         Err(err) => return report(root, &err),
     };
     if file_type.is_symlink() {
-        // 行き先がフォルダなら開く。リンク自体も対象外として通知する（相対パスは空になる）
+        // 行き先がフォルダなら中を検索する。行き先がファイルのときは読まずに対象外にする
         match std::fs::metadata(root) {
             Err(err) => return report(root, &err),
             Ok(meta) => {
-                not_target(root, LINK_REASON);
                 if !meta.is_dir() {
-                    return;
+                    return not_target(root, LINK_REASON);
                 }
             }
         }
@@ -335,7 +343,7 @@ fn enumerate_target_files(
             .restrict_to_files
             .iter()
             .filter(|f| {
-                let relative = || relative_display_path(f, &criteria.folder_path);
+                let relative = || notice_path(f, &criteria.folder_path);
                 let msg = match has_link_below(f, &criteria.folder_path) {
                     Ok(false) => return true,
                     Ok(true) => SearchMsg::NotTarget(relative(), LINK_REASON.to_string()),
@@ -386,22 +394,26 @@ fn enumerate_target_files(
             sender,
             |dir| std::fs::read_dir(dir),
             |path| {
+                let notify = |reason: &str| {
+                    let shown = notice_path(&path, &criteria.folder_path);
+                    let _ = sender.send(SearchMsg::NotTarget(shown, reason.to_string()));
+                };
+                // 拡張子より先に調べる。種別の設定に関わらず、中身は検索しない
                 let name = path.file_name().unwrap_or(path.as_os_str());
                 if name.to_string_lossy().starts_with("~$") {
-                    return;
+                    return notify(OFFICE_TEMP_REASON);
                 }
                 let ext_lower = crate::parser_registry::ext_key(&path);
 
                 if is_target_extension(&ext_lower, criteria) {
                     found.push(path);
                 } else {
-                    let relative = relative_display_path(&path, &criteria.folder_path);
                     let reason = if BINARY_EXTS.contains(&ext_lower.as_str()) {
                         "バイナリ形式（拡張子）"
                     } else {
                         "検索対象外の拡張子"
                     };
-                    let _ = sender.send(SearchMsg::NotTarget(relative, reason.to_string()));
+                    notify(reason);
                 }
             },
         );
@@ -421,7 +433,7 @@ fn enumerate_target_files(
     files.retain(|path| {
         let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         if size > max_bytes {
-            let relative = relative_display_path(path, &criteria.folder_path);
+            let relative = notice_path(path, &criteria.folder_path);
             let ext = crate::parser_registry::ext_key(path);
             let unknown_binary = crate::parser_registry::format_of(&ext).is_none()
                 && crate::parser_registry::head_looks_binary(path).unwrap_or(false);
@@ -871,7 +883,7 @@ fn send_file_error(
     file_path: &std::path::Path,
     reason: FileSearchError,
 ) {
-    let relative = relative_display_path(file_path, &criteria.folder_path);
+    let relative = notice_path(file_path, &criteria.folder_path);
     match reason {
         FileSearchError::Binary(msg) => {
             let _ = sender.send(SearchMsg::NotTarget(relative, listed_reason(msg)));
@@ -892,7 +904,7 @@ fn send_file_warnings(
     if warnings.is_empty() {
         return;
     }
-    let relative = relative_display_path(file_path, &criteria.folder_path);
+    let relative = notice_path(file_path, &criteria.folder_path);
     for w in warnings {
         let _ = sender.send(SearchMsg::Skipped(relative.clone(), listed_reason(w)));
     }
@@ -1413,12 +1425,36 @@ mod tests {
         );
     }
 
+    /// 検索フォルダに指定したファイル自体が読めないときも、空欄にせず絶対パスを載せる。
+    #[test]
+    fn notices_about_a_file_given_as_the_search_folder_show_its_path() {
+        let (tx, rx) = mpsc::channel();
+        let file = "C:\\data\\a.xlsx";
+        let criteria = SearchCriteria {
+            folder_path: PathBuf::from(file),
+            ..Default::default()
+        };
+        let path = Path::new(file);
+        send_file_warnings(&tx, &criteria, path, vec!["警告".to_string()]);
+        send_file_error(&tx, &criteria, path, FileSearchError::Skipped("x".into()));
+        send_file_error(&tx, &criteria, path, FileSearchError::Binary("x".into()));
+        drop(tx);
+        let got: Vec<String> = rx
+            .iter()
+            .map(|m| match m {
+                SearchMsg::Skipped(p, _) | SearchMsg::NotTarget(p, _) => p,
+                _ => panic!("一覧以外の通知が届いた"),
+            })
+            .collect();
+        assert_eq!(got, [file; 3]);
+    }
+
     #[test]
     fn relative_display_path_outside_root_falls_back_to_full_path() {
         let root = Path::new("C:\\data\\root");
         let p = Path::new("C:\\other\\a.txt");
         assert_eq!(relative_display_path(p, root), "C:\\other\\a.txt");
-        // ルート自体は空（walk_error_msg が絶対パス表示に切り替える前提）
+        // ルート自体は空（notice_path が絶対パス表示に切り替える前提）
         assert_eq!(relative_display_path(root, root), "");
     }
 
@@ -2253,11 +2289,91 @@ mod tests {
 
         let (files, msgs) = run_enumerate(&text_criteria(&dir.path().join("a.exe")));
         assert!(files.unwrap().is_empty());
-        assert_eq!(msgs.not_target, pairs(&[("", "バイナリ形式（拡張子）")]));
+        let exe = dir.path().join("a.exe").to_string_lossy().into_owned();
+        assert_eq!(
+            msgs.not_target,
+            pairs(&[(exe.as_str(), "バイナリ形式（拡張子）")])
+        );
 
         let (files, msgs) = run_enumerate(&text_criteria(&dir.path().join("~$a.txt")));
         assert!(files.unwrap().is_empty());
-        assert!(msgs.not_target.is_empty() && msgs.skipped.is_empty());
+        let temp = dir.path().join("~$a.txt").to_string_lossy().into_owned();
+        assert_eq!(msgs.not_target, pairs(&[(temp.as_str(), OFFICE_TEMP)]));
+        assert!(msgs.skipped.is_empty());
+    }
+
+    const OFFICE_TEMP: &str = "Office の一時ファイル（~$ で始まる名前）";
+
+    /// 種別の設定がすべてオフでも `~$` のファイルは通知し、サブフォルダでは相対パスを載せる。
+    #[test]
+    fn enumerate_reports_office_temp_files_even_when_every_type_is_off() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("~$a.docx"), "x").unwrap();
+        std::fs::write(dir.path().join("sub").join("~$b.xlsx"), "x").unwrap();
+        let criteria = SearchCriteria {
+            target_text: false,
+            ..text_criteria(dir.path())
+        };
+
+        let (files, mut msgs) = run_enumerate(&criteria);
+
+        assert!(files.unwrap().is_empty());
+        msgs.not_target.sort();
+        let sub = Path::new("sub").join("~$b.xlsx");
+        let sub = sub.to_string_lossy().into_owned();
+        let mut expected = vec![
+            ("~$a.docx".to_string(), OFFICE_TEMP.to_string()),
+            (sub, OFFICE_TEMP.to_string()),
+        ];
+        expected.sort();
+        assert_eq!(msgs.not_target, expected);
+    }
+
+    /// `~$` の判定は拡張子の判定より先。
+    #[test]
+    fn enumerate_reports_tilde_dollar_exe_as_office_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("~$a.exe"), "x").unwrap();
+
+        let (files, msgs) = run_enumerate(&text_criteria(dir.path()));
+
+        assert!(files.unwrap().is_empty());
+        assert_eq!(
+            msgs.not_target,
+            vec![("~$a.exe".to_string(), OFFICE_TEMP.to_string())]
+        );
+    }
+
+    /// `~$` で始まるフォルダは、今までどおり中を走査する。
+    #[test]
+    fn enumerate_walks_folders_starting_with_tilde_dollar() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("~$d")).unwrap();
+        std::fs::write(dir.path().join("~$d").join("in.txt"), "x").unwrap();
+
+        let (files, msgs) = run_enumerate(&text_criteria(dir.path()));
+
+        assert_eq!(files.unwrap(), [dir.path().join("~$d").join("in.txt")]);
+        assert!(msgs.not_target.is_empty(), "{:?}", msgs.not_target);
+    }
+
+    /// 検索フォルダに指定したファイルが大きすぎるときも、絶対パスを載せる。
+    #[test]
+    fn enumerate_an_oversize_file_given_as_the_search_folder_shows_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("big.txt");
+        std::fs::write(&file, vec![b'x'; 2 * 1024 * 1024]).unwrap();
+        let criteria = SearchCriteria {
+            max_file_size_mb: 1,
+            ..text_criteria(&file)
+        };
+
+        let (files, msgs) = run_enumerate(&criteria);
+
+        assert!(files.unwrap().is_empty());
+        assert_eq!(msgs.skipped.len(), 1, "{:?}", msgs.skipped);
+        assert_eq!(msgs.skipped[0].0, file.to_string_lossy());
     }
 
     /// 起点を調べられないときは、絶対パスのままスキップに載せる。
@@ -2279,7 +2395,7 @@ mod tests {
         assert_root_is_skipped(Path::new(""));
     }
 
-    /// 検索フォルダがリンクなら行き先を開く。リンク自体も、相対パスが空の対象外として通知される。
+    /// 検索フォルダがフォルダへのリンクなら中を検索し、対象外は通知しない。
     #[cfg(windows)]
     #[test]
     fn enumerate_a_junction_given_as_the_search_folder() {
@@ -2291,7 +2407,7 @@ mod tests {
 
         let (files, msgs) = run_enumerate(&text_criteria(&root));
         assert_eq!(files.unwrap(), [root.join("a.txt")]);
-        assert_eq!(msgs.not_target, pairs(&[("", LINK)]));
+        assert!(msgs.not_target.is_empty(), "{:?}", msgs.not_target);
         assert!(msgs.skipped.is_empty(), "{:?}", msgs.skipped);
 
         let dangling = parent.path().join("dangling");
@@ -2312,7 +2428,8 @@ mod tests {
         let (files, msgs) = run_enumerate(&text_criteria(&link));
 
         assert!(files.unwrap().is_empty());
-        assert_eq!(msgs.not_target, pairs(&[("", LINK)]));
+        let shown = link.to_string_lossy().into_owned();
+        assert_eq!(msgs.not_target, pairs(&[(shown.as_str(), LINK)]));
     }
 
     /// サブフォルダを含めないときも、直下の名前とリンクは通知する。
