@@ -418,7 +418,8 @@ fn list_slides(
         );
     }
 
-    let mut rest: Vec<String> = rels
+    // 重複は集める前に除く（長い名前のパートを指す参照の数だけ、記憶域を使わないため）
+    let typed = rels
         .iter()
         .filter(|rel| rel.is(kind::SLIDE) && !listed.contains(rel.id.as_str()))
         .filter_map(|rel| {
@@ -431,11 +432,9 @@ fn list_slides(
                 "スライド",
                 failures,
             )
-        })
-        .collect();
-    rest.extend(named_parts(package, "ppt/slides/slide").cloned());
-    let mut rest: Vec<Slide> = rest
-        .into_iter()
+        });
+    let mut rest: Vec<Slide> = typed
+        .chain(named_parts(package, "ppt/slides/slide").cloned())
         .filter(|entry| seen.insert(entry.clone()))
         .map(|entry| Slide {
             number: slide_number(&entry),

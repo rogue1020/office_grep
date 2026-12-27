@@ -420,33 +420,33 @@ pub(crate) fn read_package_doc_props(
     failures: &mut PartFailures,
 ) -> Vec<(String, String)> {
     type PropParser = fn(&str) -> Result<Props, Truncated<Props>>;
-    const PARTS: &[(Kind, &str, PropParser)] = &[
-        (kind::CORE_PROPS, "docProps/core.xml", parse_core_props),
+    const PARTS: &[(Kind, &str, &str, PropParser)] = &[
+        (
+            kind::CORE_PROPS,
+            "docProps/core.xml",
+            "コアプロパティ",
+            parse_core_props,
+        ),
         (
             kind::CUSTOM_PROPS,
             "docProps/custom.xml",
+            "カスタムプロパティ",
             parse_custom_props,
         ),
-        (kind::APP_PROPS, "docProps/app.xml", parse_app_props),
+        (
+            kind::APP_PROPS,
+            "docProps/app.xml",
+            "拡張プロパティ",
+            parse_app_props,
+        ),
     ];
     let mut out = Vec::new();
-    for (kind, fixed, parse) in PARTS {
-        // プロパティは形式のフォルダの外に置かれるので、フォルダを問わない
-        let mut entries = package.typed(
-            ROOT_RELS,
-            package.root(),
-            kind,
-            None,
-            "ドキュメントプロパティ",
-            failures,
-        );
-        if entries.is_empty() {
-            entries.push(package.entry_or(fixed));
-        }
-        for entry in entries {
-            if let Some(xml) = failures.read(zf, &entry) {
-                out.extend(failures.absorb(&entry, parse(&xml)));
-            }
+    for (kind, fixed, role, parse) in PARTS {
+        // プロパティは形式のフォルダの外に置かれるので、フォルダを問わない。
+        // 読むのは種類ごとに 1 つだけ（値をまとめて持つので、何個でも読むとメモリを使い切る）
+        let entry = package.single(ROOT_RELS, package.root(), kind, None, fixed, role, failures);
+        if let Some(xml) = failures.read(zf, &entry) {
+            out.extend(failures.absorb(&entry, parse(&xml)));
         }
     }
     out

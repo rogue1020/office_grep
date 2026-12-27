@@ -328,7 +328,7 @@ impl Package {
         rels_path: &str,
         rels: &Rels,
         kind: Kind,
-        folder: &str,
+        folder: Option<&str>,
         fixed: &str,
         role: &str,
         failures: &mut PartFailures,
@@ -349,7 +349,7 @@ impl Package {
                 format!("{role}が複数あります（使っていないものがあります）"),
             );
         }
-        self.typed(rels_path, rels, kind, Some(folder), role, failures)
+        self.typed(rels_path, rels, kind, folder, role, failures)
             .into_iter()
             .next()
             .unwrap_or_else(|| self.entry_or(fixed))
@@ -366,7 +366,7 @@ impl Package {
             ROOT_RELS,
             &self.root,
             kind::MAIN,
-            folder,
+            Some(folder),
             fixed,
             "本体",
             failures,

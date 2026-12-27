@@ -1286,6 +1286,44 @@ fn doc_properties_are_found_by_type_in_any_folder() {
     );
 }
 
+/// 種類ごとに 1 つだけ読む。何個でも読むと、大きなパートの値を参照の数だけ持つことになる
+#[test]
+fn only_one_doc_property_part_is_read_per_type() {
+    let app_kind = format!("{T}extended-properties");
+    let custom_kind = format!("{T}custom-properties");
+    let f = search(
+        &[
+            (
+                "_rels/.rels",
+                rels(&[
+                    r("rId1", PKG_CORE, "gone.xml"),
+                    r("rId2", PKG_CORE, "core1.xml"),
+                    r("rId3", PKG_CORE, "core2.xml"),
+                    r("rId4", &app_kind, "app1.xml"),
+                    r("rId5", &app_kind, "app2.xml"),
+                    r("rId6", &custom_kind, "custom1.xml"),
+                    r("rId7", &custom_kind, "custom2.xml"),
+                ]),
+            ),
+            ("core1.xml", core("title1")),
+            ("core2.xml", core("title2")),
+            ("app1.xml", app("company1")),
+            ("app2.xml", app("company2")),
+            ("custom1.xml", custom("dept1")),
+            ("custom2.xml", custom("dept2")),
+            ("word/document.xml", document("body")),
+        ],
+        "docx",
+    );
+    assert_eq!(f.values(), ["title1", "dept1", "company1", "body"]);
+    f.warns(&[
+        "gone.xml がありません",
+        "コアプロパティが複数あります",
+        "カスタムプロパティが複数あります",
+        "拡張プロパティが複数あります",
+    ]);
+}
+
 // ─── 長いパス ─────────────────────────────────────────────────
 
 /// `head` と `tail` の間を `./` などで埋めて、ちょうど `len` バイトの Target にする
