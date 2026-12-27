@@ -132,7 +132,8 @@ impl<'a> OdpXmlHandler<'a> {
             pattern,
             styles: Styles::for_content(
                 common_styles,
-                criteria.skip_strikethrough || criteria.exclude_hidden,
+                criteria.skip_strikethrough,
+                criteria.exclude_hidden,
             ),
             slide_count: 0,
             annot_para: 0,

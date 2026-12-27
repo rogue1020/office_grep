@@ -33,6 +33,7 @@
 - `.doc` / `.ppt` は COM 自動化未実装。意図的な対象外（理由: `docs/KNOWN_LIMITATIONS.md`）。
 - `.xls` は H&F・コメント・図形非対応（calamine が BIFF メタデータを公開していないため）。
 - `.xls` は、セル数（空セルを含むブック全体の合計。数式の範囲は値とは別に数える）が 4,000 万を超えるとスキップする（`docs/KNOWN_LIMITATIONS.md`）。
+- odt・ods・odp の取り消し線スキップは、文字の範囲と段落のスタイル、ods のセル（行・列の既定を含む）のスタイルが対象（仕組みと限界: `ARCHITECTURE.md` DP-XML-15）。
 - docx・pptx・xlsx・ODF の XML が途中で壊れていたパートは、読めたところまでを検索し、警告にする。重要なパートが壊れたファイルは、ファイルごとスキップする（理由: `docs/KNOWN_LIMITATIONS.md`、仕組み: `ARCHITECTURE.md` DP-XML-9）。
 - docx・pptx・xlsx のパートは、名前が通常と違っていても `_rels` の種類から探して検索する。pptx のスライド番号は、スライドの並び順（`p:sldIdLst`）の番号（探し方と限界: `ARCHITECTURE.md` DP-PARSER-18）。
 - docx に本文のパート（`word/document.xml`）が無いときは、ヘッダー・コメントなど他のパートを検索し、警告にする（`ARCHITECTURE.md` DP-PARSER-16）。

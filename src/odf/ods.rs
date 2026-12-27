@@ -36,11 +36,15 @@ pub fn search_ods_file_with_warnings(
 // 状態遷移:
 // <table>              → table_depth++, 最外のとき sheet_name/table_row/hidden_col_ranges/col_counter を初期化
 //                        table:style-name のスタイルが非表示なら sheet_hidden を設定
-//   <table-column>     → 列の非表示範囲を hidden_col_ranges に記録
+//   <table-column>     → 列の非表示範囲を hidden_col_ranges に、既定のセルのスタイルが
+//                        取り消し線の範囲を struck_col_ranges に記録（最外の表の列だけ）
 //   <table-row>        → table_row++, number-rows-repeated を row_repeated に記録,
-//                        table_col=0, visibility 属性で row_hidden を設定
+//                        table_col=0, visibility 属性で row_hidden を設定,
+//                        既定のセルのスタイルから row_strike を設定
 //   <table-cell>/<covered-table-cell>
 //                      → table_col++, cell_col_repeated を記録, cell_depth++
+//                        セル・行・列の順で決めた取り消し線を strike.enter_cell に渡す
+//                        （セルの中の表と図形の中の表のセルは、そのセル自身のスタイルだけ）
 //                        非表示条件 (sheet/row/col) を cell_hidden に反映
 //     <annotation>     → annotation_depth++, inner の位置情報（col/row/sheet）を記憶
 //     <p>（annotation 内）
@@ -52,7 +56,7 @@ pub fn search_ods_file_with_warnings(
 //                      → inner_p_depth--, 0 のとき push_if_match（Comment）
 //     </p>（セル内）   → outer_p_depth--, 0 のとき push_if_match（Cell）
 //   </table-cell>      → cell_depth--, number-columns-repeated 分 table_col を進める
-//   </table-row>       → number-rows-repeated 分 table_row を進める
+//   </table-row>       → number-rows-repeated 分 table_row を進める, row_strike を None に戻す
 //   </annotation>      → annotation_depth--
 // </table>             → table_depth--
 struct OdsXmlHandler<'a> {
@@ -76,6 +80,12 @@ struct OdsXmlHandler<'a> {
     hidden_col_ranges: Vec<(usize, usize)>, // (min, max) 1-indexed
     col_counter: usize,
 
+    // セルにスタイル名がないときの既定の取り消し線。取り消し線を除くときだけ使う
+    /// 行の既定。行に名前がなければ `None`
+    row_strike: Option<bool>,
+    /// 列の既定が線ありの範囲 (min, max)。隣り合う範囲はまとめ、min の昇順で持つ
+    struck_col_ranges: Vec<(usize, usize)>,
+
     outer_p_depth: u32,
     outer_buf: String,
 
@@ -97,7 +107,8 @@ impl<'a> OdsXmlHandler<'a> {
             pattern,
             styles: Styles::for_content(
                 common_styles,
-                criteria.skip_strikethrough || criteria.exclude_hidden,
+                criteria.skip_strikethrough,
+                criteria.exclude_hidden,
             ),
             sheet_name: String::new(),
             table_depth: 0,
@@ -112,6 +123,8 @@ impl<'a> OdsXmlHandler<'a> {
             cell_hidden: false,
             hidden_col_ranges: Vec::new(),
             col_counter: 0,
+            row_strike: None,
+            struck_col_ranges: Vec::new(),
             outer_p_depth: 0,
             outer_buf: String::new(),
             inner_p_depth: 0,
@@ -122,6 +135,35 @@ impl<'a> OdsXmlHandler<'a> {
             strike: StrikeStack::default(),
             results: Vec::new(),
         }
+    }
+}
+
+impl OdsXmlHandler<'_> {
+    /// 列の既定が線ありの範囲を足す。直前の範囲と隣り合うときはまとめる
+    fn push_struck_cols(&mut self, min: usize, max: usize) {
+        match self.struck_col_ranges.last_mut() {
+            Some(last) if last.1.saturating_add(1) >= min => last.1 = max,
+            _ => self.struck_col_ranges.push((min, max)),
+        }
+    }
+
+    /// 列の既定が線ありか
+    fn column_struck(&self, col: usize) -> bool {
+        let after = self
+            .struck_col_ranges
+            .partition_point(|&(min, _)| min <= col);
+        after > 0 && col <= self.struck_col_ranges[after - 1].1
+    }
+
+    /// 一番外側のセルの値。セル、行の既定、列の既定の順に、最初に名前があるもので決める。
+    /// シートの図形の中の表のセルは、そのセル自身のスタイルだけを見る
+    fn outer_cell_struck(&self, e: &BytesStart<'_>) -> bool {
+        let own = self.styles.cell_strike(e, "style-name");
+        if self.table_depth > 1 {
+            return own.unwrap_or(false);
+        }
+        own.or(self.row_strike)
+            .unwrap_or_else(|| self.column_struck(self.table_col))
     }
 }
 
@@ -144,6 +186,7 @@ impl XmlParseHandler for OdsXmlHandler<'_> {
                     self.table_row = 0;
                     self.hidden_col_ranges.clear();
                     self.col_counter = 0;
+                    self.struck_col_ranges.clear();
                     self.sheet_hidden = self.styles.table_hidden(e);
                     for attr in e.attributes().flatten() {
                         if attr.key.local_name().as_ref() == "name" {
@@ -153,8 +196,9 @@ impl XmlParseHandler for OdsXmlHandler<'_> {
                 }
                 self.table_depth += 1;
             }
-            // --- 非表示列の記録（ヘッダー行より前に出現）---
-            "table-column" if self.table_depth > 0 && self.table_row == 0 => {
+            // --- 列の非表示と既定のスタイルの記録（ヘッダー行より前に出現）---
+            // シートの図形（`table:shapes`）の中の表の列は、シートの列ではないので数えない
+            "table-column" if self.table_depth == 1 && self.table_row == 0 => {
                 let mut repeated = 1usize;
                 let mut hidden = false;
                 for attr in e.attributes().flatten() {
@@ -175,6 +219,14 @@ impl XmlParseHandler for OdsXmlHandler<'_> {
                         self.col_counter.saturating_add(repeated),
                     ));
                 }
+                if self.criteria.skip_strikethrough
+                    && self.styles.cell_strike(e, "default-cell-style-name") == Some(true)
+                {
+                    self.push_struck_cols(
+                        self.col_counter.saturating_add(1),
+                        self.col_counter.saturating_add(repeated),
+                    );
+                }
                 self.col_counter = self.col_counter.saturating_add(repeated);
             }
             // --- 行境界: 非表示属性を row_hidden に反映 ---
@@ -184,6 +236,9 @@ impl XmlParseHandler for OdsXmlHandler<'_> {
                 self.table_col = 0;
                 self.row_repeated = 1;
                 self.row_hidden = false;
+                if self.criteria.skip_strikethrough {
+                    self.row_strike = self.styles.cell_strike(e, "default-cell-style-name");
+                }
                 for attr in e.attributes().flatten() {
                     match attr.key.local_name().as_ref() {
                         "number-rows-repeated" => self.row_repeated = repeat_count(&attr.value),
@@ -196,7 +251,14 @@ impl XmlParseHandler for OdsXmlHandler<'_> {
                 }
             }
             // --- セル境界: 非表示判定を cell_hidden に反映 ---
-            "table-cell" | "covered-table-cell" if self.cell_depth > 0 => self.cell_depth += 1,
+            // 中の表のセルは、そのセル自身のスタイルだけを見る
+            "table-cell" | "covered-table-cell" if self.cell_depth > 0 => {
+                self.cell_depth += 1;
+                if self.criteria.skip_strikethrough {
+                    let struck = self.styles.cell_strike(e, "style-name");
+                    self.strike.enter_cell(struck.unwrap_or(false));
+                }
+            }
             "table-cell" | "covered-table-cell" if self.table_depth > 0 => {
                 self.table_col = self.table_col.saturating_add(1);
                 self.cell_col_repeated = e
@@ -205,6 +267,10 @@ impl XmlParseHandler for OdsXmlHandler<'_> {
                     .find(|a| a.key.local_name().as_ref() == "number-columns-repeated")
                     .map_or(1, |a| repeat_count(&a.value));
                 self.cell_depth += 1;
+                if self.criteria.skip_strikethrough {
+                    let struck = self.outer_cell_struck(e);
+                    self.strike.enter_cell(struck);
+                }
                 self.cell_hidden = self.criteria.exclude_hidden
                     && (self.sheet_hidden
                         || self.row_hidden
@@ -294,6 +360,7 @@ impl XmlParseHandler for OdsXmlHandler<'_> {
             "table-row" if self.table_depth > 0 && self.cell_depth == 0 => {
                 self.table_row = self.table_row.saturating_add(self.row_repeated - 1);
                 self.row_repeated = 1;
+                self.row_strike = None;
             }
             "annotation" if self.annotation_depth > 0 => self.annotation_depth -= 1,
             "p" => {
@@ -608,5 +675,18 @@ mod tests {
             cells(&body, &make_criteria()),
             found(&[("S", "A1", "KEYa")])
         );
+    }
+
+    /// 既定が線ありの列を大量に並べても、溜める範囲は増えない
+    #[test]
+    fn ods_adjacent_struck_columns_are_kept_as_one_range() {
+        let criteria = make_criteria();
+        let pattern = Regex::new("x").unwrap();
+        let common = StyleMap::default();
+        let mut handler = OdsXmlHandler::new(&criteria, &pattern, &common);
+        for (min, max) in [(1, 1), (2, 4), (5, 5), (7, 8)] {
+            handler.push_struck_cols(min, max);
+        }
+        assert_eq!(handler.struck_col_ranges, [(1, 5), (7, 8)]);
     }
 }

@@ -28,6 +28,8 @@ enum Family {
     Text,
     DrawingPage,
     Table,
+    Paragraph,
+    TableCell,
 }
 
 /// スタイル 1 つ分の指定
@@ -112,6 +114,8 @@ pub(crate) struct Styles<'a> {
     /// `office:styles`。`content.xml` を読むときは、`styles.xml` から集めた分を借りる
     common: Cow<'a, StyleMap>,
     collecting: bool,
+    /// 段落とセルのスタイルも集めるか（取り消し線を除くときだけ使う）
+    collects_blocks: bool,
     /// この要素の開始で収集を終える
     stop_at: &'static str,
     /// `office:styles` も集めるか（`content.xml` にはスキーマ上ない）
@@ -122,12 +126,17 @@ pub(crate) struct Styles<'a> {
 
 impl<'a> Styles<'a> {
     /// `content.xml` 用。`common` は `styles.xml` の `office:styles`。
-    /// `collect` が偽なら何も集めない
-    pub(crate) fn for_content(common: &'a StyleMap, collect: bool) -> Self {
+    /// どちらの除外もしないなら何も集めない
+    pub(crate) fn for_content(
+        common: &'a StyleMap,
+        skip_strikethrough: bool,
+        exclude_hidden: bool,
+    ) -> Self {
         Self {
             automatic: StyleMap::default(),
             common: Cow::Borrowed(common),
-            collecting: collect,
+            collecting: skip_strikethrough || exclude_hidden,
+            collects_blocks: skip_strikethrough,
             stop_at: "body",
             collects_common: false,
             place: None,
@@ -141,6 +150,7 @@ impl<'a> Styles<'a> {
             automatic: StyleMap::default(),
             common: Cow::Owned(StyleMap::default()),
             collecting: collect,
+            collects_blocks: collect,
             stop_at: "master-styles",
             collects_common: true,
             place: None,
@@ -167,16 +177,19 @@ impl<'a> Styles<'a> {
             name if name == self.stop_at => self.collecting = false,
             "automatic-styles" => self.place = Some(Place::Automatic),
             "styles" if self.collects_common => self.place = Some(Place::Common),
-            "style" if self.place.is_some() => self.open = open_style(e),
-            "text-properties" => self.add(Family::Text, || Style {
-                strike: strike_of(e),
-                hidden: false,
-            }),
-            "drawing-page-properties" => self.add(Family::DrawingPage, || Style {
+            "style" if self.place.is_some() => self.open = open_style(e, self.collects_blocks),
+            "text-properties" => self.add(
+                &[Family::Text, Family::Paragraph, Family::TableCell],
+                || Style {
+                    strike: strike_of(e),
+                    hidden: false,
+                },
+            ),
+            "drawing-page-properties" => self.add(&[Family::DrawingPage], || Style {
                 strike: None,
                 hidden: attr_value(e, "visibility").as_deref() == Some("hidden"),
             }),
-            "table-properties" => self.add(Family::Table, || Style {
+            "table-properties" => self.add(&[Family::Table], || Style {
                 strike: None,
                 hidden: attr_value(e, "display").as_deref() == Some("false"),
             }),
@@ -185,8 +198,8 @@ impl<'a> Styles<'a> {
     }
 
     /// 開いているスタイルの family に合うプロパティ要素だけを取り込む
-    fn add(&mut self, family: Family, style: impl FnOnce() -> Style) {
-        if let Some(open) = self.open.as_mut().filter(|o| o.family == family) {
+    fn add(&mut self, families: &[Family], style: impl FnOnce() -> Style) {
+        if let Some(open) = self.open.as_mut().filter(|o| families.contains(&o.family)) {
             let style = style();
             open.style = Some(open.style.map_or(style, |s| s.merge(style)));
         }
@@ -217,8 +230,8 @@ impl<'a> Styles<'a> {
     }
 
     /// 先に見つかった定義で決める（`office:automatic-styles`、`office:styles` の順）
-    fn text_strike(&self, name: String) -> Option<bool> {
-        let key = (Family::Text, name);
+    fn strike_in(&self, family: Family, name: String) -> Option<bool> {
+        let key = (family, name);
         self.automatic
             .get(&key)
             .or_else(|| self.common.get(&key))
@@ -227,7 +240,19 @@ impl<'a> Styles<'a> {
 
     /// `text:span`・`text:a`・`text:ruby-text` の `style-name` が指す取り消し線の指定。定義がなければ指定なし
     pub(super) fn strike(&self, e: &BytesStart<'_>) -> Option<bool> {
-        attr_value(e, "style-name").and_then(|name| self.text_strike(name))
+        attr_value(e, "style-name").and_then(|name| self.strike_in(Family::Text, name))
+    }
+
+    /// `text:p`・`text:h` の `style-name` が指す段落スタイルの取り消し線の指定
+    pub(super) fn paragraph_strike(&self, e: &BytesStart<'_>) -> Option<bool> {
+        attr_value(e, "style-name").and_then(|name| self.strike_in(Family::Paragraph, name))
+    }
+
+    /// 属性 `attr` が指すセルのスタイルに取り消し線が付くか。名前がない（空を含む）ときは `None`。
+    /// 名前があれば、定義や指定がなくても `Some(false)` を返す
+    pub(super) fn cell_strike(&self, e: &BytesStart<'_>, attr: &str) -> Option<bool> {
+        let name = attr_value(e, attr).filter(|n| !n.is_empty())?;
+        Some(self.strike_in(Family::TableCell, name) == Some(true))
     }
 
     /// `draw:page` のスタイルが非表示を指定しているか
@@ -250,18 +275,23 @@ impl<'a> Styles<'a> {
 
 /// 要素の、ローカル名が `name` の属性値。定義側と参照側の名前は、どちらもこれで読む
 fn attr_value(e: &BytesStart<'_>, name: &str) -> Option<String> {
-    e.attributes()
+    let mut attributes = e.attributes();
+    // 最初の 1 つを使うので、重複の検査（要素ごとのメモリ確保）は要らない
+    attributes.with_checks(false);
+    attributes
         .flatten()
         .find(|a| a.key.local_name().as_ref() == name)
         .map(|a| attr_str(&a.value))
 }
 
-/// 使う family で名前のある `style:style` だけを開く
-fn open_style(e: &BytesStart<'_>) -> Option<Open> {
+/// 使う family で名前のある `style:style` だけを開く。段落とセルは `blocks` が真のときだけ使う
+fn open_style(e: &BytesStart<'_>, blocks: bool) -> Option<Open> {
     let family = match attr_value(e, "family")?.as_str() {
         "text" => Family::Text,
         "drawing-page" => Family::DrawingPage,
         "table" => Family::Table,
+        "paragraph" if blocks => Family::Paragraph,
+        "table-cell" if blocks => Family::TableCell,
         _ => return None,
     };
     Some(Open {
@@ -357,6 +387,56 @@ mod tests {
         let styles = r#"<style:style style:name="Lone" style:family="text"/>
             <style:text-properties style:text-line-through-style="solid"/>"#;
         assert_eq!(struck(styles), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn collects_paragraph_and_table_cell_styles_per_family() {
+        let style = |family: &str| {
+            format!(
+                r#"<style:style style:name="N" style:family="{family}"><style:text-properties style:text-line-through-style="solid"/></style:style>"#
+            )
+        };
+        let xml = format!(
+            "<office:document-styles {NS}><office:styles>{}{}</office:styles></office:document-styles>",
+            style("paragraph"),
+            style("table-cell")
+        );
+        let map = collect_common_styles(&xml).map_err(|t| t.cause).unwrap();
+        for family in [Family::Paragraph, Family::TableCell] {
+            assert_eq!(map.get(&(family, "N".into())).unwrap().strike, Some(true));
+        }
+        assert!(map.get(&(Family::Text, "N".into())).is_none());
+    }
+
+    /// 非表示を除くだけのときは、段落とセルのスタイルを溜めない
+    #[test]
+    fn paragraph_and_cell_styles_are_not_collected_without_skip_strikethrough() {
+        let empty = StyleMap::default();
+        for (skip_strikethrough, expected) in [(false, 0), (true, 2)] {
+            let mut styles = Styles::for_content(&empty, skip_strikethrough, true);
+            let xml = format!(
+                r#"<office:document-content {NS}><office:automatic-styles><style:style style:name="P" style:family="paragraph"/><style:style style:name="C" style:family="table-cell"/></office:automatic-styles></office:document-content>"#
+            );
+            let mut handler = BorrowedHandler(&mut styles);
+            run_xml_loop(&xml, &mut handler).unwrap();
+            assert_eq!(styles.automatic.0.len(), expected, "{skip_strikethrough}");
+        }
+    }
+
+    struct BorrowedHandler<'a, 'b>(&'a mut Styles<'b>);
+
+    impl XmlParseHandler for BorrowedHandler<'_, '_> {
+        fn on_start(&mut self, e: &BytesStart<'_>) {
+            self.0.on_start(e);
+        }
+        fn on_empty(&mut self, e: &BytesStart<'_>) {
+            self.0.on_start(e);
+            self.0.on_end(&e.to_end());
+        }
+        fn on_text(&mut self, _text: &str) {}
+        fn on_end(&mut self, e: &BytesEnd<'_>) {
+            self.0.on_end(e);
+        }
     }
 
     #[test]

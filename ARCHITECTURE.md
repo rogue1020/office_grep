@@ -537,7 +537,7 @@ search_odt_file(path)        search_ods_file(path)         search_odp_file(path)
     text:condition を評価しない点は hidden-paragraph と同じ。text:string-value は未使用
     （インデックス対象は要素の文字データ内容のみ）
   ※ スタイル（取り消し線・非表示スライド・非表示シート）は styles.rs が集める（DP-XML-15）。
-    スパンの入れ子の取り消し線は context.rs の StrikeStack が持ち、4 つのハンドラーで共用する
+    スパン・段落・セルの取り消し線は context.rs の StrikeStack が持ち、4 つのハンドラーで共用する
   ※ 3形式とも ZIP を開く→content.xml/styles.xml 読み出し→styles.xml の office:styles 収集→
     結果へのパス埋め込み までは search_odf_file()（mod.rs）が担い、各 search_od?_file() は
     形式別の解析クロージャを渡すだけ（DP-XML-7）
@@ -1474,7 +1474,7 @@ sharedStrings が `</si>` で run を連結するのと粒度を揃えないと�
 
 #### DP-XML-15: **ODF の取り消し線と非表示は、本文を読みながら集めたスタイルから引く**（`odf/styles.rs::Styles`）
 
-**結論**: ODF 1.3 では、取り消し線は `style:text-properties` の `text-line-through-style` / `-type`、非表示スライドは `style:drawing-page-properties` の `presentation:visibility="hidden"`、非表示シートは `style:table-properties` の `table:display="false"` に書き、本文は `style-name` でスタイルを指す。`office:automatic-styles` と `office:styles` の `style:style` を、family（`text`・`drawing-page`・`table`）と名前の組で集める。取り消し線は、指定のある属性がすべて線を引く値なら線あり、それ以外の値があれば線なし。同じ置き場所の定義や 1 つのスタイル内のプロパティ要素が食い違うときは、表示する側にする。
+**結論**: ODF 1.3 では、取り消し線は `style:text-properties` の `text-line-through-style` / `-type`、非表示スライドは `style:drawing-page-properties` の `presentation:visibility="hidden"`、非表示シートは `style:table-properties` の `table:display="false"` に書き、本文は `style-name` でスタイルを指す。`office:automatic-styles` と `office:styles` の `style:style` を、family（`text`・`paragraph`・`table-cell`・`drawing-page`・`table`）と名前の組で集める。取り消し線は `text`・`paragraph`・`table-cell` のスタイルから読む。`paragraph` と `table-cell` は、取り消し線を除くときだけ集める。取り消し線は、指定のある属性がすべて線を引く値なら線あり、それ以外の値があれば線なし。同じ置き場所の定義や 1 つのスタイル内のプロパティ要素が食い違うときは、表示する側にする。
 
 **参照の解決順**:
 
@@ -1490,11 +1490,15 @@ sharedStrings が `</si>` で run を連結するのと粒度を揃えないと�
 
 **入れ子**（`odf/context.rs::StrikeStack`）: `text:span`・`text:a`・`text:ruby-text` は、自分のスタイルに指定があればそれに従い、なければ外側の指定を引き継ぐ。自分に指定がなく `style:parent-style-name` があるスタイルは、親を調べずに線なしとする（親が線なしなら文字は見えているため）。スパンの中に現れる `text:p`・`text:h` は、コメント・脚注・テキストボックス・図形の内容なので、外側の取り消し線を適用しない。段落を持つ要素は `draw:custom-shape` など多いので、要素の種類ではなく段落の開始で切る。
 
+段落（`text:p`・`text:h`）は、自分の段落スタイルに指定があればそれに従う。指定がなければ、ods のセルの直接の子の段落はセルの値を使い、それ以外は線なしとする。段落の中のスパンは、この段落の値を引き継ぐ。
+
+**セルの値**（ods だけ）: 一番外側のセルは、セルの `table:style-name`、行の `table:default-cell-style-name`、列の `table:default-cell-style-name` の順に、最初に空でない名前があるものの `table-cell` スタイルで決める。名前があれば、定義や指定がなくても次の候補に進まず線なしとする。この順序は LibreOffice の読み込み処理（`XMLStylesImportHelper.cxx` の `AddRange`・`AddDefaultRange`）に合わせた。列は、繰り返しのあるセルでは先頭の列番号で引く。列の既定は線ありの範囲だけを隣り合うものをまとめて持ち、二分探索で引く（列とセルを大量に持つファイルで、列数とセル数の積に比例する時間をかけないため）。セルの中の表と、シートの図形（`table:shapes`）の中の表のセルは、そのセル自身の `table:style-name` だけを見る。図形の中の表は列と行の定義より前に現れるので、列の既定と非表示の列は、最外の表（`table_depth == 1`）の `table:table-column` だけから記録する（中の表の指定を混ぜると、シートの見えているセルが漏れる）。直接の子かどうかは、`StrikeStack` がセルごとに開いている要素の数を数えて判定するので、コメント・図形・リストの中の段落にはセルの値を使わない。セルの中の図形やコメントの文字にセルの書式が付くことは確認できていないため、表示する側にする。
+
 **スキーマにない場所の指定は読まない**（`draw:page`・`table:table` に直接書いた属性、`text:strike-through-style`）。LibreOffice は無視して内容を表示するので、読むと、見えている内容が検索から漏れる。
 
-**残る限界**: 段落・セルのスタイルに付いた取り消し線と、`style:parent-style-name` で親から受け継ぐ取り消し線は除外しない（ヒットが余分に出る側）。実ファイルでは未確認。
+**残る限界**: 次の取り消し線は除外しない（ヒットが余分に出る側）。`style:parent-style-name` で親から受け継ぐもの、既定のスタイル（`style:default-style`）、図形のスタイル、odt・odp の表のセルのスタイル（文字の書式がセルのスタイルに付くかを確認できていない）、条件付きのスタイル（`style:map`）。逆に、規格にない入れ子（`table:table-row` の直下の `table:table-row`、`table:shapes` の直下の `table:table-column` など）を使った細工では、行・列の既定がずれ、見えているセルが漏れることがある（ODF には入れ子の規則を使わないため。DP-XML-14）。LibreOffice で開いた結果とは突き合わせていない。
 
-**回帰テスト**: `tests/integration/odf_styles.rs`、`odf/styles.rs` の単体テスト。
+**回帰テスト**: `tests/integration/odf_styles.rs`、`odf/styles.rs` と `odf/context.rs` の単体テスト。
 
 ### 結果テーブルの並べ替え・絞り込み
 

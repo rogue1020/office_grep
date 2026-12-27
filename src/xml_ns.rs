@@ -119,7 +119,7 @@ const DIAGRAM_NAMESPACES: &[&str] = &[
     "http://purl.oclc.org/ooxml/drawingml/diagram",
 ];
 
-/// `is_read_attribute` の最も長い名前（`number-columns-repeated`・`text-line-through-style`）の長さ。
+/// `is_read_attribute` の最も長い名前（`default-cell-style-name`・`number-columns-repeated`・`text-line-through-style`）の長さ。
 const MAX_READ_ATTRIBUTE_LEN: usize = 23;
 
 /// パーサーが読む属性のローカル名。扱わない名前空間の属性は、この名前と重なるときだけ落とす。
@@ -136,6 +136,7 @@ fn is_read_attribute(local_name: &str) -> bool {
             | "applyFont"
             | "c"
             | "date1904"
+            | "default-cell-style-name"
             | "descr"
             | "display"
             | "family"

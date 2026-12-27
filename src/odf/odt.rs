@@ -110,7 +110,8 @@ impl<'a> OdtXmlHandler<'a> {
             pattern,
             styles: Styles::for_content(
                 common_styles,
-                criteria.skip_strikethrough || criteria.exclude_hidden,
+                criteria.skip_strikethrough,
+                criteria.exclude_hidden,
             ),
             annotation_depth: 0,
             note_body_depth: 0,
