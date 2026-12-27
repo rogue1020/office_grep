@@ -59,15 +59,8 @@ impl OfficeOpener {
         read_only: bool,
     ) -> Result<(), String> {
         if let Some(exe) = exe_path {
-            let mut cmd = Command::new(exe);
-            if use_new_instance {
-                cmd.arg("/x");
-            }
-            if read_only {
-                cmd.arg("/r");
-            }
-            cmd.arg(path);
-            cmd.spawn()
+            office_command(exe, path, use_new_instance, read_only)?
+                .spawn()
                 .map(drop)
                 .map_err(|e| format!("Office を起動できませんでした（{e}）: {}", path.display()))
         } else {
@@ -81,6 +74,29 @@ impl Default for OfficeOpener {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Office を起動するコマンドを組み立てる。
+///
+/// パスは絶対パスにして渡す。`/dir/a.xlsx` のように `/` で始まる引数は、Excel / PowerPoint が
+/// 起動スイッチとして解釈しうる。
+fn office_command(
+    exe: &Path,
+    path: &Path,
+    use_new_instance: bool,
+    read_only: bool,
+) -> Result<Command, String> {
+    let absolute = std::path::absolute(path)
+        .map_err(|e| format!("パスを解釈できません（{e}）: {}", path.display()))?;
+    let mut cmd = Command::new(exe);
+    if use_new_instance {
+        cmd.arg("/x");
+    }
+    if read_only {
+        cmd.arg("/r");
+    }
+    cmd.arg(absolute);
+    Ok(cmd)
 }
 
 /// レジストリ値の文字列から引用符を除去して正規化する
@@ -201,6 +217,44 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let result = opener_without_office().open(&dir.path().join("missing.xlsx"), true);
         assert!(result.unwrap_err().contains("missing.xlsx"));
+    }
+
+    /// `office_command` が組み立てた引数。コマンドは実行しない。
+    #[cfg(windows)]
+    fn command_args(path: &str, use_new_instance: bool, read_only: bool) -> Vec<String> {
+        office_command(
+            Path::new("office.exe"),
+            Path::new(path),
+            use_new_instance,
+            read_only,
+        )
+        .unwrap()
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect()
+    }
+
+    // `/` で始まる引数は、Excel / PowerPoint が起動スイッチとして解釈しうる。
+    #[cfg(windows)]
+    #[test]
+    fn office_path_argument_never_starts_with_a_slash() {
+        for path in ["/dir/a.xlsx", "/r.xlsx", r"\dir\a.xlsx", "a.xlsx"] {
+            let args = command_args(path, true, true);
+            assert_eq!(args.len(), 3, "{args:?}");
+            assert_eq!(args[..2], ["/x", "/r"]);
+            assert!(!args[2].starts_with('/'), "{args:?}");
+            assert!(Path::new(&args[2]).is_absolute(), "{args:?}");
+        }
+        let args = command_args("/dir/deck.pptx", false, false);
+        assert_eq!(args.len(), 1, "{args:?}");
+        assert!(!args[0].starts_with('/'), "{args:?}");
+    }
+
+    #[test]
+    fn office_command_fails_when_path_cannot_be_made_absolute() {
+        let message =
+            office_command(Path::new("office.exe"), Path::new(""), true, true).unwrap_err();
+        assert!(message.contains("パスを解釈できません"), "{message}");
     }
 
     #[test]

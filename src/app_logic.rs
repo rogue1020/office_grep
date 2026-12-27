@@ -93,6 +93,32 @@ const EXECUTABLE_EXTENSIONS: &[&str] = &[
     "slk",
     // アプリのインストールを始める
     "appinstaller",
+    // 再生リストの中の指定で、外部のホストへ接続する
+    "asx",
+    "wax",
+    "wvx",
+    "wmx",
+    "m3u",
+    "m3u8",
+    "wpl",
+    // 外部データを取り込む
+    "odc",
+    "dqy",
+    "oqy",
+    "rqy",
+    // スクリプトやコードを実行する
+    "rb",
+    "rbw",
+    "pl",
+    "chm",
+    "diagcab",
+    // アプリやアドイン、更新プログラムを導入する
+    "vsto",
+    "msix",
+    "msixbundle",
+    "appx",
+    "appxbundle",
+    "msu",
 ];
 
 /// OS の関連付けで開くと「実行」になりうるファイルかどうかを判定する。
@@ -101,6 +127,10 @@ const EXECUTABLE_EXTENSIONS: &[&str] = &[
 /// 開くと実行されてしまう。該当するときは呼び出し側がファイルでなく親フォルダを開く。
 /// Windows はファイル名末尾の `.` と空白を無視するため（`a.bat.` は `a.bat` として動く）、
 /// 拡張子を取る前に取り除く。
+///
+/// 拡張子が CLSID の形（`{…}` の中が 16 進数と `-` だけ）の名前も該当とする。シェルが CLSID を
+/// 種類として扱いうるための予防で、開いたときの Windows の動作は確認していない。
+/// `議事録.{案 1}` のような名前は該当しない。
 pub fn is_executable_file(path: &std::path::Path) -> bool {
     let Some(name) = path.file_name().map(|n| n.to_string_lossy()) else {
         return false;
@@ -109,6 +139,11 @@ pub fn is_executable_file(path: &std::path::Path) -> bool {
     let Some((_, ext)) = name.rsplit_once('.') else {
         return false;
     };
+    let clsid = ext.strip_prefix('{').and_then(|e| e.strip_suffix('}'));
+    if clsid.is_some_and(|c| !c.is_empty() && c.chars().all(|c| c.is_ascii_hexdigit() || c == '-'))
+    {
+        return true;
+    }
     let ext = ext.to_lowercase();
     EXECUTABLE_EXTENSIONS.contains(&ext.as_str())
 }
@@ -1156,6 +1191,70 @@ mod tests {
             assert!(
                 is_executable_file(std::path::Path::new(&format!(r"C:\x\{name}"))),
                 "{name} は実行系として扱うこと"
+            );
+        }
+    }
+
+    /// 再生リスト・外部データ・スクリプト・導入の種類（S-15）。
+    #[test]
+    fn playlist_data_script_and_installer_extensions_are_detected() {
+        for ext in [
+            "asx",
+            "wax",
+            "wvx",
+            "wmx",
+            "m3u",
+            "M3U8",
+            "wpl",
+            "odc",
+            "dqy",
+            "oqy",
+            "rqy",
+            "rb",
+            "rbw",
+            "pl",
+            "chm",
+            "diagcab",
+            "vsto",
+            "msix",
+            "msixbundle",
+            "appx",
+            "appxbundle",
+            "msu",
+        ] {
+            let name = format!("a.{ext}");
+            assert!(
+                is_executable_file(std::path::Path::new(&format!(r"C:\x\{name}"))),
+                "{name} は実行系として扱うこと"
+            );
+        }
+    }
+
+    #[test]
+    fn clsid_extensions_are_detected() {
+        for name in [
+            "報告書.{645FF040-5081-101B-9F08-00AA002F954E}",
+            "a.{645ff040-5081-101b-9f08-00aa002f954e}. .",
+        ] {
+            assert!(
+                is_executable_file(std::path::Path::new(&format!(r"C:\x\{name}"))),
+                "{name:?} は実行系として扱うこと"
+            );
+        }
+        for name in [
+            "a.{b}.txt",
+            "a.{645FF040",
+            "a.645FF040}",
+            "{a}",
+            "a{.}b",
+            "a.{}",
+            // CLSID の形でない波括弧の名前は、ふつうのファイルとして開く
+            "議事録.{案 1}",
+            "a.{645FF040 5081}",
+        ] {
+            assert!(
+                !is_executable_file(std::path::Path::new(&format!(r"C:\x\{name}"))),
+                "{name:?} は実行系として扱わないこと"
             );
         }
     }

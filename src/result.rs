@@ -105,12 +105,13 @@ impl MatchResult {
 }
 
 /// S-3: CSV フォーミュラインジェクション対策
-/// `=`, `+`, `-`, `@`, タブ, CR で始まる値を Excel が数式として実行しないようにシングルクォートを前置する。
+/// `=`, `+`, `-`, `@`（それぞれ全角も）, タブ, CR, LF で始まる値を Excel が数式として実行しないように
+/// シングルクォートを前置する。
 /// ファイル名・パスは第三者が自由に付けられるため、ヒット内容の列だけでなく全ての文字列列に適用する。
 /// 内部マーカー (\x01...\x02) を可読な【...】に戻してから出力する。
 fn sanitize_csv(s: &str) -> String {
     let s = s.replace('\x01', "【").replace('\x02', "】");
-    if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+    if s.starts_with(['=', '+', '-', '@', '＝', '＋', '－', '＠', '\t', '\r', '\n']) {
         format!("'{}", s)
     } else {
         s
@@ -743,6 +744,16 @@ mod tests {
             ]
         );
         Ok(())
+    }
+
+    #[test]
+    fn sanitize_csv_quotes_fullwidth_formula_prefixes_and_line_feed() {
+        for value in ["＝1+1", "＋1", "－1", "＠x", "\n=1+1"] {
+            assert_eq!(sanitize_csv(value), format!("'{value}"), "{value:?}");
+        }
+        for value in ["a＝1", "a\nb", "ａ"] {
+            assert_eq!(sanitize_csv(value), value, "{value:?}");
+        }
     }
 
     /// S-3: 数式として解釈されうる値で始まるセルは、全列・両 CSV でシングルクォートが前置される。
