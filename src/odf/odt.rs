@@ -5,6 +5,7 @@ use std::path::Path;
 use crate::criteria::SearchCriteria;
 use crate::result::{ItemType, MatchResult};
 use crate::xml_util::{Truncated, XmlParseHandler, finish, run_xml_loop};
+use crate::zip_util::shorten_name;
 
 use super::context::{ParagraphState, StrikeStack};
 use super::styles::{StyleMap, Styles};
@@ -198,7 +199,7 @@ impl XmlParseHandler for OdtXmlHandler<'_> {
                         .attributes()
                         .flatten()
                         .find(|a| a.key.local_name().as_ref() == "name")
-                        .map(|a| attr_str(&a.value))
+                        .map(|a| shorten_name(attr_str(&a.value)))
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| format!("表{}", self.table_count));
                     self.table_row = 0;
@@ -939,6 +940,19 @@ mod tests {
                 ("コメント", "段落 1", "KEY注  \tc"),
                 ("本文", "段落 1", "KEY本文"),
             ])
+        );
+    }
+
+    #[test]
+    fn odt_long_table_names_are_shortened() {
+        let long = format!("{}{}", "あ".repeat(500), "い".repeat(500));
+        let label = format!("{}…{}", "あ".repeat(127), "い".repeat(127));
+        let body = format!(
+            r#"<table:table table:name="{long}"><table:table-row><table:table-cell><text:p>KEY</text:p></table:table-cell></table:table-row></table:table>"#
+        );
+        assert_eq!(
+            hits(&body, &make_criteria()),
+            found(&[(&label, "行1列1", "KEY")])
         );
     }
 

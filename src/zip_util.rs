@@ -62,6 +62,15 @@ pub(crate) fn shorten_middle(s: String, max: usize) -> String {
         .collect()
 }
 
+/// 結果の「シート/セクション」の列に出す、ファイルの中の名前の文字数の上限。
+/// 名前はヒットの数だけ複製される
+const MAX_NAME_CHARS: usize = 255;
+
+/// シート名・表名などを、結果に付ける長さに収める。
+pub(crate) fn shorten_name(name: String) -> String {
+    shorten_middle(name, MAX_NAME_CHARS)
+}
+
 /// 記録のキーを `MAX_REASON_CHARS` 文字程度に収める。長いキーどうしを混同しないように、
 /// 切ったときは元のキーのハッシュ値を付ける。
 fn bounded_key(key: &str) -> String {

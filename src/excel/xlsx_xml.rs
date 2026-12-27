@@ -10,6 +10,7 @@ use crate::xml_util::{
     RunFilter, TextBuffer, Truncated, WmlRunState, XmlParseHandler, XmlTruncated,
     extract_dml_paragraphs, finish, map_partial, run_xml_loop, run_xml_loop_with, wml_is_on,
 };
+use crate::zip_util::{shorten_middle, shorten_name};
 
 struct ExtractHfTextHandler<'a> {
     tag: &'a str,
@@ -497,8 +498,19 @@ pub fn col_str_to_num(cell_ref: &str) -> u32 {
     num
 }
 
+/// セルの番地とみなす長さの上限。シートの最大の番地 `XFD1048576` は 10 文字
+const MAX_CELL_ADDRESS_LEN: usize = 20;
+
+/// 条件付き書式と入力規則の範囲（`sqref`）の文字数の上限。離れた範囲を並べた正当な値もあるので、名前より長くする
+const MAX_SQREF_CHARS: usize = 1_000;
+
 /// `r` の値が `B3` の形の番地か。
+///
+/// 番地はヒットの数だけ複製されるので、`MAX_CELL_ADDRESS_LEN` を超えるものは番地とみなさない（S-21）
 fn is_cell_address(s: &str) -> bool {
+    if s.len() > MAX_CELL_ADDRESS_LEN {
+        return false;
+    }
     let digits = s.trim_start_matches(|c: char| c.is_ascii_alphabetic());
     digits.len() < s.len() && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
@@ -988,7 +1000,7 @@ impl XmlParseHandler for ParseConditionalFormatsHandler {
                 self.current_sqref.clear();
                 for attr in e.attributes().flatten() {
                     if attr.key.local_name().as_ref() == "sqref" {
-                        self.current_sqref = attr_str(&attr);
+                        self.current_sqref = shorten_middle(attr_str(&attr), MAX_SQREF_CHARS);
                     }
                 }
             }
@@ -1081,10 +1093,11 @@ impl XmlParseHandler for ParseCommentsXmlHandler {
             // --- コメント境界: セル参照を記録 ---
             "comment" => {
                 self.in_comment = true;
+                self.current_ref.clear();
                 self.comment_texts.clear();
                 for attr in e.attributes().flatten() {
                     if attr.key.local_name().as_ref() == "ref" {
-                        self.current_ref = attr_str(&attr);
+                        self.current_ref = shorten_name(attr_str(&attr));
                     }
                 }
             }
@@ -1335,7 +1348,7 @@ impl XmlParseHandler for ParseDataValidationsHandler {
                 self.formula_parts.clear();
                 for attr in e.attributes().flatten() {
                     if attr.key.local_name().as_ref() == "sqref" {
-                        self.current_sqref = attr_str(&attr);
+                        self.current_sqref = shorten_middle(attr_str(&attr), MAX_SQREF_CHARS);
                     }
                 }
             }
@@ -1412,6 +1425,50 @@ mod tests {
     use super::*;
 
     // ─── col_str_to_num ─────────────────────────────────────
+
+    #[test]
+    fn overlong_cell_addresses_are_replaced_with_the_position() {
+        // 20 文字までは番地として扱い、超えたら番地が無いときと同じく位置から決める
+        let ok = format!("B{}", "0".repeat(18) + "7");
+        let long = format!("C{}", "0".repeat(19) + "7");
+        let xml = format!(
+            r#"<worksheet><row r="7"><c r="{ok}" t="str"><f>F1</f><v>x</v></c><c r="{long}" t="str"><f>F2</f><v>y</v></c></row></worksheet>"#
+        );
+        let cells = parse_sheet_cells(&xml, &[], false, &HashSet::new(), false);
+        let refs: Vec<&str> = cells.iter().map(|c| c.0.as_str()).collect();
+        assert_eq!(refs, [ok.as_str(), "C7"]);
+        let formulas = parse_cell_formulas(&xml, false, &HashSet::new()).unwrap();
+        let refs: Vec<&str> = formulas.iter().map(|c| c.0.as_str()).collect();
+        assert_eq!(refs, [ok.as_str(), "C7"]);
+    }
+
+    #[test]
+    fn long_sqref_is_shortened_beyond_1000_chars() {
+        let exact = "A".repeat(1_000);
+        let over = format!("{}{}", "A".repeat(600), "B".repeat(600));
+        let short = format!("{}…{}", "A".repeat(500), "B".repeat(499));
+        for (sqref, want) in [(&exact, &exact), (&over, &short)] {
+            let cf = format!(
+                r#"<worksheet><conditionalFormatting sqref="{sqref}"><cfRule><formula>X</formula></cfRule></conditionalFormatting></worksheet>"#
+            );
+            assert_eq!(&parse_conditional_formats(&cf).unwrap()[0].0, want);
+            let dv = format!(
+                r#"<worksheet><dataValidation sqref="{sqref}"><formula1>X</formula1></dataValidation></worksheet>"#
+            );
+            assert_eq!(&parse_data_validations(&dv).unwrap()[0].0, want);
+        }
+    }
+
+    #[test]
+    fn comment_ref_is_shortened_and_not_carried_over() {
+        let long = "A".repeat(300);
+        let xml = format!(
+            r#"<comments><commentList><comment ref="{long}"><t>x</t></comment><comment><t>y</t></comment></commentList></comments>"#
+        );
+        let got = parse_comments_xml(&xml).unwrap();
+        assert_eq!(got[0].0.chars().count(), 255);
+        assert_eq!(got[1], (String::new(), "y".to_string()));
+    }
 
     #[test]
     fn cells_referring_to_the_same_shared_string_share_one_allocation() {

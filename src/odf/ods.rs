@@ -5,6 +5,7 @@ use std::path::Path;
 use crate::criteria::SearchCriteria;
 use crate::result::{ItemType, MatchResult};
 use crate::xml_util::{Truncated, XmlParseHandler, finish, run_xml_loop};
+use crate::zip_util::shorten_name;
 
 use super::context::StrikeStack;
 use super::styles::{StyleMap, Styles};
@@ -280,7 +281,7 @@ impl XmlParseHandler for OdsXmlHandler<'_> {
             // --- シート境界: 最外のとき各カウンターを初期化 ---
             "table" => {
                 if self.table_depth == 0 {
-                    self.sheet_name = String::new();
+                    let mut name = String::new();
                     self.row = RowState::default();
                     self.hidden_cols = ColumnRanges::default();
                     self.col_counter = 0;
@@ -288,15 +289,17 @@ impl XmlParseHandler for OdsXmlHandler<'_> {
                     self.sheet_hidden = self.styles.table_hidden(e);
                     for attr in e.attributes().flatten() {
                         if attr.key.local_name().as_ref() == "name" {
-                            self.sheet_name = attr_str(&attr.value);
+                            name = attr_str(&attr.value);
                         }
                     }
+                    // 結果のシートの列に出す名前だけを切り、照合と判定には元の名前を使う（S-21）
+                    self.sheet_name = shorten_name(name.clone());
                     if !(self.criteria.exclude_hidden && self.sheet_hidden)
-                        && !is_external_reference_cache(&self.sheet_name)
+                        && !is_external_reference_cache(&name)
                     {
                         push_if_match(
                             &mut self.results,
-                            &self.sheet_name,
+                            &name,
                             self.pattern,
                             self.criteria,
                             self.sheet_name.clone(),
@@ -1028,6 +1031,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ods_long_sheet_names_are_shortened_only_in_the_sheet_column() {
+        let long = format!("{}KEY{}", "あ".repeat(500), "い".repeat(500));
+        let label = format!("{}…{}", "あ".repeat(127), "い".repeat(127));
+        let body = format!(
+            r#"<table:table table:name="{long}"><table:table-row>{}</table:table-row></table:table>"#,
+            cell("KEY1")
+        );
+        assert_eq!(
+            cells(&body, &make_criteria()),
+            found(&[(&label, "(シート名)", &long), (&label, "A1", "KEY1")])
+        );
+    }
+
     /// シート名も検索する。名前のないシートと、図形やセルの中の表の名前は対象にしない
     #[test]
     fn ods_sheet_names_are_searched() {
@@ -1043,6 +1060,26 @@ mod tests {
         assert_eq!(results[0].sheet_or_section, "KEY&1");
         assert_eq!(results[0].location, "(シート名)");
         assert_eq!(results[0].full_value, "KEY&1");
+    }
+
+    /// 「非表示を除く」で外すシート名は、非表示のシートのものだけ
+    #[test]
+    fn ods_names_of_hidden_sheets_are_excluded_only_when_requested() {
+        let xml = r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"><office:automatic-styles><style:style style:name="ta1" style:family="table"><style:table-properties table:display="false"/></style:style></office:automatic-styles><office:body><office:spreadsheet><table:table table:name="KEYshown"/><table:table table:name="KEYhidden" table:style-name="ta1"/></office:spreadsheet></office:body></office:document-content>"#;
+        let names = |criteria: &SearchCriteria| -> Vec<String> {
+            let pattern = build_pattern("KEY", false, false, false).unwrap();
+            parse_ods_xml(xml, criteria, &pattern, &Default::default())
+                .unwrap()
+                .into_iter()
+                .map(|r| r.full_value)
+                .collect()
+        };
+        assert_eq!(names(&make_criteria()), ["KEYshown", "KEYhidden"]);
+        let exclude = SearchCriteria {
+            exclude_hidden: true,
+            ..make_criteria()
+        };
+        assert_eq!(names(&exclude), ["KEYshown"]);
     }
 
     /// LibreOffice が外部参照の控えとして書く、画面に出ない表の名前は対象にしない
@@ -1062,6 +1099,9 @@ mod tests {
         ] {
             assert_eq!(names(cache), 0, "{cache}");
         }
+        // 表示用に切ると `'#` が無くなる長い名前でも、元の名前で判定する
+        let long = "a".repeat(300);
+        assert_eq!(names(&format!("'file:///C:/{long}/b.ods'#KEY{long}")), 0);
         // LibreOffice が普通のシートとして読む名前
         for sheet in [
             "'KEY'#1",

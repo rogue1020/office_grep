@@ -18,7 +18,7 @@ use crate::result::{ItemType, MatchResult};
 use crate::xml_util::{collect_shape_attr_values, extract_chart_texts};
 use crate::zip_util::{
     PartFailures, make_rels_path, parse_rels, read_package_doc_props, read_zip_entry_result,
-    require,
+    require, shorten_name,
 };
 
 /// 共有文字列のセルのヒットで作る `full_value` の、1 ファイル（全シート）の合計の上限。
@@ -224,7 +224,7 @@ fn search_xlsx_with_shared_hit_limit(
         }
     };
     let sheets = require(&workbook, parse_workbook_sheets(&workbook_xml))?;
-    // 名前が空のシートは、workbook.xml での順番を表示する名前にする
+    // 結果のシートの列に出す名前。空なら workbook.xml での順番にし、長ければ中ほどを省く（S-21）
     let sheet_labels: Vec<String> = sheets
         .iter()
         .enumerate()
@@ -232,7 +232,7 @@ fn search_xlsx_with_shared_hit_limit(
             if name.is_empty() {
                 format!("シート{}", i + 1)
             } else {
-                name.clone()
+                shorten_name(name.clone())
             }
         })
         .collect();
@@ -291,14 +291,16 @@ fn search_xlsx_with_shared_hit_limit(
                 "(シート名)".to_string(),
                 ItemType::SheetName,
                 h,
-                sheet_name.clone(),
+                name.clone(),
             );
         }
+        // 切った名前をキーにすると、中ほどだけが違うシートの理由が 1 件にまとまる
+        let failure_key = if name.is_empty() { sheet_name } else { name };
 
         // シートの中身に辿り着けないときは、ヒットが漏れるので通知する（DP-PARSER-16）
         let Some(sheet_rel) = wb_rels.relationship(rid) else {
             failures.record(
-                sheet_name,
+                failure_key,
                 format!("シート「{sheet_name}」の参照先がありません"),
             );
             continue;
@@ -316,7 +318,7 @@ fn search_xlsx_with_shared_hit_limit(
                     Unreadable::TooLong => "のパスが長すぎます".to_string(),
                 };
                 failures.record(
-                    sheet_name,
+                    failure_key,
                     format!("シート「{sheet_name}」の参照先{reason}"),
                 );
                 continue;
@@ -327,7 +329,7 @@ fn search_xlsx_with_shared_hit_limit(
             Ok(Some(s)) => s,
             Ok(None) => {
                 failures.record(
-                    sheet_name,
+                    failure_key,
                     format!("シート「{sheet_name}」の参照先 {sheet_path} がありません"),
                 );
                 continue;
@@ -751,11 +753,19 @@ mod shared_hit_limit_tests {
     }
 
     fn run_with_sheet1(limit: usize, sheet1: &str) -> (Vec<(String, String, String)>, Vec<String>) {
+        run_with(limit, WORKBOOK, sheet1)
+    }
+
+    fn run_with(
+        limit: usize,
+        workbook: &str,
+        sheet1: &str,
+    ) -> (Vec<(String, String, String)>, Vec<String>) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.xlsx");
         let mut zip = ZipWriter::new(std::fs::File::create(&path).unwrap());
         for (name, body) in [
-            ("xl/workbook.xml", WORKBOOK),
+            ("xl/workbook.xml", workbook),
             ("xl/_rels/workbook.xml.rels", RELS),
             ("xl/sharedStrings.xml", SHARED),
             ("xl/worksheets/sheet1.xml", sheet1),
@@ -781,6 +791,34 @@ mod shared_hit_limit_tests {
 
     fn hit(sheet: &str, cell: &str, value: &str) -> (String, String, String) {
         (sheet.to_string(), cell.to_string(), value.to_string())
+    }
+
+    #[test]
+    fn long_sheet_names_are_shortened_only_in_the_sheet_column() {
+        // シート名の照合と `full_value` は、切る前の名前を使う（語は中ほどに置く）
+        let long = format!("{}hit-name{}", "あ".repeat(500), "い".repeat(500));
+        let label = format!("{}…{}", "あ".repeat(127), "い".repeat(127));
+        let workbook = WORKBOOK.replace("\"S1\"", &format!("\"{long}\""));
+        let (hits, warnings) = run_with(1_000, &workbook, SHEET1);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(hits[0], hit(&label, "(シート名)", &long));
+        assert_eq!(hits[1], hit(&label, "A1", "hit-shared"));
+    }
+
+    #[test]
+    fn long_sheet_names_differing_only_in_the_middle_are_reported_separately() {
+        let name = |c: &str| format!("{}{c}{}", "あ".repeat(500), "い".repeat(500));
+        let workbook = WORKBOOK
+            .replace("\"S1\"", &format!("\"{}\"", name("x")))
+            .replace("\"S2\"", &format!("\"{}\"", name("y")))
+            .replace("rId1", "none1")
+            .replace("rId2", "none2");
+        let (_, warnings) = run_with(1_000, &workbook, SHEET1);
+        assert_eq!(
+            warnings[0].matches("の参照先がありません").count(),
+            2,
+            "{warnings:?}"
+        );
     }
 
     #[test]
