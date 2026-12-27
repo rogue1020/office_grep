@@ -924,6 +924,44 @@ pub fn build_criteria(
     }
 }
 
+/// エラー表示に含める、外から来た文字列の文字数の上限。
+const MAX_DISPLAY_INPUT_CHARS: usize = 200;
+
+/// エラー表示に含める、外から来た文字列を `MAX_DISPLAY_INPUT_CHARS` 文字で切る。
+/// 切ったら末尾に `…` を付ける。
+pub fn truncate_for_display(s: &str) -> std::borrow::Cow<'_, str> {
+    match s.char_indices().nth(MAX_DISPLAY_INPUT_CHARS) {
+        Some((end, _)) => format!("{}…", &s[..end]).into(),
+        None => s.into(),
+    }
+}
+
+/// セッション JSON の読み込みに成功したときの状態欄の文言。
+/// サイズ上限かタイムアウトが 0（無制限）なら、続けて知らせる。
+pub fn session_loaded_message(form: &FormState) -> String {
+    // 0 の解釈は `build_criteria` に合わせる
+    let unlimited = |s: &str| s.trim().parse::<u64>() == Ok(0);
+    let names: Vec<&str> = [
+        ("サイズ上限", &form.max_file_size_mb_str),
+        ("タイムアウト", &form.search_timeout_str),
+    ]
+    .into_iter()
+    .filter(|(_, value)| unlimited(value))
+    .map(|(name, _)| name)
+    .collect();
+    let mut msg = "検索条件を読み込みました".to_string();
+    if !names.is_empty() {
+        msg.push_str(&format!("（注意: {}が無制限です）", names.join("と")));
+    }
+    msg
+}
+
+/// セッション JSON の読み込みに失敗したときの状態欄の文言。
+pub fn session_load_error_message(err: &std::io::Error) -> String {
+    // serde のエラー文にはファイル内の文字列が入るので切り詰める
+    format!("読み込みエラー: {}", truncate_for_display(&err.to_string()))
+}
+
 /// 結果表示の 1 行（ファイル別グループ表示）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResultRow {
@@ -1113,6 +1151,51 @@ mod tests {
     use crate::result::ItemType;
     use crate::session::FormState;
     use std::collections::HashSet;
+
+    #[test]
+    fn truncate_for_display_keeps_200_chars_and_marks_the_cut() {
+        let exact = "あ".repeat(200);
+        assert_eq!(truncate_for_display(&exact), exact.as_str());
+        let over = "あ".repeat(201);
+        assert_eq!(truncate_for_display(&over), format!("{exact}…"));
+        assert_eq!(truncate_for_display(""), "");
+    }
+
+    #[test]
+    fn session_load_error_message_truncates_the_error_text() {
+        let err = std::io::Error::other("あ".repeat(201));
+        assert_eq!(
+            session_load_error_message(&err),
+            format!("読み込みエラー: {}…", "あ".repeat(200))
+        );
+    }
+
+    #[test]
+    fn session_loaded_message_names_the_unlimited_settings() {
+        let message = |size: &str, timeout: &str| {
+            session_loaded_message(&FormState {
+                max_file_size_mb_str: size.into(),
+                search_timeout_str: timeout.into(),
+                ..Default::default()
+            })
+        };
+        let plain = "検索条件を読み込みました";
+        assert_eq!(message("50", "60"), plain);
+        // 空や不正な値は既定値になる（`build_criteria`）ので、無制限ではない
+        assert_eq!(message("", "abc"), plain);
+        assert_eq!(
+            message(" 0 ", "60"),
+            format!("{plain}（注意: サイズ上限が無制限です）")
+        );
+        assert_eq!(
+            message("50", "00"),
+            format!("{plain}（注意: タイムアウトが無制限です）")
+        );
+        assert_eq!(
+            message("0", "0"),
+            format!("{plain}（注意: サイズ上限とタイムアウトが無制限です）")
+        );
+    }
 
     // ── is_unc_path ─────────────────────────────────────
     // 網羅的なテストは tests/integration/security.rs（S-9）にある。ミューテーション検査は

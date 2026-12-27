@@ -294,6 +294,7 @@ pub fn overwrite_message(
 ///
 /// 上書き・削除の確認は呼び出し側が [`existing_conflicts`] を使って済ませておく。
 /// スキップ一覧か条件 JSON が、リンクかリンクかどうかを確認できないなら、何も書かずに失敗にする。
+/// 条件が大きすぎて保存できないときも同じ（新しい CSV と古い条件が組になって残らないように）。
 /// `search_folder` は結果を出した検索のフォルダ。
 pub fn save_results(
     targets: &SaveTargets,
@@ -302,6 +303,7 @@ pub fn save_results(
     search_folder: &Path,
     criteria: &FormState,
 ) -> std::io::Result<()> {
+    let criteria_json = crate::session::to_session_json(criteria)?;
     // 確認の後にリンクが置かれた場合に備え、何かを書く前にもう一度調べる
     reject_links([&targets.skipped_csv, &targets.criteria_json])?;
     write_results_csv(&targets.results_csv, results)?;
@@ -312,7 +314,7 @@ pub fn save_results(
     {
         return Err(e);
     }
-    crate::session::save_session(criteria, &targets.criteria_json)
+    std::fs::write(&targets.criteria_json, criteria_json)
 }
 
 #[cfg(test)]
@@ -582,6 +584,44 @@ mod tests {
         let saved = crate::session::load_session(&targets.criteria_json)?;
         assert_eq!(saved.search_pattern, "語句");
         assert!(!targets.skipped_csv.exists(), "スキップが空なら作らない");
+        Ok(())
+    }
+
+    /// 条件 JSON を保存できないときは、CSV も書かない（新しい CSV と古い条件が組になって
+    /// 残らないようにするため）。前回の 3 ファイルはそのまま残る。
+    #[test]
+    fn save_with_refused_criteria_writes_nothing_and_keeps_the_old_files() -> std::io::Result<()> {
+        let dir = tempfile::TempDir::new()?;
+        let form = FormState {
+            search_pattern: "a".repeat(100_001),
+            ..Default::default()
+        };
+        let targets = save_targets(&dir.path().join("x.csv"));
+        let all = [
+            &targets.results_csv,
+            &targets.skipped_csv,
+            &targets.criteria_json,
+        ];
+        for path in all {
+            std::fs::write(path, "old")?;
+        }
+
+        let err = save_results(
+            &targets,
+            &[result_with_terms(&["a"])],
+            &[],
+            dir.path(),
+            &form,
+        )
+        .expect_err("条件は保存できない");
+
+        assert_eq!(
+            err.to_string(),
+            "検索パターンが長すぎます（上限 100,000 文字）"
+        );
+        for path in all {
+            assert_eq!(std::fs::read_to_string(path)?, "old", "{path:?}");
+        }
         Ok(())
     }
 

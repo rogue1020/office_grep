@@ -267,25 +267,28 @@ struct FolderFilterKey {
 /// `build_criteria` は不正な値を既定値に倒す（セッション復元などで使う）ので、
 /// 検索開始時の入力検証はここで別に行う。トリムして空の欄は「制限なし・既定値」で許可する。
 fn advanced_value_error(form: &office_grep::session::FormState) -> Option<String> {
-    use office_grep::app_logic::parse_naive_date;
+    use office_grep::app_logic::{parse_naive_date, truncate_for_display};
     for value in [&form.modified_after_str, &form.modified_before_str] {
         let v = value.trim();
         if !v.is_empty() && parse_naive_date(v).is_none() {
             return Some(format!(
-                "⚠ 更新日時は YYYY-MM-DD の形式で入力してください（入力: {v}）"
+                "⚠ 更新日時は YYYY-MM-DD の形式で入力してください（入力: {}）",
+                truncate_for_display(v)
             ));
         }
     }
     let v = form.max_file_size_mb_str.trim();
     if !v.is_empty() && v.parse::<u64>().is_err() {
         return Some(format!(
-            "⚠ サイズ上限は 0 以上の整数（MB）で入力してください（入力: {v}）"
+            "⚠ サイズ上限は 0 以上の整数（MB）で入力してください（入力: {}）",
+            truncate_for_display(v)
         ));
     }
     let v = form.search_timeout_str.trim();
     if !v.is_empty() && v.parse::<u64>().is_err() {
         return Some(format!(
-            "⚠ タイムアウトは 0 以上の整数（秒）で入力してください（入力: {v}）"
+            "⚠ タイムアウトは 0 以上の整数（秒）で入力してください（入力: {}）",
+            truncate_for_display(v)
         ));
     }
     None
@@ -650,8 +653,15 @@ impl AppState {
 
     /// 絞り込み中のファイルだけを対象に、すぐ再検索する（旧ドリルダウン、spec §1.4 P1）。
     pub(crate) fn start_drilldown_search(&mut self) {
-        self.drilldown_files = self.cached_drilldown_files.clone();
-        self.start_search();
+        // `start_search` は `drilldown_files` を見て検索フォルダを決めるので、先に入れ替える
+        let previous = std::mem::replace(
+            &mut self.drilldown_files,
+            self.cached_drilldown_files.clone(),
+        );
+        if !self.start_search() {
+            // 断られたら前回の結果が残るので、限定の対象も戻す
+            self.drilldown_files = previous;
+        }
     }
 
     /// 検索フォルダの問題を画面に出して `false` を返す。再検索のフォルダ（`reused`）は欄の値と
@@ -726,6 +736,26 @@ impl AppState {
             return false;
         }
         let actual_pattern = self.form.search_pattern.clone(); // 生入力をそのまま格納（前後スペースも保持）
+        // 長さか語数の上限を超える条件は、正規表現を作る前に断り、前回の結果を残す
+        if let Err(e) = office_grep::searcher::check_pattern_limits(
+            &actual_pattern,
+            self.form.exclude_pattern.trim(),
+            self.form.file_not_contains.trim(),
+            self.form.use_regex,
+        )
+        .and_then(|()| {
+            office_grep::searcher::check_filter_lengths([
+                self.form.filename_filter.trim(),
+                self.form.exclude_filter.trim(),
+                self.form.exclude_folder_pattern.trim(),
+                self.form.file_not_contains.trim(),
+            ])
+        }) {
+            self.input_error = None;
+            self.regex_error = None;
+            self.search.status_message = format!("⚠ {e}");
+            return false;
+        }
         // A2（複数キーワード一括検索）: 語ごとに個別検証する（非正規表現モードは
         // `;` 区切りの語ごと、正規表現モードは入力全体が1語。DP-SEARCH-1）。
         // 語ごとの構文エラーはここで拾う。結合後にしか分からないコンパイル後サイズ上限
@@ -1010,14 +1040,20 @@ impl AppState {
             .add_filter("JSON", &["json"])
             .pick_file()
         {
-            match office_grep::session::load_session(&path) {
-                Ok(data) => {
-                    self.apply_session(data);
-                    self.search.status_message = "検索条件を読み込みました".to_string();
-                }
-                Err(e) => {
-                    self.search.status_message = format!("読み込みエラー: {}", e);
-                }
+            self.apply_loaded_session(office_grep::session::load_session(&path));
+        }
+    }
+
+    /// 読み込んだ結果を画面に反映する。失敗したときは状態欄の文言だけを変える。
+    fn apply_loaded_session(&mut self, result: std::io::Result<office_grep::session::FormState>) {
+        match result {
+            Ok(data) => {
+                let msg = office_grep::app_logic::session_loaded_message(&data);
+                self.apply_session(data);
+                self.search.status_message = msg;
+            }
+            Err(e) => {
+                self.search.status_message = office_grep::app_logic::session_load_error_message(&e);
             }
         }
     }
@@ -2273,6 +2309,165 @@ mod tests {
         s.form.folder_path = dir.path().to_string_lossy().into_owned();
         s.form.search_pattern = "x".into();
         s
+    }
+
+    #[test]
+    fn advanced_value_error_truncates_the_input() {
+        type Setter = fn(&mut office_grep::session::FormState, String);
+        let setters: [Setter; 3] = [
+            |f, v| f.modified_after_str = v,
+            |f, v| f.max_file_size_mb_str = v,
+            |f, v| f.search_timeout_str = v,
+        ];
+        for set in setters {
+            let mut form = office_grep::session::FormState::default();
+            set(&mut form, "あ".repeat(201));
+            let msg = advanced_value_error(&form).expect("不正な値");
+            assert!(
+                msg.ends_with(&format!("（入力: {}…）", "あ".repeat(200))),
+                "{msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_session_load_keeps_the_form_results_and_drilldown() {
+        let mut s = state_with_hit("C:\\a\\b.txt", "b.txt", "", "1");
+        s.form.folder_path = "C:\\a".into();
+        s.form.search_pattern = "x".into();
+        s.drilldown_files = vec!["C:\\a\\b.txt".into()];
+        s.apply_loaded_session(Err(std::io::Error::other("壊れている")));
+        assert_eq!(s.search.status_message, "読み込みエラー: 壊れている");
+        assert_eq!(s.form.folder_path, "C:\\a");
+        assert_eq!(s.form.search_pattern, "x");
+        assert_eq!(s.drilldown_files.len(), 1);
+        assert_eq!(s.search.results.len(), 1);
+    }
+
+    #[test]
+    fn session_load_reports_unlimited_settings_in_the_status() {
+        let mut s = AppState::default();
+        s.apply_loaded_session(Ok(office_grep::session::FormState {
+            max_file_size_mb_str: "0".into(),
+            ..Default::default()
+        }));
+        assert_eq!(
+            s.search.status_message,
+            "検索条件を読み込みました（注意: サイズ上限が無制限です）"
+        );
+    }
+
+    /// 上限を超える条件は、検索を始める前に断り、前回の結果などを残す。
+    /// 検索パターンの先頭の語はコンパイルできない長さにしてあるので、
+    /// 正規表現を作れば `regex_error` が入る。
+    #[test]
+    fn start_search_refuses_over_limit_patterns_and_keeps_the_previous_results() {
+        type Setter = fn(&mut office_grep::session::FormState);
+        let cases: [(Setter, &str); 4] = [
+            (
+                |f| f.search_pattern = format!("{}{}", "a".repeat(1_001), ";b".repeat(1_000)),
+                "⚠ 検索パターンの語が多すぎます（上限 1,000 語、入力は 1001 語）",
+            ),
+            (
+                |f| {
+                    f.search_pattern = "a".repeat(1_001);
+                    f.exclude_pattern = "b;".repeat(1_001);
+                },
+                "⚠ 除外パターンの語が多すぎます（上限 1,000 語、入力は 1001 語）",
+            ),
+            (
+                |f| {
+                    f.search_pattern = "a".repeat(1_001);
+                    f.file_not_contains = "b;".repeat(1_001);
+                },
+                "⚠ ファイル除外パターンの語が多すぎます（上限 1,000 語、入力は 1001 語）",
+            ),
+            (
+                |f| f.search_pattern = "a".repeat(100_001),
+                "⚠ 検索パターンが長すぎます（上限 100,000 文字、入力は 100001 文字）",
+            ),
+        ];
+        for (set, want) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let mut s = state_with_hit("C:\\a\\b.txt", "b.txt", "", "1");
+            s.form.folder_path = dir.path().to_string_lossy().into_owned();
+            s.drilldown_files = vec!["C:\\a\\b.txt".into()];
+            s.selected = Some(0);
+            s.search.skipped_files.push(("c.txt".into(), "理由".into()));
+            s.regex_error = Some("前回のエラー".into());
+            set(&mut s.form);
+
+            assert!(!s.start_search(), "{want}");
+            assert_eq!(s.search.status_message, want);
+            assert_eq!(s.regex_error, None, "{want}");
+            assert!(!s.search.is_running(), "{want}");
+            assert!(s.search.search_done, "{want}");
+            assert_eq!(s.search.results.len(), 1, "{want}");
+            assert_eq!(s.selected, Some(0), "{want}");
+            assert_eq!(s.drilldown_files.len(), 1, "{want}");
+            assert_eq!(s.search.skipped_files.len(), 1, "{want}");
+        }
+    }
+
+    /// 200 文字までの欄（S-7）も、超えていれば検索を始める前に断り、前回の結果を残す。
+    #[test]
+    fn start_search_refuses_filters_over_200_chars_and_keeps_the_previous_results() {
+        type Setter = fn(&mut office_grep::session::FormState, String);
+        let setters: [Setter; 4] = [
+            |f, v| f.filename_filter = v,
+            |f, v| f.exclude_filter = v,
+            |f, v| f.exclude_folder_pattern = v,
+            |f, v| f.file_not_contains = v,
+        ];
+        for (i, set) in setters.into_iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut s = state_with_hit("C:\\a\\b.txt", "b.txt", "", "1");
+            s.form.folder_path = dir.path().to_string_lossy().into_owned();
+            s.form.search_pattern = "x".into();
+            s.selected = Some(0);
+            set(&mut s.form, "あ".repeat(201));
+
+            assert!(!s.start_search(), "欄 {i}");
+            assert_eq!(
+                s.search.status_message, "⚠ フィルタパターンが長すぎます（最大 200 文字）",
+                "欄 {i}"
+            );
+            assert_eq!(s.search.results.len(), 1, "欄 {i}");
+            assert_eq!(s.selected, Some(0), "欄 {i}");
+
+            // ちょうど 200 文字は、前後に空白があっても断らない
+            set(&mut s.form, format!(" {} ", "あ".repeat(200)));
+            assert!(s.start_search(), "欄 {i}");
+        }
+    }
+
+    /// 「この N ファイルで再検索」を断ったら、限定の対象を押す前の状態に戻す。
+    #[test]
+    fn refused_drilldown_search_restores_the_previous_drilldown_files() {
+        for before in [vec![], vec![PathBuf::from("C:\\a\\before.txt")]] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut s = state_with_hit("C:\\a\\b.txt", "b.txt", "", "1");
+            s.form.folder_path = dir.path().to_string_lossy().into_owned();
+            s.form.search_pattern = "x".into();
+            s.form.exclude_pattern = "b;".repeat(1_001);
+            s.drilldown_files = before.clone();
+            s.cached_drilldown_files = vec!["C:\\a\\b.txt".into()];
+
+            s.start_drilldown_search();
+
+            assert!(!s.search.is_running());
+            assert_eq!(s.search.results.len(), 1);
+            assert_eq!(s.drilldown_files, before);
+        }
+    }
+
+    #[test]
+    fn start_search_accepts_exactly_1000_terms() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = startable_state(&dir);
+        s.form.search_pattern = "b;".repeat(1_000);
+        assert!(s.start_search(), "{}", s.search.status_message);
+        s.search.cancel();
     }
 
     #[test]

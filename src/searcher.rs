@@ -7,7 +7,7 @@ use crate::criteria::SearchCriteria;
 use crate::file_format::FileFormat;
 use crate::matcher::{
     build_combined_fuzzy_pdf_pattern, build_combined_pattern, build_fuzzy_pdf_pattern,
-    build_pattern, split_search_terms,
+    build_pattern, split_filter_terms, split_search_terms,
 };
 use crate::parser_registry::OwnedPatternSet;
 use crate::result::MatchResult;
@@ -322,6 +322,12 @@ fn enumerate_target_files(
     criteria: &SearchCriteria,
     sender: &mpsc::Sender<SearchMsg>,
 ) -> Option<Vec<PathBuf>> {
+    // S-7: 長すぎるグロブは、コンパイルもフォルダの列挙もせずに止める
+    if let Err(e) = check_criteria_filter_lengths(criteria) {
+        let _ = sender.send(SearchMsg::Error(e));
+        return None;
+    }
+
     let mut files: Vec<PathBuf> = if !criteria.restrict_to_files.is_empty() {
         // ドリルダウン: 走査をせず → 「対象外」スキップ通知を発生させない
         // ただし、前回の検索の後でリンクに差し替わったものは通知して読まない
@@ -464,19 +470,6 @@ fn enumerate_target_files(
         });
     }
 
-    // S-7: グロブフィルタの長さ上限。バイト数ではなく文字数で数える
-    // （仕様とメッセージが「文字」。バイト数だと日本語 67 文字で止まっていた）
-    let too_long = |s: &str| s.chars().count() > 200;
-    if too_long(&criteria.filename_filter)
-        || too_long(&criteria.exclude_filter)
-        || too_long(&criteria.exclude_folder_pattern)
-        || too_long(&criteria.file_not_contains)
-    {
-        let _ = sender.send(SearchMsg::Error(
-            "フィルタパターンが長すぎます（最大 200 文字）".to_string(),
-        ));
-        return None;
-    }
     let include_pat: Option<glob::Pattern> = if criteria.filename_filter.trim().is_empty() {
         None
     } else {
@@ -570,11 +563,84 @@ struct CompiledPatterns {
     file_not_contains: Option<OwnedPatternSet>,
 }
 
+/// 検索パターン・除外パターン・ファイル除外パターンの、欄ごとの文字数の上限。
+const MAX_PATTERN_FIELD_CHARS: usize = 100_000;
+/// 上の 3 欄の、欄ごとの語数の上限。
+const MAX_PATTERN_TERMS: usize = 1_000;
+/// グロブ系の欄の文字数の上限（S-7 / S-12）。
+const MAX_FILTER_CHARS: usize = 200;
+const FILTER_TOO_LONG: &str = "フィルタパターンが長すぎます（最大 200 文字）";
+
+/// 3 欄の文字数と語数の上限を調べる。超えていればエラー文を返す。
+///
+/// 語を増やすとメモリの使用量が増えるので、正規表現を作る前に呼ぶ。
+pub fn check_pattern_limits(
+    search_pattern: &str,
+    exclude_pattern: &str,
+    file_not_contains: &str,
+    use_regex: bool,
+) -> Result<(), String> {
+    type Split = fn(&str, bool) -> Vec<String>;
+    let fields: [(&str, &str, Split); 3] = [
+        ("検索パターン", search_pattern, split_search_terms),
+        ("除外パターン", exclude_pattern, split_filter_terms),
+        (
+            "ファイル除外パターン",
+            file_not_contains,
+            split_filter_terms,
+        ),
+    ];
+    for (label, value, split) in fields {
+        let chars = value.chars().count();
+        if chars > MAX_PATTERN_FIELD_CHARS {
+            return Err(format!(
+                "{label}が長すぎます（上限 100,000 文字、入力は {chars} 文字）"
+            ));
+        }
+        let terms = split(value, use_regex).len();
+        if terms > MAX_PATTERN_TERMS {
+            return Err(format!(
+                "{label}の語が多すぎます（上限 1,000 語、入力は {terms} 語）"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_criteria_pattern_limits(criteria: &SearchCriteria) -> Result<(), String> {
+    check_pattern_limits(
+        &criteria.search_pattern,
+        &criteria.exclude_pattern,
+        &criteria.file_not_contains,
+        criteria.use_regex,
+    )
+}
+
+/// グロブ系の欄の長さの上限を調べる（S-7 / S-12）。超えていればエラー文を返す。
+/// バイト数ではなく文字数で数える（仕様とメッセージが「文字」）。
+pub fn check_filter_lengths(filters: [&str; 4]) -> Result<(), String> {
+    if filters.iter().any(|s| s.chars().count() > MAX_FILTER_CHARS) {
+        return Err(FILTER_TOO_LONG.to_string());
+    }
+    Ok(())
+}
+
+fn check_criteria_filter_lengths(criteria: &SearchCriteria) -> Result<(), String> {
+    check_filter_lengths([
+        &criteria.filename_filter,
+        &criteria.exclude_filter,
+        &criteria.exclude_folder_pattern,
+        &criteria.file_not_contains,
+    ])
+}
+
 /// 主検索パターン `(general, pdf)` を組み立てる。パーサーへ渡すものと同じで、
 /// 詳細ペインの全文の印（`SearchController::start`）にも使う。失敗時はエラー文。
 pub fn main_search_patterns(
     criteria: &SearchCriteria,
 ) -> Result<(regex::Regex, regex::Regex), String> {
+    // 検索を始める前に UI スレッドから呼ばれるので、ここでも上限を調べる
+    check_criteria_pattern_limits(criteria)?;
     let terms = split_search_terms(&criteria.search_pattern, criteria.use_regex);
     if terms.is_empty() {
         return Err("検索パターンが空です".to_string());
@@ -609,6 +675,16 @@ fn compile_patterns(
     criteria: &SearchCriteria,
     sender: &mpsc::Sender<SearchMsg>,
 ) -> Option<CompiledPatterns> {
+    // 長さと語数の上限は、どの正規表現を作るよりも先に調べる
+    if let Err(e) = check_criteria_pattern_limits(criteria) {
+        let _ = sender.send(SearchMsg::Error(e));
+        return None;
+    }
+    if let Err(e) = check_criteria_filter_lengths(criteria) {
+        let _ = sender.send(SearchMsg::Error(e));
+        return None;
+    }
+
     // A2（複数キーワード一括検索）: 検索パターン欄に書かれた `;` 区切りの語に分割する
     // （非正規表現モードのみ。正規表現モードは入力全体が1語）。`;` を含まなければ
     // 生文字列そのものが1語（前後スペースも保持）、`\;` は区切りにしない
@@ -671,7 +747,7 @@ fn compile_patterns(
     // セミコロン区切りで複数パターンをコンパイルする（除外系で共通）
     let build_list = |raw: &str, label: &str| -> Option<Vec<regex::Regex>> {
         let mut out = Vec::new();
-        for pat in crate::matcher::split_filter_terms(raw, criteria.use_regex) {
+        for pat in split_filter_terms(raw, criteria.use_regex) {
             match build_pattern(
                 &pat,
                 criteria.use_regex,
@@ -692,8 +768,7 @@ fn compile_patterns(
 
     // file_not_contains: N パターンを 1 本の正規表現に結合する（exclude_pattern とは異なり
     // dispatch() の再実行コストが高いため、行レベル除外と違って結合の対象にする）。
-    let fnc_terms =
-        crate::matcher::split_filter_terms(&criteria.file_not_contains, criteria.use_regex);
+    let fnc_terms = split_filter_terms(&criteria.file_not_contains, criteria.use_regex);
     let fnc_parts: Vec<&str> = fnc_terms.iter().map(String::as_str).collect();
     let file_not_contains = if fnc_parts.is_empty() {
         None
@@ -2590,6 +2665,149 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ─── 検索条件の長さと語数の上限 ───
+
+    /// `compile_patterns` が失敗したときの `Error` を返す。成功したら空。
+    fn compile_errors(criteria: &SearchCriteria) -> Vec<String> {
+        let (tx, rx) = mpsc::channel();
+        let compiled = compile_patterns(criteria, &tx);
+        drop(tx);
+        let errors = collect_msgs(rx).errors;
+        assert_eq!(compiled.is_some(), errors.is_empty(), "{errors:?}");
+        errors
+    }
+
+    type PatternSetter = fn(&mut SearchCriteria, String);
+    const PATTERN_FIELDS: [(&str, PatternSetter); 3] = [
+        ("検索パターン", |c, v| c.search_pattern = v),
+        ("除外パターン", |c, v| c.exclude_pattern = v),
+        ("ファイル除外パターン", |c, v| {
+            c.file_not_contains = v
+        }),
+    ];
+
+    fn numbered_terms(n: usize) -> String {
+        (0..n)
+            .map(|i| format!("t{i}"))
+            .collect::<Vec<_>>()
+            .join(";")
+    }
+
+    #[test]
+    fn pattern_fields_accept_exactly_1000_terms() {
+        for (label, set) in &PATTERN_FIELDS[..2] {
+            let mut criteria = SearchCriteria {
+                search_pattern: "x".to_string(),
+                pdf_fuzzy_whitespace: true,
+                ..Default::default()
+            };
+            set(&mut criteria, numbered_terms(1_000));
+            assert_eq!(compile_errors(&criteria), Vec::<String>::new(), "{label}");
+        }
+    }
+
+    #[test]
+    fn pattern_fields_reject_1001_terms() {
+        for (label, set) in PATTERN_FIELDS {
+            let mut criteria = SearchCriteria {
+                search_pattern: "x".to_string(),
+                ..Default::default()
+            };
+            // 空の語は数えない（分割した結果の語数で判定する）
+            set(&mut criteria, format!("{};;;", numbered_terms(1_001)));
+            assert_eq!(
+                compile_errors(&criteria),
+                [format!(
+                    "{label}の語が多すぎます（上限 1,000 語、入力は 1001 語）"
+                )]
+            );
+        }
+    }
+
+    #[test]
+    fn pattern_fields_reject_100_001_chars_counted_as_chars_not_bytes() {
+        for (label, set) in PATTERN_FIELDS {
+            let mut criteria = SearchCriteria {
+                search_pattern: "x".to_string(),
+                ..Default::default()
+            };
+            set(&mut criteria, "あ".repeat(100_001));
+            assert_eq!(
+                compile_errors(&criteria),
+                [format!(
+                    "{label}が長すぎます（上限 100,000 文字、入力は 100001 文字）"
+                )]
+            );
+        }
+    }
+
+    /// 100,000 文字ちょうどは、この上限では止めない（後の 1 語 1,000 文字の上限で止まる）。
+    #[test]
+    fn pattern_field_of_exactly_100_000_chars_is_not_stopped_by_the_field_limit() {
+        let criteria = SearchCriteria {
+            search_pattern: "あ".repeat(100_000),
+            ..Default::default()
+        };
+        let errors = compile_errors(&criteria);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].starts_with("正規表現エラー: "), "{errors:?}");
+    }
+
+    /// 上限の検査は、どの正規表現を作るよりも先に行う。先頭の語や前の欄に
+    /// コンパイルできない語（1,001 文字）があっても、語数のエラーになる。
+    #[test]
+    fn term_limit_is_checked_before_any_regex_is_compiled() {
+        let bad_term = "a".repeat(1_001);
+        let criteria = SearchCriteria {
+            search_pattern: format!("{bad_term};{}", numbered_terms(1_000)),
+            ..Default::default()
+        };
+        let want = "検索パターンの語が多すぎます（上限 1,000 語、入力は 1001 語）";
+        assert_eq!(compile_errors(&criteria), [want]);
+        assert_eq!(main_search_patterns(&criteria).unwrap_err(), want);
+
+        let criteria = SearchCriteria {
+            search_pattern: bad_term,
+            exclude_pattern: numbered_terms(1_001),
+            ..Default::default()
+        };
+        assert_eq!(
+            compile_errors(&criteria),
+            ["除外パターンの語が多すぎます（上限 1,000 語、入力は 1001 語）"]
+        );
+    }
+
+    /// グロブ系の欄の 200 文字の検査も、語ごとのコンパイルより先に行う。
+    #[test]
+    fn filter_length_is_checked_before_terms_are_compiled() {
+        let criteria = SearchCriteria {
+            search_pattern: "x".to_string(),
+            file_not_contains: "a".repeat(1_001),
+            ..Default::default()
+        };
+        assert_eq!(
+            compile_errors(&criteria),
+            ["フィルタパターンが長すぎます（最大 200 文字）"]
+        );
+    }
+
+    /// 長すぎるときは、フォルダ除外のグロブのコンパイルもフォルダの列挙も行わない
+    /// （無効なパターンの通知と対象外の通知が出ないことで分かる）。
+    #[test]
+    fn filter_length_is_checked_before_globs_and_enumeration() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.zip"), "x").unwrap();
+        let mut criteria = text_criteria(dir.path());
+        criteria.exclude_folder_pattern = format!("[unclosed;{}", "a".repeat(200));
+        let (files, msgs) = run_enumerate(&criteria);
+        assert!(files.is_none());
+        assert_eq!(
+            msgs.errors,
+            ["フィルタパターンが長すぎます（最大 200 文字）"]
+        );
+        assert!(msgs.not_target.is_empty(), "{:?}", msgs.not_target);
     }
 
     /// フォルダ除外: 検索ルート自体（深さ 0）は、名前がパターンに合っても除外しない。

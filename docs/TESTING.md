@@ -525,7 +525,7 @@ curl -fsSL -o "$DEST/libreoffice/sc_TableEmptyHeaders.xlsx" "$LO_BASE/sc/qa/unit
 
 - **パーサーの新機能**: `docx_parser.rs` / `pptx_parser.rs` に XML 単体テストを追加してから実装する（TDD）
 - **新しい検索オプション**: `search_conditions.rs` にテストケースを追加する
-- **セキュリティ制約（S-1〜S-17、一覧は `docs/SECURITY.md`）の対応テスト:**
+- **セキュリティ制約（S-1〜S-19、一覧は `docs/SECURITY.md`）の対応テスト:**
 
   | 制約 | 専用テスト |
   |---|---|
