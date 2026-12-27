@@ -1,0 +1,8 @@
+# テキストは LF でコミットする。手元の改行コードは eol で指定せず、
+# 各自の git 設定（無ければ OS の既定）に従う。
+* text=auto
+
+# 改行を変換すると壊れるファイル
+*.ttf binary
+*.png binary
+*.xls binary

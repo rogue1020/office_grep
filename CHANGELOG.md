@@ -2,6 +2,12 @@
 
 ---
 
+## 2026-12-28 `.gitattributes` を追加し、改行コードの扱いをリポジトリで決めた
+
+**変更:** テキストファイルは、各自の git 設定に関係なく LF でコミットされるようにした（`* text=auto`）。手元の改行コードは指定せず、各自の `core.autocrlf` と `core.eol` に従う。Windows で `core.autocrlf=false` かつ `core.eol` が未設定の場合だけは、チェックアウトしたファイルが LF ではなく CRLF になる。`*.ttf`・`*.png`・`*.xls` は `binary` とし、改行を変換しない。コミット済みのファイルはもともと LF なので、内容は変わらない。
+
+---
+
 ## 2026-12-28 semver 互換の依存更新をまとめて取り込んだ
 
 **変更:** `cargo update` を実行した。直接依存は chrono 0.4.45 → 0.4.46 と zip 9.9.0 → 9.10.0 で、残りは間接依存の更新。変わったのは `Cargo.lock` だけ。間接依存の `walkdir`・`same-file`・`winapi-util`・`combine`・`android-properties` が依存ツリーから外れ、`windows-link` 0.100.0 が加わった。
