@@ -815,9 +815,7 @@ fn in_body(ext: &str, block: &str) -> String {
 #[test]
 fn paragraph_style_strikes_paragraphs_and_headings() {
     for ext in FORMATS {
-        // ods のハンドラーはセルの中の見出しを読まないので、ods は段落だけ
-        let tags: &[&str] = if ext == "ods" { &["p"] } else { &["p", "h"] };
-        for &tag in tags {
+        for tag in ["p", "h"] {
             let body = in_body(ext, &struck_block(tag, "PDel", "KEYgone"));
             for (label, doc) in [
                 ("automatic-styles", ods_doc(body.clone())),

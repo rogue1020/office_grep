@@ -34,10 +34,11 @@ pub fn search_ods_file_with_warnings(
 }
 
 // 状態遷移:
-// <table>              → table_depth++, 最外のとき sheet_name/table_row/hidden_col_ranges/col_counter を初期化
+// <table>              → table_depth++, 最外のとき sheet_name/table_row/hidden_cols/col_counter を初期化
 //                        table:style-name のスタイルが非表示なら sheet_hidden を設定
-//   <table-column>     → 列の非表示範囲を hidden_col_ranges に、既定のセルのスタイルが
-//                        取り消し線の範囲を struck_col_ranges に記録（最外の表の列だけ）
+//                        図形の中の表のときは、シートの行の状態を outer_rows に退避して行を数え直す
+//   <table-column>     → 列の非表示範囲を hidden_cols に、既定のセルのスタイルが
+//                        取り消し線の範囲を struck_cols に記録（最外の表の列だけ）
 //   <table-row>        → table_row++, number-rows-repeated を row_repeated に記録,
 //                        table_col=0, visibility 属性で row_hidden を設定,
 //                        既定のセルのスタイルから row_strike を設定
@@ -45,20 +46,63 @@ pub fn search_ods_file_with_warnings(
 //                      → table_col++, cell_col_repeated を記録, cell_depth++
 //                        セル・行・列の順で決めた取り消し線を strike.enter_cell に渡す
 //                        （セルの中の表と図形の中の表のセルは、そのセル自身のスタイルだけ）
-//                        非表示条件 (sheet/row/col) を cell_hidden に反映
+//                        非表示条件 (sheet/row/col) を cell_hidden に反映（col は最外の表だけ）
 //     <annotation>     → annotation_depth++, inner の位置情報（col/row/sheet）を記憶
-//     <p>（annotation 内）
+//     <p>・<h>（annotation 内）
 //                      → inner_p_depth==0 のとき inner_buf.clear() してから inner_p_depth++
-//     <p>（セル内）    → outer_p_depth==0 のとき outer_buf.clear() してから outer_p_depth++
+//     <p>・<h>（セル内）→ outer_p_depth==0 のとき outer_buf.clear() してから outer_p_depth++
 //     （どの要素の開始と終了も、先に styles と strike に渡す。取り消し線は strike が持つ）
 //     text             → annotation 内なら inner_buf、セル内なら outer_buf に蓄積
-//     </p>（annotation 内）
+//     </p>・</h>（annotation 内）
 //                      → inner_p_depth--, 0 のとき push_if_match（Comment）
-//     </p>（セル内）   → outer_p_depth--, 0 のとき push_if_match（Cell）
+//     </p>・</h>（セル内）→ outer_p_depth--, 0 のとき push_if_match（Cell）
 //   </table-cell>      → cell_depth--, number-columns-repeated 分 table_col を進める
 //   </table-row>       → number-rows-repeated 分 table_row を進める, row_strike を None に戻す
 //   </annotation>      → annotation_depth--
-// </table>             → table_depth--
+// </table>             → table_depth--, 図形の中の表なら outer_rows からシートの行の状態を戻す
+
+/// 列の範囲 (min, max)（1 始まり）。隣り合う範囲はまとめ、min の昇順で持つ。
+/// 列とセルを大量に持つファイルで、列数とセル数の積に比例する時間をかけないように二分探索で引く
+#[derive(Default)]
+struct ColumnRanges(Vec<(usize, usize)>);
+
+impl ColumnRanges {
+    /// 範囲を足す。`min` は、足し済みの範囲より後ろにある
+    fn push(&mut self, min: usize, max: usize) {
+        match self.0.last_mut() {
+            Some(last) if last.1.saturating_add(1) >= min => last.1 = max,
+            _ => self.0.push((min, max)),
+        }
+    }
+
+    fn contains(&self, col: usize) -> bool {
+        let after = self.0.partition_point(|&(min, _)| min <= col);
+        after > 0 && col <= self.0[after - 1].1
+    }
+}
+
+/// 読んでいる行の状態
+struct RowState {
+    table_row: usize,
+    table_col: usize,
+    row_repeated: usize,
+    row_hidden: bool,
+    /// 行の既定の取り消し線。行に名前がなければ `None`。取り消し線を除くときだけ使う
+    row_strike: Option<bool>,
+}
+
+impl Default for RowState {
+    fn default() -> Self {
+        Self {
+            table_row: 0,
+            table_col: 0,
+            row_repeated: 1,
+            row_hidden: false,
+            row_strike: None,
+        }
+    }
+}
+
 struct OdsXmlHandler<'a> {
     criteria: &'a SearchCriteria,
     pattern: &'a Regex,
@@ -66,25 +110,21 @@ struct OdsXmlHandler<'a> {
 
     sheet_name: String,
     table_depth: u32,
-    table_row: usize,
-    table_col: usize,
-    row_repeated: usize,
+    row: RowState,
+    /// 図形の中の表を読む間、外側の表の行の状態を退避する
+    outer_rows: Vec<RowState>,
     cell_col_repeated: usize,
     cell_depth: u32,
     annotation_depth: u32,
 
     // 非表示フィルタリング
     sheet_hidden: bool,
-    row_hidden: bool,
     cell_hidden: bool,
-    hidden_col_ranges: Vec<(usize, usize)>, // (min, max) 1-indexed
+    hidden_cols: ColumnRanges,
     col_counter: usize,
 
-    // セルにスタイル名がないときの既定の取り消し線。取り消し線を除くときだけ使う
-    /// 行の既定。行に名前がなければ `None`
-    row_strike: Option<bool>,
-    /// 列の既定が線ありの範囲 (min, max)。隣り合う範囲はまとめ、min の昇順で持つ
-    struck_col_ranges: Vec<(usize, usize)>,
+    /// セルのスタイルの既定が線ありの列。取り消し線を除くときだけ使う
+    struck_cols: ColumnRanges,
 
     outer_p_depth: u32,
     outer_buf: String,
@@ -112,19 +152,16 @@ impl<'a> OdsXmlHandler<'a> {
             ),
             sheet_name: String::new(),
             table_depth: 0,
-            table_row: 0,
-            table_col: 0,
-            row_repeated: 1,
+            row: RowState::default(),
+            outer_rows: Vec::new(),
             cell_col_repeated: 1,
             cell_depth: 0,
             annotation_depth: 0,
             sheet_hidden: false,
-            row_hidden: false,
             cell_hidden: false,
-            hidden_col_ranges: Vec::new(),
+            hidden_cols: ColumnRanges::default(),
             col_counter: 0,
-            row_strike: None,
-            struck_col_ranges: Vec::new(),
+            struck_cols: ColumnRanges::default(),
             outer_p_depth: 0,
             outer_buf: String::new(),
             inner_p_depth: 0,
@@ -139,22 +176,6 @@ impl<'a> OdsXmlHandler<'a> {
 }
 
 impl OdsXmlHandler<'_> {
-    /// 列の既定が線ありの範囲を足す。直前の範囲と隣り合うときはまとめる
-    fn push_struck_cols(&mut self, min: usize, max: usize) {
-        match self.struck_col_ranges.last_mut() {
-            Some(last) if last.1.saturating_add(1) >= min => last.1 = max,
-            _ => self.struck_col_ranges.push((min, max)),
-        }
-    }
-
-    /// 列の既定が線ありか
-    fn column_struck(&self, col: usize) -> bool {
-        let after = self
-            .struck_col_ranges
-            .partition_point(|&(min, _)| min <= col);
-        after > 0 && col <= self.struck_col_ranges[after - 1].1
-    }
-
     /// 一番外側のセルの値。セル、行の既定、列の既定の順に、最初に名前があるもので決める。
     /// シートの図形の中の表のセルは、そのセル自身のスタイルだけを見る
     fn outer_cell_struck(&self, e: &BytesStart<'_>) -> bool {
@@ -162,8 +183,8 @@ impl OdsXmlHandler<'_> {
         if self.table_depth > 1 {
             return own.unwrap_or(false);
         }
-        own.or(self.row_strike)
-            .unwrap_or_else(|| self.column_struck(self.table_col))
+        own.or(self.row.row_strike)
+            .unwrap_or_else(|| self.struck_cols.contains(self.row.table_col))
     }
 }
 
@@ -183,22 +204,24 @@ impl XmlParseHandler for OdsXmlHandler<'_> {
             "table" => {
                 if self.table_depth == 0 {
                     self.sheet_name = String::new();
-                    self.table_row = 0;
-                    self.hidden_col_ranges.clear();
+                    self.row = RowState::default();
+                    self.hidden_cols = ColumnRanges::default();
                     self.col_counter = 0;
-                    self.struck_col_ranges.clear();
+                    self.struck_cols = ColumnRanges::default();
                     self.sheet_hidden = self.styles.table_hidden(e);
                     for attr in e.attributes().flatten() {
                         if attr.key.local_name().as_ref() == "name" {
                             self.sheet_name = attr_str(&attr.value);
                         }
                     }
+                } else if self.cell_depth == 0 {
+                    self.outer_rows.push(std::mem::take(&mut self.row));
                 }
                 self.table_depth += 1;
             }
             // --- 列の非表示と既定のスタイルの記録（ヘッダー行より前に出現）---
             // シートの図形（`table:shapes`）の中の表の列は、シートの列ではないので数えない
-            "table-column" if self.table_depth == 1 && self.table_row == 0 => {
+            "table-column" if self.table_depth == 1 && self.row.table_row == 0 => {
                 let mut repeated = 1usize;
                 let mut hidden = false;
                 for attr in e.attributes().flatten() {
@@ -214,15 +237,15 @@ impl XmlParseHandler for OdsXmlHandler<'_> {
                     }
                 }
                 if hidden {
-                    self.hidden_col_ranges.push((
+                    self.hidden_cols.push(
                         self.col_counter.saturating_add(1),
                         self.col_counter.saturating_add(repeated),
-                    ));
+                    );
                 }
                 if self.criteria.skip_strikethrough
                     && self.styles.cell_strike(e, "default-cell-style-name") == Some(true)
                 {
-                    self.push_struck_cols(
+                    self.struck_cols.push(
                         self.col_counter.saturating_add(1),
                         self.col_counter.saturating_add(repeated),
                     );
@@ -232,19 +255,19 @@ impl XmlParseHandler for OdsXmlHandler<'_> {
             // --- 行境界: 非表示属性を row_hidden に反映 ---
             // セルの中の表の行とセルは数えない（中の文字は外側のセルのものとする）
             "table-row" if self.table_depth > 0 && self.cell_depth == 0 => {
-                self.table_row = self.table_row.saturating_add(1);
-                self.table_col = 0;
-                self.row_repeated = 1;
-                self.row_hidden = false;
+                self.row.table_row = self.row.table_row.saturating_add(1);
+                self.row.table_col = 0;
+                self.row.row_repeated = 1;
+                self.row.row_hidden = false;
                 if self.criteria.skip_strikethrough {
-                    self.row_strike = self.styles.cell_strike(e, "default-cell-style-name");
+                    self.row.row_strike = self.styles.cell_strike(e, "default-cell-style-name");
                 }
                 for attr in e.attributes().flatten() {
                     match attr.key.local_name().as_ref() {
-                        "number-rows-repeated" => self.row_repeated = repeat_count(&attr.value),
+                        "number-rows-repeated" => self.row.row_repeated = repeat_count(&attr.value),
                         "visibility" => {
                             let v = attr_str(&attr.value);
-                            self.row_hidden = v == "collapse" || v == "filter";
+                            self.row.row_hidden = v == "collapse" || v == "filter";
                         }
                         _ => {}
                     }
@@ -260,7 +283,7 @@ impl XmlParseHandler for OdsXmlHandler<'_> {
                 }
             }
             "table-cell" | "covered-table-cell" if self.table_depth > 0 => {
-                self.table_col = self.table_col.saturating_add(1);
+                self.row.table_col = self.row.table_col.saturating_add(1);
                 self.cell_col_repeated = e
                     .attributes()
                     .flatten()
@@ -273,21 +296,19 @@ impl XmlParseHandler for OdsXmlHandler<'_> {
                 }
                 self.cell_hidden = self.criteria.exclude_hidden
                     && (self.sheet_hidden
-                        || self.row_hidden
-                        || self
-                            .hidden_col_ranges
-                            .iter()
-                            .any(|&(min, max)| self.table_col >= min && self.table_col <= max));
+                        || self.row.row_hidden
+                        || (self.table_depth == 1
+                            && self.hidden_cols.contains(self.row.table_col)));
             }
             // --- コメント境界: inner の位置情報を確定 ---
             "annotation" if self.cell_depth > 0 => {
                 self.annotation_depth += 1;
-                self.inner_col = self.table_col;
-                self.inner_row = self.table_row;
+                self.inner_col = self.row.table_col;
+                self.inner_row = self.row.table_row;
                 self.inner_sheet = self.sheet_name.clone();
             }
             // --- 段落開始: annotation 内は inner、セル内は outer ---
-            "p" => {
+            "p" | "h" => {
                 if self.annotation_depth > 0 {
                     if self.inner_p_depth == 0 {
                         self.inner_buf.clear();
@@ -348,22 +369,28 @@ impl XmlParseHandler for OdsXmlHandler<'_> {
         match e.local_name().as_ref() {
             "table" if self.table_depth > 0 => {
                 self.table_depth -= 1;
+                if self.table_depth > 0 && self.cell_depth == 0 {
+                    self.row = self.outer_rows.pop().unwrap_or_default();
+                }
             }
             "table-cell" | "covered-table-cell" if self.cell_depth > 0 => {
                 self.cell_depth -= 1;
                 if self.cell_depth == 0 {
-                    self.table_col = self.table_col.saturating_add(self.cell_col_repeated - 1);
+                    self.row.table_col = self
+                        .row
+                        .table_col
+                        .saturating_add(self.cell_col_repeated - 1);
                     self.cell_col_repeated = 1;
                 }
             }
             // 繰り返し行のヒットは最初の行の番号で出し、行を抜けるときに残りを進める
             "table-row" if self.table_depth > 0 && self.cell_depth == 0 => {
-                self.table_row = self.table_row.saturating_add(self.row_repeated - 1);
-                self.row_repeated = 1;
-                self.row_strike = None;
+                self.row.table_row = self.row.table_row.saturating_add(self.row.row_repeated - 1);
+                self.row.row_repeated = 1;
+                self.row.row_strike = None;
             }
             "annotation" if self.annotation_depth > 0 => self.annotation_depth -= 1,
-            "p" => {
+            "p" | "h" => {
                 if self.annotation_depth > 0 && self.inner_p_depth > 0 {
                     self.inner_p_depth -= 1;
                     if self.inner_p_depth == 0 && !self.cell_hidden {
@@ -381,7 +408,8 @@ impl XmlParseHandler for OdsXmlHandler<'_> {
                 } else if self.outer_p_depth > 0 {
                     self.outer_p_depth -= 1;
                     if self.outer_p_depth == 0 && !self.cell_hidden {
-                        let loc = format!("{}{}", col_to_label(self.table_col), self.table_row);
+                        let loc =
+                            format!("{}{}", col_to_label(self.row.table_col), self.row.table_row);
                         push_if_match(
                             &mut self.results,
                             &self.outer_buf,
@@ -677,16 +705,136 @@ mod tests {
         );
     }
 
-    /// 既定が線ありの列を大量に並べても、溜める範囲は増えない
+    /// 見出しも段落と同じく、セルとコメントの文字として読む
     #[test]
-    fn ods_adjacent_struck_columns_are_kept_as_one_range() {
-        let criteria = make_criteria();
-        let pattern = Regex::new("x").unwrap();
-        let common = StyleMap::default();
-        let mut handler = OdsXmlHandler::new(&criteria, &pattern, &common);
+    fn ods_headings_in_cell_and_comment_are_searched() {
+        let body = r#"<table:table table:name="S"><table:table-row><table:table-cell><office:annotation><text:h>KEYnote</text:h></office:annotation><text:h>KEYhead<text:s/>x</text:h><text:p>KEYp</text:p></table:table-cell></table:table-row></table:table>"#;
+        assert_eq!(
+            cells(body, &make_criteria()),
+            found(&[
+                ("S", "A1", "KEYnote"),
+                ("S", "A1", "KEYhead x"),
+                ("S", "A1", "KEYp")
+            ])
+        );
+    }
+
+    /// シートの図形の中の表に行があっても、シートの行の番号と列の定義は変わらない
+    #[test]
+    fn ods_rows_of_table_in_shape_do_not_shift_the_sheet() {
+        let shape = |inner: &str| {
+            format!(
+                "<table:shapes><draw:frame><table:table>{inner}</table:table></draw:frame></table:shapes>"
+            )
+        };
+        let hidden_row = |key: &str| {
+            format!(
+                r#"<table:table-row table:visibility="collapse">{}</table:table-row>"#,
+                cell(key)
+            )
+        };
+        let row = |cells: &str| format!("<table:table-row>{cells}</table:table-row>");
+        let hidden_first = r#"<table:table-column table:visibility="collapse"/>"#;
+        let inner = format!(
+            r#"<table:table-row table:number-rows-repeated="3">{}</table:table-row>{}"#,
+            cell("KEYshape"),
+            hidden_row("KEYhiddenrow")
+        );
+        let body = format!(
+            r#"<table:table table:name="S">{}{hidden_first}{}{}</table:table>"#,
+            shape(&inner),
+            row(&(cell("KEYa") + &cell("KEYb"))),
+            row(&(cell("KEYc") + &cell("KEYd"))),
+        );
+        let exclude = SearchCriteria {
+            exclude_hidden: true,
+            ..make_criteria()
+        };
+        assert_eq!(
+            cells(&body, &exclude),
+            found(&[
+                ("S", "A1", "KEYshape"),
+                ("S", "B1", "KEYb"),
+                ("S", "B2", "KEYd")
+            ])
+        );
+        assert_eq!(
+            cells(&body, &make_criteria()),
+            found(&[
+                ("S", "A1", "KEYshape"),
+                ("S", "A4", "KEYhiddenrow"),
+                ("S", "A1", "KEYa"),
+                ("S", "B1", "KEYb"),
+                ("S", "A2", "KEYc"),
+                ("S", "B2", "KEYd")
+            ])
+        );
+        // 図形の中の表に、さらに図形の中の表がある。内側を読んだ後は、それぞれの行の続きから数える
+        let nested = shape(&(shape(&row(&cell("KEYinner"))) + &row(&cell("KEYouter"))));
+        let body = format!(
+            r#"<table:table table:name="S">{nested}{}</table:table>"#,
+            row(&cell("KEYsheet"))
+        );
+        assert_eq!(
+            cells(&body, &make_criteria()),
+            found(&[
+                ("S", "A1", "KEYinner"),
+                ("S", "A1", "KEYouter"),
+                ("S", "A1", "KEYsheet")
+            ])
+        );
+        // シートの列の定義が図形より前にあっても、図形の中の表のセルには使わない
+        let body = format!(
+            r#"<table:table table:name="S">{hidden_first}{}</table:table>"#,
+            shape(&row(&cell("KEYshape")))
+        );
+        assert_eq!(cells(&body, &exclude), found(&[("S", "A1", "KEYshape")]));
+    }
+
+    /// セルの中の表の行は、外側の繰り返し行の番号を進めない
+    #[test]
+    fn ods_rows_of_subtable_do_not_advance_the_outer_row() {
+        let subtable = format!(
+            "<table:table-cell><table:table><table:table-row>{}</table:table-row></table:table></table:table-cell>",
+            cell("KEYsub")
+        );
+        let body = format!(
+            r#"<table:table table:name="S"><table:table-row table:number-rows-repeated="3">{subtable}{}</table:table-row><table:table-row>{}</table:table-row></table:table>"#,
+            cell("KEYb"),
+            cell("KEYc")
+        );
+        assert_eq!(
+            cells(&body, &make_criteria()),
+            found(&[
+                ("S", "A1", "KEYsub"),
+                ("S", "B1", "KEYb"),
+                ("S", "A4", "KEYc")
+            ])
+        );
+    }
+
+    /// セルの外のコメント（図形に付いたもの）の後ろのセルも読む
+    #[test]
+    fn ods_annotation_outside_cells_does_not_break_following_cells() {
+        let body = format!(
+            r#"<table:table table:name="S"><table:shapes><office:annotation><text:p>KEYnote</text:p></office:annotation></table:shapes><table:table-row>{}</table:table-row></table:table>"#,
+            cell("KEYa")
+        );
+        assert_eq!(
+            cells(&body, &make_criteria()),
+            found(&[("S", "A1", "KEYa")])
+        );
+    }
+
+    /// 隣り合う列を大量に並べても、溜める範囲は増えない
+    #[test]
+    fn ods_adjacent_columns_are_kept_as_one_range() {
+        let mut ranges = ColumnRanges::default();
         for (min, max) in [(1, 1), (2, 4), (5, 5), (7, 8)] {
-            handler.push_struck_cols(min, max);
+            ranges.push(min, max);
         }
-        assert_eq!(handler.struck_col_ranges, [(1, 5), (7, 8)]);
+        assert_eq!(ranges.0, [(1, 5), (7, 8)]);
+        let inside: Vec<usize> = (0..10).filter(|&col| ranges.contains(col)).collect();
+        assert_eq!(inside, [1, 2, 3, 4, 5, 7, 8]);
     }
 }
