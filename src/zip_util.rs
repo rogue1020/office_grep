@@ -54,6 +54,8 @@ struct Remaining {
 #[doc(hidden)]
 pub struct Archive {
     zip: zip::ZipArchive<std::fs::File>,
+    /// 復号した名前 → 項目の番号。復号すると変わる名前（CP437）の項目だけを持つ
+    decoded_names: std::collections::HashMap<String, usize>,
     remaining: Remaining,
 }
 
@@ -64,8 +66,18 @@ impl Archive {
 
     /// 展開後のサイズの合計の上限は、テストで小さい値を渡せるように引数で受ける。
     pub(crate) fn with_total_limit(zip: zip::ZipArchive<std::fs::File>, total_limit: u64) -> Self {
+        let decoded_names = zip
+            .file_names()
+            .zip(zip.file_names_raw())
+            .enumerate()
+            .filter_map(|(index, (name, raw))| {
+                let name = name.ok().filter(|name| name.as_bytes() != raw)?;
+                Some((name.into_owned(), index))
+            })
+            .collect();
         Self {
             zip,
+            decoded_names,
             remaining: Remaining {
                 expanded: total_limit,
                 compressed: MAX_TOTAL_BYTES,
@@ -76,6 +88,14 @@ impl Archive {
     /// [`zip_names`] と同じ
     pub(crate) fn names(&self) -> Vec<String> {
         zip_names(&self.zip)
+    }
+
+    /// 名前の項目の番号。`zip` クレートの `by_name` と同じ項目を返すが、`by_name` は
+    /// 見つからない名前と CP437 の名前のたびに全項目を調べるので使わない
+    fn index_of(&self, name: &str) -> Option<usize> {
+        self.zip
+            .index_for_name_raw(name.as_bytes())
+            .or_else(|| self.decoded_names.get(name).copied())
     }
 }
 
@@ -284,7 +304,10 @@ pub(crate) fn require<T>(part: &str, r: Result<T, Truncated<T>>) -> Result<T, St
 /// 防御を各パーサーが自前で持つことになり、実読み取り量の制限を落とす事故が
 /// 起きる（実際に `xlsx.rs` で `take()` が落ちていた。2026-09-09 に解消）。
 pub fn read_zip_entry_result(zf: &mut Archive, name: &str) -> Result<Option<String>, String> {
-    read_entry(&mut zf.zip, name, MAX_ENTRY_BYTES, &mut zf.remaining)
+    match zf.index_of(name) {
+        Some(index) => read_index(&mut zf.zip, index, name, MAX_ENTRY_BYTES, &mut zf.remaining),
+        None => Ok(None),
+    }
 }
 
 /// [`read_zip_entry_result`] の、上限を注入できる版。
@@ -305,20 +328,34 @@ pub fn read_zip_entry_result_with_limit(
     read_entry(zf, name, limit, &mut unlimited)
 }
 
-/// `limit` は 1 パートの上限（S-2）、`remaining` はファイル全体で読める残り（S-23）。
+/// 名前で探して [`read_index`] で読む。見つからない名前のたびに全項目を調べるので、
+/// 本番のコードは [`Archive`] を通す。
 fn read_entry(
     zf: &mut zip::ZipArchive<std::fs::File>,
     name: &str,
     limit: u64,
     remaining: &mut Remaining,
 ) -> Result<Option<String>, String> {
-    // 不在だけを Ok(None) にする。ローカルヘッダーの破損などを不在と混同すると、
-    // そのパートが通知なしで読み飛ばされる
-    let entry = match zf.by_name(name) {
-        Ok(e) => e,
-        Err(zip::result::ZipError::FileNotFound) => return Ok(None),
-        Err(e) => return Err(format!("{} の読み取りに失敗: {}", name, e)),
-    };
+    match zf.index_for_name(name) {
+        Some(index) => read_index(zf, index, name, limit, remaining),
+        None => Ok(None),
+    }
+}
+
+/// `limit` は 1 パートの上限（S-2）、`remaining` はファイル全体で読める残り（S-23）。
+/// `name` は理由の文にだけ使う。
+fn read_index(
+    zf: &mut zip::ZipArchive<std::fs::File>,
+    index: usize,
+    name: &str,
+    limit: u64,
+    remaining: &mut Remaining,
+) -> Result<Option<String>, String> {
+    // 項目はあるので、ローカルヘッダーの破損などはエラーにする。不在（`Ok(None)`）と
+    // 混同すると、そのパートが通知なしで読み飛ばされる
+    let entry = zf
+        .by_index(index)
+        .map_err(|e| format!("{} の読み取りに失敗: {}", name, e))?;
     // `Read::take` は self を消費するため、宣言値は先に控えておく
     let declared = entry.size();
     // S-2: ZIP bomb 対策 — ヘッダーが宣言する展開後サイズで足切りする
@@ -1870,6 +1907,64 @@ mod total_limit_tests {
         let dir = tempfile::tempdir().unwrap();
         let zf = Archive::new(single(dir.path(), b"1234", zip::CompressionMethod::Stored));
         assert_eq!(zf.remaining, remaining(512 << 20, 512 << 20));
+    }
+
+    /// 名前の中の `#` を、ZIP を書いた後で 0x82（CP437 の `é`）に置き換えた ZIP。
+    /// UTF-8 として読めなくなるので、`zip` クレートは名前を CP437 として復号する
+    fn open_with_cp437_names(dir: &std::path::Path, parts: &[(&str, &str)]) -> Archive {
+        let path = dir.join("cp437.zip");
+        write_zip(&path, parts);
+        let mut bytes = std::fs::read(&path).unwrap();
+        for (name, _) in parts.iter().filter(|(name, _)| name.contains('#')) {
+            let mut replaced = 0;
+            for at in 0..bytes.len() - name.len() {
+                if bytes[at..].starts_with(name.as_bytes()) {
+                    bytes[at + name.find('#').unwrap()] = 0x82;
+                    replaced += 1;
+                }
+            }
+            assert_eq!(replaced, 2, "ローカルヘッダーと目次の 2 か所");
+        }
+        std::fs::write(&path, bytes).unwrap();
+        Archive::new(zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap())
+    }
+
+    #[test]
+    fn a_part_is_found_by_its_decoded_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut zf = open_with_cp437_names(dir.path(), &[("a", "1"), ("x1#", "2"), ("#b", "3")]);
+        assert_eq!(zf.names(), ["a", "x1é", "éb"]);
+        assert_eq!(read_zip_entry_result(&mut zf, "a"), ok("1"));
+        assert_eq!(read_zip_entry_result(&mut zf, "x1é"), ok("2"));
+        assert_eq!(read_zip_entry_result(&mut zf, "éb"), ok("3"));
+        assert_eq!(read_zip_entry_result(&mut zf, "x1#"), Ok(None));
+    }
+
+    #[test]
+    fn a_raw_name_takes_precedence_over_a_decoded_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut zf = open_with_cp437_names(dir.path(), &[("x1#", "cp437"), ("x1é", "utf8")]);
+        assert_eq!(read_zip_entry_result(&mut zf, "x1é"), ok("utf8"));
+    }
+
+    /// 名前ごとに全項目を調べると、項目の数の 2 乗の時間がかかる
+    /// （6 万項目の pptx で約 35 秒かかった）
+    #[test]
+    fn looking_up_names_does_not_scan_every_entry() {
+        const ENTRIES: usize = 20_000;
+        let dir = tempfile::tempdir().unwrap();
+        let names: Vec<String> = (0..ENTRIES).map(|i| format!("ppt/slides/{i}")).collect();
+        let parts: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "")).collect();
+        let mut zf = open(dir.path(), &parts, 0);
+        let started = std::time::Instant::now();
+        for i in 0..ENTRIES * 3 {
+            assert_eq!(
+                read_zip_entry_result(&mut zf, &format!("none/{i}")),
+                Ok(None)
+            );
+        }
+        let elapsed = started.elapsed();
+        assert!(elapsed.as_secs() < 5, "{elapsed:?}");
     }
 
     #[test]
