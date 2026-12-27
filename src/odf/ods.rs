@@ -36,7 +36,10 @@ pub fn search_ods_file_with_warnings(
 // 状態遷移:
 // <table>              → table_depth++, 最外のとき sheet_name/table_row/hidden_cols/col_counter を初期化
 //                        table:style-name のスタイルが非表示なら sheet_hidden を設定
+//                        最外のとき、シート名を push_if_match（SheetName）
 //                        図形の中の表のときは、シートの行の状態を outer_rows に退避して行を数え直す
+//   <shapes>（セルの外）→ shapes_depth++。中の段落は、図形の中の表のセルも含めて outer_buf で集め、
+//                        場所を「図形」とする（DrawingTextBox。コメントは Comment）
 //   <table-column>     → 列の非表示範囲を hidden_cols に、既定のセルのスタイルが
 //                        取り消し線の範囲を struck_cols に記録（最外の表の列だけ）
 //   <table-row>        → table_row++, number-rows-repeated を row_repeated に記録,
@@ -46,17 +49,19 @@ pub fn search_ods_file_with_warnings(
 //                      → table_col++, cell_col_repeated を記録, cell_depth++
 //                        セル・行・列の順で決めた取り消し線を strike.enter_cell に渡す
 //                        （セルの中の表と図形の中の表のセルは、そのセル自身のスタイルだけ）
+//                        図形の段落の途中で始まったセルなら、段落を shape_paragraph に退避
 //                        非表示条件 (sheet/row/col) を cell_hidden に反映（col は最外の表だけ）
 //     <annotation>     → annotation_depth++, inner の位置情報（col/row/sheet）を記憶
 //     <p>・<h>（annotation 内）
 //                      → inner_p_depth==0 のとき inner_buf.clear() してから inner_p_depth++
-//     <p>・<h>（セル内）→ outer_p_depth==0 のとき outer_buf.clear() してから outer_p_depth++
+//     <p>・<h>（セル内・図形内）→ outer_p_depth==0 のとき outer_buf.clear() してから outer_p_depth++
 //     （どの要素の開始と終了も、先に styles と strike に渡す。取り消し線は strike が持つ）
-//     text             → annotation 内なら inner_buf、セル内なら outer_buf に蓄積
+//     text             → annotation 内なら inner_buf、セル内・図形内なら outer_buf に蓄積
 //     </p>・</h>（annotation 内）
 //                      → inner_p_depth--, 0 のとき push_if_match（Comment）
-//     </p>・</h>（セル内）→ outer_p_depth--, 0 のとき push_if_match（Cell）
-//   </table-cell>      → cell_depth--, number-columns-repeated 分 table_col を進める
+//     </p>・</h>（セル内・図形内）→ outer_p_depth--, 0 のとき push_if_match（Cell か DrawingTextBox）
+//   </table-cell>      → cell_depth--, number-columns-repeated 分 table_col を進める,
+//                        一番外側のセルなら shape_paragraph から図形の段落を戻す
 //   </table-row>       → number-rows-repeated 分 table_row を進める, row_strike を None に戻す
 //   </annotation>      → annotation_depth--
 // </table>             → table_depth--, 図形の中の表なら outer_rows からシートの行の状態を戻す
@@ -115,6 +120,9 @@ struct OdsXmlHandler<'a> {
     outer_rows: Vec<RowState>,
     cell_col_repeated: usize,
     cell_depth: u32,
+    /// シートに直接置いた図形（`table:shapes`）の深さ。図形の中の表が図形を持つと 2 以上になる。
+    /// セルの中の図形は数えない（文字はそのセルのものとする）
+    shapes_depth: u32,
     annotation_depth: u32,
 
     // 非表示フィルタリング
@@ -128,6 +136,8 @@ struct OdsXmlHandler<'a> {
 
     outer_p_depth: u32,
     outer_buf: String,
+    /// 図形の段落の中の表のセルを読む間、その段落の深さと文字を退避する
+    shape_paragraph: Option<(u32, String)>,
 
     inner_p_depth: u32,
     inner_buf: String,
@@ -156,6 +166,7 @@ impl<'a> OdsXmlHandler<'a> {
             outer_rows: Vec::new(),
             cell_col_repeated: 1,
             cell_depth: 0,
+            shapes_depth: 0,
             annotation_depth: 0,
             sheet_hidden: false,
             cell_hidden: false,
@@ -164,6 +175,7 @@ impl<'a> OdsXmlHandler<'a> {
             struck_cols: ColumnRanges::default(),
             outer_p_depth: 0,
             outer_buf: String::new(),
+            shape_paragraph: None,
             inner_p_depth: 0,
             inner_buf: String::new(),
             inner_col: 0,
@@ -186,6 +198,71 @@ impl OdsXmlHandler<'_> {
         own.or(self.row.row_strike)
             .unwrap_or_else(|| self.struck_cols.contains(self.row.table_col))
     }
+
+    /// 終わった段落を結果に加える。`comment` はコメントの段落のとき真。
+    /// シートに直接置いた図形には番地がないので、xlsx の図形と同じ「図形」を場所にする
+    fn push_paragraph(&mut self, comment: bool) {
+        // cell_hidden は直前に読んだセルの値なので、セルの外では使わない
+        let hidden = if self.cell_depth > 0 {
+            self.cell_hidden
+        } else {
+            self.criteria.exclude_hidden && self.sheet_hidden
+        };
+        if hidden {
+            return;
+        }
+        let (buf, sheet, col, row) = if comment {
+            (
+                &self.inner_buf,
+                &self.inner_sheet,
+                self.inner_col,
+                self.inner_row,
+            )
+        } else {
+            (
+                &self.outer_buf,
+                &self.sheet_name,
+                self.row.table_col,
+                self.row.table_row,
+            )
+        };
+        let in_shapes = self.shapes_depth > 0;
+        let item_type = match (comment, in_shapes) {
+            (true, _) => ItemType::Comment,
+            (false, true) => ItemType::DrawingTextBox,
+            (false, false) => ItemType::Cell,
+        };
+        let location = if in_shapes {
+            "図形".to_string()
+        } else {
+            format!("{}{row}", col_to_label(col))
+        };
+        push_if_match(
+            &mut self.results,
+            buf,
+            self.pattern,
+            self.criteria,
+            sheet.clone(),
+            item_type,
+            location,
+        );
+    }
+}
+
+/// LibreOffice が、別のファイルを参照するセルのために書く控えの表か。
+/// 名前は `'ファイルの URL'#シート名` で、画面には出ない。条件は LibreOffice の読み込み処理
+/// （`xmltabi.cxx` の `lcl_isExternalRefCache`）に合わせ、URL の種類は主なものに限る。
+/// `table:table-source` では見分けない（画面に出る、別のファイルに連結したシートも持つため）
+fn is_external_reference_cache(sheet_name: &str) -> bool {
+    let Some(rest) = sheet_name.strip_prefix('\'') else {
+        return false;
+    };
+    ["file:", "http:", "https:", "ftp:", "smb:", "vnd."]
+        .iter()
+        .any(|scheme| rest.starts_with(scheme))
+        && rest
+            .split_once('#')
+            .is_some_and(|(url, sheet)| url.ends_with('\'') && !sheet.is_empty())
 }
 
 /// 繰り返し数の属性を読む。ファイルの値は信用できないので、0 と解釈できない値は 1 とする。
@@ -214,11 +291,25 @@ impl XmlParseHandler for OdsXmlHandler<'_> {
                             self.sheet_name = attr_str(&attr.value);
                         }
                     }
+                    if !(self.criteria.exclude_hidden && self.sheet_hidden)
+                        && !is_external_reference_cache(&self.sheet_name)
+                    {
+                        push_if_match(
+                            &mut self.results,
+                            &self.sheet_name,
+                            self.pattern,
+                            self.criteria,
+                            self.sheet_name.clone(),
+                            ItemType::SheetName,
+                            "(シート名)",
+                        );
+                    }
                 } else if self.cell_depth == 0 {
                     self.outer_rows.push(std::mem::take(&mut self.row));
                 }
                 self.table_depth += 1;
             }
+            "shapes" if self.table_depth > 0 && self.cell_depth == 0 => self.shapes_depth += 1,
             // --- 列の非表示と既定のスタイルの記録（ヘッダー行より前に出現）---
             // シートの図形（`table:shapes`）の中の表の列は、シートの列ではないので数えない
             "table-column" if self.table_depth == 1 && self.row.table_row == 0 => {
@@ -290,6 +381,12 @@ impl XmlParseHandler for OdsXmlHandler<'_> {
                     .find(|a| a.key.local_name().as_ref() == "number-columns-repeated")
                     .map_or(1, |a| repeat_count(&a.value));
                 self.cell_depth += 1;
+                if self.outer_p_depth > 0 {
+                    self.shape_paragraph = Some((
+                        std::mem::take(&mut self.outer_p_depth),
+                        std::mem::take(&mut self.outer_buf),
+                    ));
+                }
                 if self.criteria.skip_strikethrough {
                     let struck = self.outer_cell_struck(e);
                     self.strike.enter_cell(struck);
@@ -301,20 +398,20 @@ impl XmlParseHandler for OdsXmlHandler<'_> {
                             && self.hidden_cols.contains(self.row.table_col)));
             }
             // --- コメント境界: inner の位置情報を確定 ---
-            "annotation" if self.cell_depth > 0 => {
+            "annotation" if self.cell_depth > 0 || self.shapes_depth > 0 => {
                 self.annotation_depth += 1;
                 self.inner_col = self.row.table_col;
                 self.inner_row = self.row.table_row;
                 self.inner_sheet = self.sheet_name.clone();
             }
-            // --- 段落開始: annotation 内は inner、セル内は outer ---
+            // --- 段落開始: annotation 内は inner、セル内と図形内は outer ---
             "p" | "h" => {
                 if self.annotation_depth > 0 {
                     if self.inner_p_depth == 0 {
                         self.inner_buf.clear();
                     }
                     self.inner_p_depth += 1;
-                } else if self.cell_depth > 0 {
+                } else if self.cell_depth > 0 || self.shapes_depth > 0 {
                     if self.outer_p_depth == 0 {
                         self.outer_buf.clear();
                     }
@@ -373,6 +470,7 @@ impl XmlParseHandler for OdsXmlHandler<'_> {
                     self.row = self.outer_rows.pop().unwrap_or_default();
                 }
             }
+            "shapes" if self.shapes_depth > 0 && self.cell_depth == 0 => self.shapes_depth -= 1,
             "table-cell" | "covered-table-cell" if self.cell_depth > 0 => {
                 self.cell_depth -= 1;
                 if self.cell_depth == 0 {
@@ -381,6 +479,10 @@ impl XmlParseHandler for OdsXmlHandler<'_> {
                         .table_col
                         .saturating_add(self.cell_col_repeated - 1);
                     self.cell_col_repeated = 1;
+                    if let Some((depth, buf)) = self.shape_paragraph.take() {
+                        self.outer_p_depth = depth;
+                        self.outer_buf = buf;
+                    }
                 }
             }
             // 繰り返し行のヒットは最初の行の番号で出し、行を抜けるときに残りを進める
@@ -393,32 +495,13 @@ impl XmlParseHandler for OdsXmlHandler<'_> {
             "p" | "h" => {
                 if self.annotation_depth > 0 && self.inner_p_depth > 0 {
                     self.inner_p_depth -= 1;
-                    if self.inner_p_depth == 0 && !self.cell_hidden {
-                        let loc = format!("{}{}", col_to_label(self.inner_col), self.inner_row);
-                        push_if_match(
-                            &mut self.results,
-                            &self.inner_buf,
-                            self.pattern,
-                            self.criteria,
-                            self.inner_sheet.clone(),
-                            ItemType::Comment,
-                            loc,
-                        );
+                    if self.inner_p_depth == 0 {
+                        self.push_paragraph(true);
                     }
                 } else if self.outer_p_depth > 0 {
                     self.outer_p_depth -= 1;
-                    if self.outer_p_depth == 0 && !self.cell_hidden {
-                        let loc =
-                            format!("{}{}", col_to_label(self.row.table_col), self.row.table_row);
-                        push_if_match(
-                            &mut self.results,
-                            &self.outer_buf,
-                            self.pattern,
-                            self.criteria,
-                            self.sheet_name.clone(),
-                            ItemType::Cell,
-                            loc,
-                        );
+                    if self.outer_p_depth == 0 {
+                        self.push_paragraph(false);
                     }
                 }
             }
@@ -701,7 +784,7 @@ mod tests {
         );
         assert_eq!(
             cells(&body, &make_criteria()),
-            found(&[("S", "A1", "KEYa")])
+            found(&[("S", "A1", "KEYa"), ("T", "図形", "KEYshape")])
         );
     }
 
@@ -753,7 +836,7 @@ mod tests {
         assert_eq!(
             cells(&body, &exclude),
             found(&[
-                ("S", "A1", "KEYshape"),
+                ("S", "図形", "KEYshape"),
                 ("S", "B1", "KEYb"),
                 ("S", "B2", "KEYd")
             ])
@@ -761,8 +844,8 @@ mod tests {
         assert_eq!(
             cells(&body, &make_criteria()),
             found(&[
-                ("S", "A1", "KEYshape"),
-                ("S", "A4", "KEYhiddenrow"),
+                ("S", "図形", "KEYshape"),
+                ("S", "図形", "KEYhiddenrow"),
                 ("S", "A1", "KEYa"),
                 ("S", "B1", "KEYb"),
                 ("S", "A2", "KEYc"),
@@ -778,8 +861,8 @@ mod tests {
         assert_eq!(
             cells(&body, &make_criteria()),
             found(&[
-                ("S", "A1", "KEYinner"),
-                ("S", "A1", "KEYouter"),
+                ("S", "図形", "KEYinner"),
+                ("S", "図形", "KEYouter"),
                 ("S", "A1", "KEYsheet")
             ])
         );
@@ -788,7 +871,7 @@ mod tests {
             r#"<table:table table:name="S">{hidden_first}{}</table:table>"#,
             shape(&row(&cell("KEYshape")))
         );
-        assert_eq!(cells(&body, &exclude), found(&[("S", "A1", "KEYshape")]));
+        assert_eq!(cells(&body, &exclude), found(&[("S", "図形", "KEYshape")]));
     }
 
     /// セルの中の表の行は、外側の繰り返し行の番号を進めない
@@ -822,8 +905,174 @@ mod tests {
         );
         assert_eq!(
             cells(&body, &make_criteria()),
-            found(&[("S", "A1", "KEYa")])
+            found(&[("S", "図形", "KEYnote"), ("S", "A1", "KEYa")])
         );
+    }
+
+    /// シートに直接置いた図形の文字を、シート名と「図形」を場所にして返す
+    #[test]
+    fn ods_text_of_sheet_shapes_is_searched() {
+        let sheet = |name: &str, inner: &str| {
+            format!(r#"<table:table table:name="{name}">{inner}</table:table>"#)
+        };
+        let row = |key: &str| format!("<table:table-row>{}</table:table-row>", cell(key));
+        let shapes = "<table:shapes>\
+             <draw:frame draw:name=\"n\"><draw:text-box><text:p>KEYbox</text:p><text:h>KEYhead</text:h></draw:text-box><svg:title>KEYtitle</svg:title></draw:frame>\
+             <draw:custom-shape><text:list><text:list-item><text:p>KEY<text:span>cus</text:span><text:s/>tom</text:p></text:list-item></text:list></draw:custom-shape>\
+             <draw:g><draw:rect><text:p>KEYrect<text:tab/>t</text:p></draw:rect></draw:g>\
+             </table:shapes>";
+        let body = sheet("S1", &(shapes.to_string() + &row("KEYa"))) + &sheet("S2", &row("KEYb"));
+        assert_eq!(
+            cells(&body, &make_criteria()),
+            found(&[
+                ("S1", "図形", "KEYbox"),
+                ("S1", "図形", "KEYhead"),
+                ("S1", "図形", "KEYcus tom"),
+                ("S1", "図形", "KEYrect\tt"),
+                ("S1", "A1", "KEYa"),
+                ("S2", "A1", "KEYb")
+            ])
+        );
+        let pattern = build_pattern("KEY", false, false, false).unwrap();
+        let types: Vec<_> = parse_ods_xml(&body, &make_criteria(), &pattern, &Default::default())
+            .unwrap()
+            .into_iter()
+            .map(|r| r.item_type)
+            .collect();
+        assert_eq!(types[..4], vec![ItemType::DrawingTextBox; 4]);
+        assert_eq!(types[4..], [ItemType::Cell, ItemType::Cell]);
+    }
+
+    /// 図形の除外はシートの非表示だけで決まり、直前に読んだセルの非表示を引きずらない。
+    /// セルに固定した図形の文字は、そのセルのものとする
+    #[test]
+    fn ods_sheet_shapes_follow_only_the_sheet_visibility() {
+        let shape = |key: &str| {
+            format!("<table:shapes><draw:rect><text:p>{key}</text:p></draw:rect></table:shapes>")
+        };
+        let hidden_row = format!(
+            r#"<table:table-row table:visibility="collapse">{}</table:table-row>"#,
+            cell("KEYhidden")
+        );
+        let anchored = "<table:table-row><table:table-cell><draw:rect><text:p>KEYanchored</text:p></draw:rect></table:table-cell></table:table-row>";
+        let body = format!(
+            r#"<table:table table:name="S1">{}{hidden_row}{}{anchored}</table:table>"#,
+            shape("KEYfirst"),
+            shape("KEYlast"),
+        );
+        let exclude = SearchCriteria {
+            exclude_hidden: true,
+            ..make_criteria()
+        };
+        assert_eq!(
+            cells(&body, &exclude),
+            found(&[
+                ("S1", "図形", "KEYfirst"),
+                ("S1", "図形", "KEYlast"),
+                ("S1", "A2", "KEYanchored")
+            ])
+        );
+    }
+
+    /// セルの中の表が持つ図形は、外側のセルのものとする。シートの外の図形と、図形とセルの外の文字は読まない
+    #[test]
+    fn ods_shapes_in_cells_and_text_outside_shapes() {
+        let shapes = |key: &str| {
+            format!("<table:shapes><draw:rect><text:p>{key}</text:p></draw:rect></table:shapes>")
+        };
+        let note = "<office:annotation><text:p>KEYnote</text:p></office:annotation>";
+        let body = format!(
+            r#"{}<table:table table:name="S">{note}<text:p>KEYstray</text:p><table:table-row><table:table-cell><table:table>{}</table:table></table:table-cell>{}</table:table-row></table:table>"#,
+            shapes("KEYbefore"),
+            shapes("KEYsub"),
+            cell("KEYb"),
+        );
+        assert_eq!(
+            cells(&body, &make_criteria()),
+            found(&[("S", "A1", "KEYsub"), ("S", "B1", "KEYb")])
+        );
+    }
+
+    /// 図形の段落の中に表があっても、セルごとに分け、非表示の行を除外する。段落の残りの文字も失わない
+    #[test]
+    fn ods_table_in_shape_paragraph_is_split_into_cells() {
+        let body = format!(
+            r#"<table:table table:name="S"><table:shapes><draw:frame><draw:text-box><text:p>KEY前<draw:frame><table:table><table:table-row>{}{}</table:table-row><table:table-row table:visibility="collapse">{}</table:table-row></table:table></draw:frame>後</text:p></draw:text-box></draw:frame></table:shapes></table:table>"#,
+            cell("KEY1"),
+            cell("KEY2"),
+            cell("KEYhidden")
+        );
+        let exclude = SearchCriteria {
+            exclude_hidden: true,
+            ..make_criteria()
+        };
+        let all = found(&[
+            ("S", "図形", "KEY1"),
+            ("S", "図形", "KEY2"),
+            ("S", "図形", "KEYhidden"),
+            ("S", "図形", "KEY前後"),
+        ]);
+        assert_eq!(cells(&body, &make_criteria()), all);
+        let mut visible = all;
+        visible.remove(2);
+        assert_eq!(cells(&body, &exclude), visible);
+    }
+
+    /// 図形の文字に付いたコメントの作成者と日付は、図形の文字に混ぜない
+    #[test]
+    fn ods_comment_in_shape_text_is_separated() {
+        let body = r#"<table:table table:name="S"><table:shapes><draw:rect><text:p>KEY前<office:annotation><dc:creator>KEYwho</dc:creator><text:p>KEYnote</text:p></office:annotation>後</text:p></draw:rect></table:shapes></table:table>"#;
+        assert_eq!(
+            cells(body, &make_criteria()),
+            found(&[("S", "図形", "KEYnote"), ("S", "図形", "KEY前後")])
+        );
+    }
+
+    /// シート名も検索する。名前のないシートと、図形やセルの中の表の名前は対象にしない
+    #[test]
+    fn ods_sheet_names_are_searched() {
+        let inner = r#"<table:table table:name="KEYinner"/>"#;
+        let body = format!(
+            r#"<table:table table:name="KEY&amp;1"><table:shapes><draw:frame>{inner}</draw:frame></table:shapes><table:table-row><table:table-cell>{inner}</table:table-cell></table:table-row></table:table><table:table/><table:table table:name="other"/>"#
+        );
+        let pattern = build_pattern("KEY", false, false, false).unwrap();
+        let results =
+            parse_ods_xml(&body, &make_criteria(), &pattern, &Default::default()).unwrap();
+        assert_eq!(results.len(), 1, "{results:?}");
+        assert_eq!(results[0].item_type, ItemType::SheetName);
+        assert_eq!(results[0].sheet_or_section, "KEY&1");
+        assert_eq!(results[0].location, "(シート名)");
+        assert_eq!(results[0].full_value, "KEY&1");
+    }
+
+    /// LibreOffice が外部参照の控えとして書く、画面に出ない表の名前は対象にしない
+    #[test]
+    fn ods_names_of_external_reference_caches_are_not_searched() {
+        let names = |name: &str| {
+            let body = format!(r#"<table:table table:name="{name}"/>"#);
+            let pattern = build_pattern("KEY", false, false, false).unwrap();
+            parse_ods_xml(&body, &make_criteria(), &pattern, &Default::default())
+                .unwrap()
+                .len()
+        };
+        for cache in [
+            "'file:///C:/KEY/b.ods'#KEY1",
+            "'file:///C:/KEY's.ods'#KEY 1#2",
+            "'https://example.com/KEY.ods'#1",
+        ] {
+            assert_eq!(names(cache), 0, "{cache}");
+        }
+        // LibreOffice が普通のシートとして読む名前
+        for sheet in [
+            "'KEY'#1",
+            "file:///KEY'#1",
+            "'file:///KEY#1",
+            "'file:///KEY#1'#2",
+            "'file:///KEY'#",
+            "'file:///KEY'",
+        ] {
+            assert_eq!(names(sheet), 1, "{sheet}");
+        }
     }
 
     /// 隣り合う列を大量に並べても、溜める範囲は増えない

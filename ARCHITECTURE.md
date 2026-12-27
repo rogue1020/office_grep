@@ -541,6 +541,8 @@ search_odt_file(path)        search_ods_file(path)         search_odp_file(path)
   ※ 3形式とも ZIP を開く→content.xml/styles.xml 読み出し→styles.xml の office:styles 収集→
     結果へのパス埋め込み までは search_odf_file()（mod.rs）が担い、各 search_od?_file() は
     形式別の解析クロージャを渡すだけ（DP-XML-7）
+  ※ ods のシートに直接置いた図形（table:shapes）の段落は、中の表のセルも含めて
+    ItemType::DrawingTextBox、図形のコメントは Comment（location はどちらも "図形"）
   col_to_label(): 列番号 → A1記法（ODS 用。col 1→"A", 26→"Z", 27→"AA"）
 ```
 
@@ -587,7 +589,7 @@ normalize_zip_path(rels_path, target) -> String   ← ZIP 内パス文字列を�
 |------------|:---:|:---:|:-------:|:---:|:---:|:---:|:---:|:--------:|
 | .xlsx | ✓ | ✓ | ✓ | ✓ | ✓ | — | — | ✓ |
 | .xls | ✓ | — | — | — | — | — | — | — |
-| .ods | ✓ | — | ✓ | — | — | — | — | — |
+| .ods | ✓ | — | ✓ | ✓ | — | — | — | — |
 | .docx | ✓ | ✓ | ✓ | ✓(TB) | ✓ | ✓ | ✓(脚注) | — |
 | .doc | stub | — | — | — | — | — | — | — |
 | .odt | ✓ | — | ✓ | ✓(TB) | — | — | ✓(脚注) | — |

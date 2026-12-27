@@ -1365,3 +1365,69 @@ fn table_in_sheet_shape_does_not_change_cells_of_the_sheet() {
     let content = shapes(&hidden) + &columns("") + &sheet_row;
     assert_eq!(values(content, &exclude_hidden()), ["KEY1", "KEY2"]);
 }
+
+/// 取り消し線を除くとき、シートの図形の段落は、段落と文字のスタイルに従う。行と列の既定は使わない
+#[test]
+fn text_of_sheet_shape_follows_paragraph_and_text_styles() {
+    let shapes = format!(
+        "<table:shapes><draw:rect>{}{}{}</draw:rect></table:shapes>",
+        struck_block("p", "PDel", "KEYgone"),
+        p(&format!("KEY1{}", span("Del", "gone"))),
+        p("KEY2"),
+    );
+    let column = format!("<table:table-column{}/>", default_cell("CDel"));
+    let content = shapes + &column + &row("", &cell("", &p("KEYcell")));
+    let doc = Doc::new(sheet("S", &content)).auto(block_styles() + &text_style("Del", LINE));
+    assert_eq!(
+        search("ods", &doc, &skip_strike()),
+        [hit("S", "図形", "KEY1"), hit("S", "図形", "KEY2")]
+    );
+}
+
+/// 非表示のシートは、図形の文字とシート名も除外する
+#[test]
+fn shapes_and_name_of_hidden_sheet_are_excluded() {
+    let shape = |text: &str| {
+        format!(
+            "<table:shapes><draw:rect>{}</draw:rect></table:shapes>",
+            p(text)
+        )
+    };
+    let hidden = format!(
+        r#"<table:table table:name="KEY隠" table:style-name="Hid">{}</table:table>"#,
+        shape("KEY1")
+    );
+    let doc = Doc::new(hidden + &sheet("KEY表", &shape("KEY2"))).auto(style(
+        "Hid",
+        "table",
+        &table_properties("false"),
+    ));
+    let visible = [
+        hit("KEY表", "(シート名)", "KEY表"),
+        hit("KEY表", "図形", "KEY2"),
+    ];
+    assert_eq!(search("ods", &doc, &exclude_hidden()), visible);
+    let mut all = vec![
+        hit("KEY隠", "(シート名)", "KEY隠"),
+        hit("KEY隠", "図形", "KEY1"),
+    ];
+    all.extend(visible);
+    assert_eq!(search("ods", &doc, &SearchCriteria::default()), all);
+}
+
+/// 表の名前空間にない `shapes` で行を包んでも、セルの場所は変わらない
+#[test]
+fn shapes_of_other_namespaces_are_ignored() {
+    let content = format!(
+        "<text:shapes>{}</text:shapes>",
+        row("", &cell("", &p("KEYcell")))
+    );
+    assert_eq!(
+        search(
+            "ods",
+            &ods_doc(sheet("S", &content)),
+            &SearchCriteria::default()
+        ),
+        [hit("S", "A1", "KEYcell")]
+    );
+}

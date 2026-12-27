@@ -240,6 +240,7 @@ fn is_read_element(local_name: &str) -> bool {
             | "ruby-text"
             | "s"
             | "section"
+            | "shapes"
             | "sheet"
             | "si"
             | "slicer"
@@ -488,6 +489,7 @@ fn vocabulary_of(uri: &str) -> (Vocabulary, Names) {
                         | "table-row"
                         | "table-cell"
                         | "covered-table-cell"
+                        | "shapes"
                         | "title"
                 )
             }),
@@ -1885,6 +1887,7 @@ mod tests {
                     "table-row",
                     "table-cell",
                     "covered-table-cell",
+                    "shapes",
                     "title",
                 ],
                 &["p", "page"],
