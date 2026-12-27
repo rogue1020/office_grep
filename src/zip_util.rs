@@ -35,6 +35,50 @@ fn is_forbidden_c0(c: char) -> bool {
 /// S-2: ZIP エントリの最大展開サイズ（50 MB）
 pub const MAX_ENTRY_BYTES: u64 = 50 * 1024 * 1024;
 
+/// S-23: 1 ファイルで読むパートの合計の上限（512 MB）。展開後の宣言サイズと、
+/// 圧縮されたデータのサイズを、別々に数える。
+/// パートが 1 つずつは S-2 に収まっても、数が多いと展開と解析が終わらないため。
+pub(crate) const MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+
+/// 1 ファイルで読めるパートの、残りの量（バイト）。
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Remaining {
+    /// 展開後のサイズ
+    expanded: u64,
+    /// 圧縮されたデータのサイズ。ほとんど何も出力しない圧縮データを、多数の名前から
+    /// 繰り返し読ませるファイルは、展開後のサイズでは止められない
+    compressed: u64,
+}
+
+/// 開いた ZIP と、読める残りの量。1 ファイルの検索の間、同じものを使う。
+#[doc(hidden)]
+pub struct Archive {
+    zip: zip::ZipArchive<std::fs::File>,
+    remaining: Remaining,
+}
+
+impl Archive {
+    pub fn new(zip: zip::ZipArchive<std::fs::File>) -> Self {
+        Self::with_total_limit(zip, MAX_TOTAL_BYTES)
+    }
+
+    /// 展開後のサイズの合計の上限は、テストで小さい値を渡せるように引数で受ける。
+    pub(crate) fn with_total_limit(zip: zip::ZipArchive<std::fs::File>, total_limit: u64) -> Self {
+        Self {
+            zip,
+            remaining: Remaining {
+                expanded: total_limit,
+                compressed: MAX_TOTAL_BYTES,
+            },
+        }
+    }
+
+    /// [`zip_names`] と同じ
+    pub(crate) fn names(&self) -> Vec<String> {
+        zip_names(&self.zip)
+    }
+}
+
 /// 警告に名前を出すパートの数。超えたぶんは件数だけ示す
 const MAX_REPORTED_PART_FAILURES: usize = 5;
 
@@ -136,7 +180,7 @@ pub struct PartFailures {
 
 impl PartFailures {
     /// パートを読む。不在と読み取り失敗はどちらも `None` で、失敗だけを記録する。
-    pub fn read(&mut self, zf: &mut zip::ZipArchive<std::fs::File>, name: &str) -> Option<String> {
+    pub fn read(&mut self, zf: &mut Archive, name: &str) -> Option<String> {
         match read_zip_entry_result(zf, name) {
             Ok(xml) => xml,
             Err(reason) => {
@@ -239,11 +283,8 @@ pub(crate) fn require<T>(part: &str, r: Result<T, Truncated<T>>) -> Result<T, St
 /// [`PartFailures::read`] で読む。この使い分けのために ZIP を直接開くと S-2 の
 /// 防御を各パーサーが自前で持つことになり、実読み取り量の制限を落とす事故が
 /// 起きる（実際に `xlsx.rs` で `take()` が落ちていた。2026-09-09 に解消）。
-pub fn read_zip_entry_result(
-    zf: &mut zip::ZipArchive<std::fs::File>,
-    name: &str,
-) -> Result<Option<String>, String> {
-    read_zip_entry_result_with_limit(zf, name, MAX_ENTRY_BYTES)
+pub fn read_zip_entry_result(zf: &mut Archive, name: &str) -> Result<Option<String>, String> {
+    read_entry(&mut zf.zip, name, MAX_ENTRY_BYTES, &mut zf.remaining)
 }
 
 /// [`read_zip_entry_result`] の、上限を注入できる版。
@@ -256,6 +297,20 @@ pub fn read_zip_entry_result_with_limit(
     zf: &mut zip::ZipArchive<std::fs::File>,
     name: &str,
     limit: u64,
+) -> Result<Option<String>, String> {
+    let mut unlimited = Remaining {
+        expanded: u64::MAX,
+        compressed: u64::MAX,
+    };
+    read_entry(zf, name, limit, &mut unlimited)
+}
+
+/// `limit` は 1 パートの上限（S-2）、`remaining` はファイル全体で読める残り（S-23）。
+fn read_entry(
+    zf: &mut zip::ZipArchive<std::fs::File>,
+    name: &str,
+    limit: u64,
+    remaining: &mut Remaining,
 ) -> Result<Option<String>, String> {
     // 不在だけを Ok(None) にする。ローカルヘッダーの破損などを不在と混同すると、
     // そのパートが通知なしで読み飛ばされる
@@ -274,6 +329,35 @@ pub fn read_zip_entry_result_with_limit(
             limit / (1024 * 1024)
         ));
     }
+    // OPC と ODF が認めるのは無圧縮と Deflate だけ。bzip2 などは、1 バイトを返す前に
+    // 大きなブロックを展開するので、下の合計では処理の量を抑えられない
+    let method = entry.compression();
+    if !matches!(
+        method,
+        zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated
+    ) {
+        return Err(format!("{name} は対応していない圧縮方式（{method:?}）です"));
+    }
+    // S-23: 読む前に残量から引く。zip 9 は、宣言値を超える展開をエラーにし、
+    // 圧縮されたデータも宣言されたサイズまでしか読まないので、どちらも宣言値で数えられる
+    let Some(expanded) = remaining.expanded.checked_sub(declared) else {
+        return Err(format!(
+            "{} を読むと、展開後の合計が 1 ファイルの上限（{}MB）を超えます",
+            name,
+            MAX_TOTAL_BYTES / (1024 * 1024)
+        ));
+    };
+    let Some(compressed) = remaining.compressed.checked_sub(entry.compressed_size()) else {
+        return Err(format!(
+            "{} を読むと、圧縮されたデータの合計が 1 ファイルの上限（{}MB）を超えます",
+            name,
+            MAX_TOTAL_BYTES / (1024 * 1024)
+        ));
+    };
+    *remaining = Remaining {
+        expanded,
+        compressed,
+    };
     // S-2: 二重防御 — 宣言値は攻撃者が自由に書ける数値で、実際の deflate
     // ストリーム長とは独立している。zip 8.6 までは deflate 経路が展開後
     // サイズを一切バウンドしなかった（`Decompressor::new()` は deflate 分岐で
@@ -491,10 +575,7 @@ fn parse_app_props(xml: &str) -> Result<Props, Truncated<Props>> {
 /// パートは `_rels/.rels` の種類で探し、無ければ `docProps/` の固定の名前を読む。
 /// 3種類すべてが省略可能なため、存在するものだけを core → custom → app の順で連結する
 /// （並び順を固定しないと検索結果の行順がファイルごとにぶれる）。
-pub fn read_doc_props(
-    zf: &mut zip::ZipArchive<std::fs::File>,
-    failures: &mut PartFailures,
-) -> Vec<(String, String)> {
+pub fn read_doc_props(zf: &mut Archive, failures: &mut PartFailures) -> Vec<(String, String)> {
     let package = Package::new(zf, failures);
     read_package_doc_props(&package, zf, failures)
 }
@@ -502,7 +583,7 @@ pub fn read_doc_props(
 /// [`read_doc_props`] の、作成済みの索引を使う版（パーサーはこちらを使う）
 pub(crate) fn read_package_doc_props(
     package: &Package,
-    zf: &mut zip::ZipArchive<std::fs::File>,
+    zf: &mut Archive,
     failures: &mut PartFailures,
 ) -> Vec<(String, String)> {
     type PropParser = fn(&str) -> Result<Props, Truncated<Props>>;
@@ -1450,7 +1531,8 @@ mod truncation_failure_tests {
             .unwrap();
         std::io::Write::write_all(&mut zip, &[0xff]).unwrap();
         zip.finish().unwrap();
-        let mut zf = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let mut zf =
+            Archive::new(zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap());
         let mut failures = recorded(100);
         assert_eq!(failures.read(&mut zf, "!"), None);
         assert_eq!(only_warning(failures), five_reasons_and("ほか 96 件以上"));
@@ -1515,7 +1597,8 @@ mod doc_props_truncation_tests {
             zip.write_all(body.as_bytes()).unwrap();
         }
         zip.finish().unwrap();
-        let mut zf = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let mut zf =
+            Archive::new(zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap());
         let mut failures = PartFailures::default();
         let props = read_doc_props(&mut zf, &mut failures);
         (props, failures.into_warnings())
@@ -1611,5 +1694,192 @@ mod doc_props_truncation_tests {
             "{:?}",
             t.cause
         );
+    }
+}
+
+/// 1 ファイルで展開する量の合計の上限（S-23）。
+#[cfg(test)]
+mod total_limit_tests {
+    use super::*;
+    use crate::hits::testing::write_zip;
+
+    fn open(dir: &std::path::Path, parts: &[(&str, &str)], total_limit: u64) -> Archive {
+        let path = dir.join("t.zip");
+        write_zip(&path, parts);
+        let zip = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        Archive::with_total_limit(zip, total_limit)
+    }
+
+    fn remaining(expanded: u64, compressed: u64) -> Remaining {
+        Remaining {
+            expanded,
+            compressed,
+        }
+    }
+
+    fn over(name: &str) -> Result<Option<String>, String> {
+        Err(format!(
+            "{name} を読むと、展開後の合計が 1 ファイルの上限（512MB）を超えます"
+        ))
+    }
+
+    fn ok(body: &str) -> Result<Option<String>, String> {
+        Ok(Some(body.to_string()))
+    }
+
+    #[test]
+    fn a_part_that_exactly_fills_the_total_limit_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut zf = open(dir.path(), &[("a", "1234"), ("b", "567")], 7);
+        assert_eq!(read_zip_entry_result(&mut zf, "a"), ok("1234"));
+        assert_eq!(read_zip_entry_result(&mut zf, "b"), ok("567"));
+    }
+
+    #[test]
+    fn a_part_one_byte_over_the_total_limit_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut zf = open(dir.path(), &[("a", "1234"), ("b", "567")], 6);
+        assert_eq!(read_zip_entry_result(&mut zf, "a"), ok("1234"));
+        assert_eq!(read_zip_entry_result(&mut zf, "b"), over("b"));
+    }
+
+    #[test]
+    fn a_smaller_part_is_still_read_after_a_refused_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut zf = open(dir.path(), &[("big", "123456"), ("small", "12345")], 5);
+        assert_eq!(read_zip_entry_result(&mut zf, "big"), over("big"));
+        assert_eq!(read_zip_entry_result(&mut zf, "small"), ok("12345"));
+    }
+
+    #[test]
+    fn a_part_refused_by_the_entry_limit_is_not_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut zf = open(dir.path(), &[("big", "123456")], 0);
+        let mut remaining = remaining(5, 100);
+        // 1 パートの上限と合計の上限の両方を超えるときは、1 パートの上限（S-2）を先に見る
+        let refused = read_entry(&mut zf.zip, "big", 4, &mut remaining).unwrap_err();
+        assert!(refused.contains("サイズ制限を超えています"), "{refused}");
+        assert_eq!(remaining, self::remaining(5, 100));
+        let mut remaining = self::remaining(100, 100);
+        assert!(read_entry(&mut zf.zip, "big", 4, &mut remaining).is_err());
+        assert_eq!(remaining, self::remaining(100, 100));
+    }
+
+    #[test]
+    fn a_missing_part_is_not_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut zf = open(dir.path(), &[("a", "1234")], 4);
+        assert_eq!(read_zip_entry_result(&mut zf, "none"), Ok(None));
+        assert_eq!(read_zip_entry_result(&mut zf, "a"), ok("1234"));
+    }
+
+    #[test]
+    fn reading_the_same_part_again_is_counted_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut zf = open(dir.path(), &[("a", "1234")], 8);
+        assert_eq!(read_zip_entry_result(&mut zf, "a"), ok("1234"));
+        assert_eq!(read_zip_entry_result(&mut zf, "a"), ok("1234"));
+        assert_eq!(read_zip_entry_result(&mut zf, "a"), over("a"));
+    }
+
+    #[test]
+    fn every_name_that_points_at_the_same_data_is_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.zip");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        zip.start_file("a", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        std::io::Write::write_all(&mut zip, b"1234").unwrap();
+        zip.shallow_copy_file("a", "b").unwrap();
+        zip.shallow_copy_file("a", "c").unwrap();
+        zip.finish().unwrap();
+        let zip = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let mut zf = Archive::with_total_limit(zip, 8);
+        assert_eq!(read_zip_entry_result(&mut zf, "a"), ok("1234"));
+        assert_eq!(read_zip_entry_result(&mut zf, "b"), ok("1234"));
+        assert_eq!(read_zip_entry_result(&mut zf, "c"), over("c"));
+    }
+
+    /// 中身が 1 つで、圧縮方式を指定した ZIP
+    fn single(
+        dir: &std::path::Path,
+        body: &[u8],
+        method: zip::CompressionMethod,
+    ) -> zip::ZipArchive<std::fs::File> {
+        let path = dir.join("t.zip");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        let options = zip::write::SimpleFileOptions::default().compression_method(method);
+        zip.start_file("a", options).unwrap();
+        std::io::Write::write_all(&mut zip, body).unwrap();
+        zip.finish().unwrap();
+        zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn compressed_data_is_counted_separately_from_the_expanded_size() {
+        let dir = tempfile::tempdir().unwrap();
+        // 無圧縮なので、圧縮されたデータも 4 バイト
+        let mut zip = single(dir.path(), b"1234", zip::CompressionMethod::Stored);
+        let mut left = remaining(100, 8);
+        for after in [remaining(96, 4), remaining(92, 0)] {
+            assert_eq!(read_entry(&mut zip, "a", 100, &mut left), ok("1234"));
+            assert_eq!(left, after);
+        }
+        assert_eq!(
+            read_entry(&mut zip, "a", 100, &mut left),
+            Err(
+                "a を読むと、圧縮されたデータの合計が 1 ファイルの上限（512MB）を超えます"
+                    .to_string()
+            )
+        );
+        assert_eq!(left, remaining(92, 0), "断ったパートは、どちらにも数えない");
+    }
+
+    #[test]
+    fn only_stored_and_deflated_parts_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        for method in [
+            zip::CompressionMethod::Stored,
+            zip::CompressionMethod::Deflated,
+        ] {
+            let mut zip = single(dir.path(), b"1234", method);
+            let mut left = remaining(100, 100);
+            assert_eq!(read_entry(&mut zip, "a", 100, &mut left), ok("1234"));
+        }
+        let mut zip = single(dir.path(), b"1234", zip::CompressionMethod::Bzip2);
+        let mut left = remaining(100, 100);
+        assert_eq!(
+            read_entry(&mut zip, "a", 100, &mut left),
+            Err("a は対応していない圧縮方式（Bzip2）です".to_string())
+        );
+        assert_eq!(left, remaining(100, 100));
+    }
+
+    #[test]
+    fn the_test_seam_reads_without_a_total_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut zip = single(dir.path(), b"1234", zip::CompressionMethod::Stored);
+        let mut read = |limit| read_zip_entry_result_with_limit(&mut zip, "a", limit);
+        assert_eq!(read(4), ok("1234"));
+        assert!(read(3).is_err());
+    }
+
+    /// 入口の関数が、本物の上限を渡していること
+    #[test]
+    fn a_new_archive_uses_the_real_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let zf = Archive::new(single(dir.path(), b"1234", zip::CompressionMethod::Stored));
+        assert_eq!(zf.remaining, remaining(512 << 20, 512 << 20));
+    }
+
+    #[test]
+    fn a_refused_part_is_recorded_as_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut zf = open(dir.path(), &[("a", "1234")], 3);
+        let mut failures = PartFailures::default();
+        assert_eq!(failures.read(&mut zf, "a"), None);
+        let warnings = failures.into_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("1 ファイルの上限"), "{warnings:?}");
     }
 }

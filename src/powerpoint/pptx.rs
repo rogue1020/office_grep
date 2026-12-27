@@ -13,7 +13,9 @@ use crate::xml_util::{
     collect_attr_values, collect_shape_attr_values, collect_tag_texts, concat_partial,
     extract_chart_texts, extract_diagram_texts, extract_dml_paragraphs, finish, run_xml_loop,
 };
-use crate::zip_util::{PartFailures, ReadParts, Rels, read_package_doc_props};
+use crate::zip_util::{
+    Archive, MAX_TOTAL_BYTES, PartFailures, ReadParts, Rels, read_package_doc_props,
+};
 
 /// pptx コメントパート（レガシー `ppt/comments/*.xml`・モダン `ppt/commentThreads/*.xml`
 /// のいずれか）からコメント本文を抽出する。
@@ -436,7 +438,7 @@ struct Referrer {
 #[allow(clippy::too_many_arguments)]
 fn note_slide_number(
     package: &Package,
-    zf: &mut ZipArchive<std::fs::File>,
+    zf: &mut Archive,
     note: &str,
     referrers: &[Referrer],
     slide_numbers: &HashMap<&str, usize>,
@@ -512,12 +514,24 @@ fn search_pptx_with_limit(
     pattern: &Regex,
     limit: usize,
 ) -> Result<(Vec<MatchResult>, Vec<String>), String> {
+    search_pptx_with_limits(file_path, criteria, pattern, limit, MAX_TOTAL_BYTES)
+}
+
+/// 展開の合計の上限も受ける版。
+fn search_pptx_with_limits(
+    file_path: &Path,
+    criteria: &SearchCriteria,
+    pattern: &Regex,
+    limit: usize,
+    total_limit: u64,
+) -> Result<(Vec<MatchResult>, Vec<String>), String> {
     let mut failures = PartFailures::default();
     let mut hits = HitList::new(file_path, limit);
 
     let file =
         std::fs::File::open(file_path).map_err(|e| format!("ファイルを開けませんでした: {}", e))?;
-    let mut zf = ZipArchive::new(file).map_err(|e| format!("ZIP展開失敗: {}", e))?;
+    let zip = ZipArchive::new(file).map_err(|e| format!("ZIP展開失敗: {}", e))?;
+    let mut zf = Archive::with_total_limit(zip, total_limit);
 
     // パートの索引と `_rels/.rels`
     let package = Package::new(&mut zf, &mut failures);
@@ -1518,5 +1532,50 @@ mod hit_limit_tests {
         assert_cut_after(2, |limit| {
             search_pptx_with_limit(&path, &SearchCriteria::default(), &pattern, limit).unwrap()
         });
+    }
+}
+
+/// 展開の合計の上限（S-23）を超えたスライドは読まず、読めた分を検索する。
+#[cfg(test)]
+mod total_limit_tests {
+    use super::*;
+
+    #[test]
+    fn a_slide_over_the_total_limit_is_warned_and_the_read_slides_are_searched() {
+        let presentation = r#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="256" r:id="rId1"/><p:sldId id="257" r:id="rId2"/></p:sldIdLst></p:presentation>"#;
+        let rels = r#"<Relationships><Relationship Id="rId1" Type="x/slide" Target="slides/slide1.xml"/><Relationship Id="rId2" Type="x/slide" Target="slides/slide2.xml"/></Relationships>"#;
+        let slide = |text: &str| {
+            format!(
+                r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+            )
+        };
+        let (slide1, slide2) = (slide("hit-one"), slide("hit-two"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.pptx");
+        crate::hits::testing::write_zip(
+            &path,
+            &[
+                ("ppt/presentation.xml", presentation),
+                ("ppt/_rels/presentation.xml.rels", rels),
+                ("ppt/slides/slide1.xml", &slide1),
+                ("ppt/slides/slide2.xml", &slide2),
+            ],
+        );
+        let pattern = regex::Regex::new("hit-").unwrap();
+        let (results, warnings) = search_pptx_with_limits(
+            &path,
+            &SearchCriteria::default(),
+            &pattern,
+            MAX_HIT_BYTES,
+            (presentation.len() + rels.len() + slide1.len()) as u64,
+        )
+        .unwrap();
+        let values: Vec<&str> = results.iter().map(|r| r.full_value.as_str()).collect();
+        assert_eq!(values, ["hit-one"]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("ppt/slides/slide2.xml を読むと、展開後の合計が"),
+            "{warnings:?}"
+        );
     }
 }

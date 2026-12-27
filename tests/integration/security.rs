@@ -956,6 +956,69 @@ fn s2_oversized_workbook_rels_is_reported() {
     assert!(skipped[0].contains("workbook.xml.rels"), "{}", skipped[0]);
 }
 
+/// 1 パートの上限いっぱいを宣言するパートを 11 個並べると、合計の上限（512MB、S-23）に
+/// 収まる 10 個だけを読み、残りをスキップ一覧に載せること。各形式の入口から確かめる。
+#[test]
+fn s23_parts_over_the_total_limit_are_reported_in_every_ooxml_format() {
+    let header = r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>S2HITWORD</w:t></w:r></w:p></w:hdr>"#;
+    let slide = r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>S2HITWORD</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#;
+    let ids = 10..21;
+    let sheets: String = ids
+        .clone()
+        .map(|i| format!(r#"<sheet name="S{i}" sheetId="{i}" r:id="rId{i}"/>"#))
+        .collect();
+    let workbook = format!(
+        r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>{sheets}</sheets></workbook>"#
+    );
+    let targets: String = ids
+        .clone()
+        .map(|i| format!(r#"<Relationship Id="rId{i}" Target="worksheets/sheet{i}.xml"/>"#))
+        .collect();
+    let rels = format!(
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{targets}</Relationships>"#
+    );
+    for (file_name, fixed, part, xml) in [
+        (
+            "t.docx",
+            vec![honest("word/document.xml", "<document/>")],
+            "word/header",
+            header,
+        ),
+        (
+            "t.xlsx",
+            vec![
+                honest("xl/workbook.xml", &workbook),
+                honest("xl/_rels/workbook.xml.rels", &rels),
+            ],
+            "xl/worksheets/sheet",
+            HIT_SHEET,
+        ),
+        (
+            "t.pptx",
+            vec![honest("ppt/presentation.xml", "<presentation/>")],
+            "ppt/slides/slide",
+            slide,
+        ),
+    ] {
+        let names: Vec<String> = ids.clone().map(|i| format!("{part}{i}.xml")).collect();
+        let mut entries = fixed;
+        entries.extend(names.iter().map(|name| ForgedEntry {
+            name,
+            data: xml.as_bytes(),
+            declared_size: Some(MAX_ENTRY_BYTES as u32),
+        }));
+        let (hits, skipped) = search_forged(file_name, &entries);
+        assert_eq!(hits.len(), 10, "{file_name}: {skipped:?}");
+        assert_eq!(skipped.len(), 1, "{file_name}: {skipped:?}");
+        assert!(
+            skipped[0].contains(&format!(
+                "（{part}20.xml を読むと、展開後の合計が 1 ファイルの上限（512MB）を超えます）"
+            )),
+            "{file_name}: {skipped:?}"
+        );
+    }
+}
+
 /// 同じパートを何度読んでも、警告には 1 回しか出ないこと。
 #[test]
 fn s2_part_read_twice_is_reported_once() {

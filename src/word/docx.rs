@@ -12,7 +12,7 @@ use crate::xml_util::{
     RunFilter, TextBuffer, Truncated, WmlRunState, XmlParseHandler, attr_str,
     collect_shape_attr_values, extract_chart_texts, extract_diagram_texts, finish, run_xml_loop,
 };
-use crate::zip_util::{PartFailures, read_package_doc_props};
+use crate::zip_util::{Archive, MAX_TOTAL_BYTES, PartFailures, read_package_doc_props};
 
 // 状態遷移:
 // <w:tbl>        → 段落の状態を退避し、in_table をインクリメント（ネスト対応）。0を超える間は
@@ -582,12 +582,24 @@ fn search_docx_with_limit(
     pattern: &Regex,
     limit: usize,
 ) -> Result<(Vec<MatchResult>, Vec<String>), String> {
+    search_docx_with_limits(file_path, criteria, pattern, limit, MAX_TOTAL_BYTES)
+}
+
+/// 展開の合計の上限も受ける版。
+fn search_docx_with_limits(
+    file_path: &Path,
+    criteria: &SearchCriteria,
+    pattern: &Regex,
+    limit: usize,
+    total_limit: u64,
+) -> Result<(Vec<MatchResult>, Vec<String>), String> {
     let mut failures = PartFailures::default();
     let mut hits = HitList::new(file_path, limit);
 
     let file =
         std::fs::File::open(file_path).map_err(|e| format!("ファイルを開けませんでした: {}", e))?;
-    let mut zf = ZipArchive::new(file).map_err(|e| format!("ZIP展開失敗: {}", e))?;
+    let zip = ZipArchive::new(file).map_err(|e| format!("ZIP展開失敗: {}", e))?;
+    let mut zf = Archive::with_total_limit(zip, total_limit);
 
     // パートの索引と `_rels/.rels`
     let package = Package::new(&mut zf, &mut failures);
@@ -1624,5 +1636,39 @@ mod hit_limit_tests {
         assert_cut_after(2, |limit| {
             search_docx_with_limit(&path, &SearchCriteria::default(), &pattern, limit).unwrap()
         });
+    }
+}
+
+/// 展開の合計の上限（S-23）を超えたパートは読まず、読めた分を検索する。
+#[cfg(test)]
+mod total_limit_tests {
+    use super::*;
+
+    #[test]
+    fn a_part_over_the_total_limit_is_warned_and_the_read_parts_are_searched() {
+        let body = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>hit-body</w:t></w:r></w:p></w:body></w:document>"#;
+        let header = r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>hit-header</w:t></w:r></w:p></w:hdr>"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.docx");
+        crate::hits::testing::write_zip(
+            &path,
+            &[("word/document.xml", body), ("word/header1.xml", header)],
+        );
+        let pattern = regex::Regex::new("hit-").unwrap();
+        let (results, warnings) = search_docx_with_limits(
+            &path,
+            &SearchCriteria::default(),
+            &pattern,
+            MAX_HIT_BYTES,
+            body.len() as u64,
+        )
+        .unwrap();
+        let values: Vec<&str> = results.iter().map(|r| r.full_value.as_str()).collect();
+        assert_eq!(values, ["hit-body"]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("word/header1.xml を読むと、展開後の合計が"),
+            "{warnings:?}"
+        );
     }
 }

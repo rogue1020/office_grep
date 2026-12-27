@@ -6,6 +6,9 @@ use crate::hits::{HitList, MAX_HIT_BYTES};
 use crate::matcher::MATCH_CONTEXT_CHARS;
 use crate::result::{ItemType, MatchResult};
 
+/// S-24: 1 ファイルから抽出する文字の合計の上限（64 MB）。
+const MAX_TEXT_BYTES: usize = 64 * 1024 * 1024;
+
 /// 抽出テキストがスキャンPDF（テキスト未検出）かどうかを判定する
 pub fn is_scan_pdf(text: &str) -> bool {
     text.chars().all(|c| c.is_whitespace())
@@ -44,6 +47,17 @@ fn search_pdf_with_limit(
     pattern: &Regex,
     limit: usize,
 ) -> Result<(Vec<MatchResult>, Vec<String>), String> {
+    search_pdf_with_limits(file_path, criteria, pattern, limit, MAX_TEXT_BYTES)
+}
+
+/// 抽出する文字の上限も受ける版。
+fn search_pdf_with_limits(
+    file_path: &Path,
+    criteria: &SearchCriteria,
+    pattern: &Regex,
+    limit: usize,
+    text_limit: usize,
+) -> Result<(Vec<MatchResult>, Vec<String>), String> {
     // ファイルを読み込んで即座にクローズ（ファイルロックを持ち続けない）
     let bytes =
         std::fs::read(file_path).map_err(|e| format!("ファイルを開けませんでした: {}", e))?;
@@ -51,7 +65,7 @@ fn search_pdf_with_limit(
     // pdf_oxide でテキスト抽出。
     // ページ単位で抽出し \x0C（form feed）で連結する。
     // 一部のページのみ失敗した場合は読み飛ばして残りのページを検索し、
-    // 全ページ失敗した場合のみスキップする（詳細: assemble_pages_text）。
+    // 全ページ失敗した場合のみスキップする（詳細: assemble_pages_text_with_limit）。
     // 埋め込みCID日本語フォント（ToUnicode CMap欠落）を含むPDFで
     // pdf-extract が空テキストを返し「スキャンPDF」に誤判定していたための移行（2026-07-23）。
     let doc =
@@ -74,27 +88,47 @@ fn search_pdf_with_limit(
         ..Default::default()
     };
     let mut failed_pages: Vec<usize> = Vec::new();
-    let (text, first_page_err) = assemble_pages_text(page_count, |page_idx| {
-        let page = doc
-            .extract_text_with_options(page_idx, &options)
-            .map_err(|e| format!("PDF解析失敗: {}", e));
-        if page.is_err() {
-            failed_pages.push(page_idx + 1);
-        }
-        page
-    })?;
+    let (text, first_page_err, cut_page) =
+        assemble_pages_text_with_limit(page_count, text_limit, |page_idx| {
+            let page = doc
+                .extract_text_with_options(page_idx, &options)
+                .map_err(|e| format!("PDF解析失敗: {}", e));
+            if page.is_err() {
+                failed_pages.push(page_idx + 1);
+            }
+            page
+        })?;
 
     // スキャンPDF判別と部分失敗の優先順位を解決する
     // （一部ページが失敗し、残りの成功ページが空白のみだった場合に
     // 「スキャンPDF」と誤診断させないため。詳細: resolve_extraction_result）
-    let text = resolve_extraction_result(text, first_page_err)?;
+    // 打ち切ったときは、読めた分が空白だけでもスキャン PDF とはしない
+    let text = resolve_extraction_result(
+        text,
+        first_page_err.or_else(|| cut_page.map(text_limit_warning)),
+    )?;
 
     let mut hits = HitList::new(file_path, limit);
     collect_pdf_hits(&text, criteria, pattern, &mut hits);
-    Ok(hits.into_results(partial_failure_warning(&failed_pages).into_iter().collect()))
+    let warnings = partial_failure_warning(&failed_pages)
+        .into_iter()
+        .chain(cut_page.map(text_limit_warning))
+        .collect();
+    Ok(hits.into_results(warnings))
+}
+
+/// 抽出を打ち切ったときの警告。`page` は抽出しなかった最初のページ（1 始まり）。
+fn text_limit_warning(page: usize) -> String {
+    format!(
+        "抽出した文字が 1 ファイルの上限（{}MB）を超えたため、ページ {page} 以降を検索しませんでした",
+        MAX_TEXT_BYTES / (1024 * 1024)
+    )
 }
 
 /// 各ページを `extract_page` で抽出し、`\x0C`（form feed）で連結する。
+///
+/// 連結した文字列が `max_bytes` を超え、まだページが残っていれば、残りは抽出せず、
+/// 抽出しなかった最初のページ（1 始まり）を 3 つ目の値で返す。
 ///
 /// 失敗したページは空文字列として扱い、`\x0C` 区切りのスロットは維持する
 /// （後段の `collect_pdf_hits` が `\x0C` の位置からページ番号を復元するため、
@@ -103,16 +137,18 @@ fn search_pdf_with_limit(
 /// （呼び出し元が既にメッセージを整形済みのため、ここでは追加の整形をしない）。
 /// 一部のページのみ失敗した場合は `Ok((text, Some(最初の失敗理由)))` を返す。
 /// この失敗理由は `resolve_extraction_result` がスキャンPDF誤診断の回避に使う。
-fn assemble_pages_text<F>(
+fn assemble_pages_text_with_limit<F>(
     page_count: usize,
+    max_bytes: usize,
     mut extract_page: F,
-) -> Result<(String, Option<String>), String>
+) -> Result<(String, Option<String>, Option<usize>), String>
 where
     F: FnMut(usize) -> Result<String, String>,
 {
     let mut text = String::new();
     let mut first_err: Option<String> = None;
     let mut any_ok = false;
+    let mut cut_page = None;
 
     for page_idx in 0..page_count {
         if page_idx > 0 {
@@ -129,12 +165,31 @@ where
                 }
             }
         }
+        if text.len() > max_bytes && page_idx + 1 < page_count {
+            // 区切りを 1 つ入れて、打ち切ったときも「ページN」の表示が変わらないようにする
+            text.push('\x0C');
+            cut_page = Some(page_idx + 2);
+            break;
+        }
     }
 
     if page_count > 0 && !any_ok {
         return Err(first_err.expect("page_count > 0 かつ any_ok=false なら必ず1回は失敗している"));
     }
-    Ok((text, first_err))
+    Ok((text, first_err, cut_page))
+}
+
+/// [`assemble_pages_text_with_limit`] の、打ち切らない版（ユニットテスト用）
+#[cfg(test)]
+fn assemble_pages_text<F>(
+    page_count: usize,
+    extract_page: F,
+) -> Result<(String, Option<String>), String>
+where
+    F: FnMut(usize) -> Result<String, String>,
+{
+    assemble_pages_text_with_limit(page_count, usize::MAX, extract_page)
+        .map(|(text, first_err, _)| (text, first_err))
 }
 
 /// 読めなかったページ（1 始まり）を、スキップ一覧に出す警告の文にする。無ければ `None`。
@@ -944,5 +999,132 @@ mod hit_limit_tests {
                 search_pdf_with_limit(&path, &criteria, &pattern, limit).unwrap()
             });
         }
+    }
+}
+
+/// 抽出する文字の合計の上限（S-24）。
+#[cfg(test)]
+mod text_limit_tests {
+    use super::*;
+
+    /// `pages` を順に返す。呼んだページ番号も返す
+    fn assemble(pages: &[&str], max_bytes: usize) -> (String, Option<usize>, Vec<usize>) {
+        let mut called = Vec::new();
+        let (text, _, cut) = assemble_pages_text_with_limit(pages.len(), max_bytes, |i| {
+            called.push(i);
+            Ok(pages[i].to_string())
+        })
+        .unwrap();
+        (text, cut, called)
+    }
+
+    #[test]
+    fn extraction_continues_when_the_text_is_exactly_the_limit() {
+        // 区切りも含めて 9 バイト
+        let (text, cut, _) = assemble(&["aaaa", "bbbb", "cc"], 9);
+        assert_eq!(text, "aaaa\x0Cbbbb\x0Ccc");
+        assert_eq!(cut, None);
+    }
+
+    #[test]
+    fn extraction_stops_after_the_page_that_exceeds_the_limit() {
+        let (text, cut, called) = assemble(&["aaaa", "bbbb", "cc", "dd"], 8);
+        assert_eq!(text, "aaaa\x0Cbbbb\x0C");
+        assert_eq!(cut, Some(3));
+        assert_eq!(called, [0, 1]);
+    }
+
+    #[test]
+    fn exceeding_the_limit_on_the_last_page_is_not_a_cut() {
+        let (text, cut, _) = assemble(&["aaaa", "bbbb"], 5);
+        assert_eq!(text, "aaaa\x0Cbbbb");
+        assert_eq!(cut, None);
+    }
+
+    /// ページごとに `texts` を 1 行描いた PDF
+    fn write_pdf(path: &Path, texts: &[&str]) {
+        let count = texts.len();
+        let kids: Vec<String> = (0..count).map(|i| format!("{} 0 R", 4 + i * 2)).collect();
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            format!(
+                "<< /Type /Pages /Kids [{}] /Count {count} >>",
+                kids.join(" ")
+            ),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>".to_string(),
+        ];
+        for (i, text) in texts.iter().enumerate() {
+            let content = format!("BT /F1 12 Tf 100 700 Td ({text}) Tj ET");
+            objects.push(format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+                 /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>",
+                5 + i * 2
+            ));
+            objects.push(format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len() + 1
+            ));
+        }
+        let mut out = "%PDF-1.4\n".to_string();
+        let mut offsets = Vec::new();
+        for (i, obj) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out += &format!("{} 0 obj\n{obj}\nendobj\n", i + 1);
+        }
+        let xref = out.len();
+        out += &format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+        for offset in offsets {
+            out += &format!("{offset:010} 00000 n \n");
+        }
+        out += &format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objects.len() + 1
+        );
+        std::fs::write(path, out).unwrap();
+    }
+
+    const CUT_WARNING: &str =
+        "抽出した文字が 1 ファイルの上限（64MB）を超えたため、ページ 2 以降を検索しませんでした";
+
+    /// ヒットの（セクション, 本文）と警告
+    type Found = (Vec<(String, String)>, Vec<String>);
+
+    fn search(texts: &[&str], pattern: &str, text_limit: usize) -> Result<Found, String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.pdf");
+        write_pdf(&path, texts);
+        let pattern = Regex::new(pattern).unwrap();
+        let (results, warnings) = search_pdf_with_limits(
+            &path,
+            &SearchCriteria::default(),
+            &pattern,
+            MAX_HIT_BYTES,
+            text_limit,
+        )?;
+        let hits = results
+            .into_iter()
+            .map(|r| (r.sheet_or_section, r.full_value))
+            .collect();
+        Ok((hits, warnings))
+    }
+
+    #[test]
+    fn a_cut_pdf_keeps_the_page_number_and_warns() {
+        let (hits, warnings) = search(&["hit-one", "hit-two", "hit-three"], "hit-", 1).unwrap();
+        assert_eq!(hits, [("ページ1".to_string(), "hit-one".to_string())]);
+        assert_eq!(warnings, [CUT_WARNING]);
+    }
+
+    #[test]
+    fn a_cut_pdf_without_hits_still_warns() {
+        let (hits, warnings) = search(&["aaa", "hit-two"], "hit-", 1).unwrap();
+        assert!(hits.is_empty(), "{hits:?}");
+        assert_eq!(warnings, [CUT_WARNING]);
+    }
+
+    #[test]
+    fn a_pdf_cut_after_blank_pages_is_not_reported_as_a_scanned_pdf() {
+        let error = search(&[" ", "hit-two"], "hit-", 0).unwrap_err();
+        assert_eq!(error, CUT_WARNING);
     }
 }

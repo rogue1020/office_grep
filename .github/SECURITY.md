@@ -10,7 +10,7 @@ GitHub の [Security Advisories](https://github.com/rogue1020/office_grep/securi
 
 ## 対応範囲
 
-本ツールのセキュリティ制約（S-1〜S-22）の詳細は [docs/SECURITY.md](../docs/SECURITY.md) を参照してください。
+本ツールのセキュリティ制約（S-1〜S-24）の詳細は [docs/SECURITY.md](../docs/SECURITY.md) を参照してください。
 
 ## サポート対象バージョン
 

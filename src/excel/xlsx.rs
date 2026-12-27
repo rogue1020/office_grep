@@ -17,8 +17,8 @@ use crate::opc::{Package, Unreadable, kind};
 use crate::result::{ItemType, MatchResult};
 use crate::xml_util::{collect_shape_attr_values, extract_chart_texts};
 use crate::zip_util::{
-    PartFailures, ReadParts, make_rels_path, parse_rels, read_package_doc_props,
-    read_zip_entry_result, require, shorten_name,
+    Archive, MAX_TOTAL_BYTES, PartFailures, ReadParts, make_rels_path, parse_rels,
+    read_package_doc_props, read_zip_entry_result, require, shorten_name,
 };
 
 const HF_KINDS: [&str; 2] = ["ヘッダー", "フッター"];
@@ -82,12 +82,24 @@ fn search_xlsx_with_limit(
     pattern: &Regex,
     limit: usize,
 ) -> Result<(Vec<MatchResult>, Vec<String>), String> {
+    search_xlsx_with_limits(file_path, criteria, pattern, limit, MAX_TOTAL_BYTES)
+}
+
+/// 展開の合計の上限も受ける版。
+fn search_xlsx_with_limits(
+    file_path: &Path,
+    criteria: &SearchCriteria,
+    pattern: &Regex,
+    limit: usize,
+    total_limit: u64,
+) -> Result<(Vec<MatchResult>, Vec<String>), String> {
     let mut failures = PartFailures::default();
     let mut hits = HitList::new(file_path, limit);
 
     let file =
         std::fs::File::open(file_path).map_err(|e| format!("ファイルを開けませんでした: {}", e))?;
-    let mut zf = ZipArchive::new(file).map_err(|e| format!("ZIP展開失敗: {}", e))?;
+    let zip = ZipArchive::new(file).map_err(|e| format!("ZIP展開失敗: {}", e))?;
+    let mut zf = Archive::with_total_limit(zip, total_limit);
 
     // パートの索引と `_rels/.rels`
     let package = Package::new(&mut zf, &mut failures);
@@ -1131,5 +1143,60 @@ mod truncation_tests {
         .unwrap();
         assert_eq!(results.len(), 3, "{:?}", texts(&results));
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+}
+
+/// 展開の合計の上限（S-23）を超えたシートは読まず、重要パートはファイル全体のエラーにする。
+#[cfg(test)]
+mod total_limit_tests {
+    use super::*;
+    use crate::hits::testing::write_zip;
+
+    const WORKBOOK: &str = r#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/><sheet name="S2" sheetId="2" r:id="rId2"/></sheets></workbook>"#;
+    const RELS: &str = r#"<Relationships><Relationship Id="rId1" Type="x/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="x/worksheet" Target="worksheets/sheet2.xml"/></Relationships>"#;
+    const SHEET1: &str = r#"<worksheet><sheetData><row r="1"><c r="A1" t="str"><v>hit-one</v></c></row></sheetData></worksheet>"#;
+    const SHEET2: &str = r#"<worksheet><sheetData><row r="1"><c r="A1" t="str"><v>hit-two</v></c></row></sheetData></worksheet>"#;
+
+    fn search(total_limit: usize) -> Result<(Vec<MatchResult>, Vec<String>), String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.xlsx");
+        write_zip(
+            &path,
+            &[
+                ("xl/workbook.xml", WORKBOOK),
+                ("xl/_rels/workbook.xml.rels", RELS),
+                ("xl/worksheets/sheet1.xml", SHEET1),
+                ("xl/worksheets/sheet2.xml", SHEET2),
+            ],
+        );
+        let pattern = Regex::new("hit-").unwrap();
+        search_xlsx_with_limits(
+            &path,
+            &SearchCriteria::default(),
+            &pattern,
+            MAX_HIT_BYTES,
+            total_limit as u64,
+        )
+    }
+
+    #[test]
+    fn a_sheet_over_the_total_limit_is_warned_and_the_read_sheets_are_searched() {
+        let (results, warnings) = search(RELS.len() + WORKBOOK.len() + SHEET1.len()).unwrap();
+        let values: Vec<&str> = results.iter().map(|r| r.full_value.as_str()).collect();
+        assert_eq!(values, ["hit-one"]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("xl/worksheets/sheet2.xml を読むと、展開後の合計が"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn a_critical_part_over_the_total_limit_fails_the_file() {
+        let error = search(RELS.len() + WORKBOOK.len() - 1).unwrap_err();
+        assert!(
+            error.starts_with("xl/workbook.xml を読むと、展開後の合計が"),
+            "{error}"
+        );
     }
 }

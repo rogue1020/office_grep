@@ -13,7 +13,7 @@ use crate::criteria::SearchCriteria;
 use crate::hits::HitList;
 use crate::result::{ItemType, MatchResult};
 use crate::xml_util::Truncated;
-use crate::zip_util::{PartFailures, require};
+use crate::zip_util::{Archive, MAX_TOTAL_BYTES, PartFailures, require};
 use regex::Regex;
 use styles::{StyleMap, collect_common_styles};
 
@@ -39,8 +39,27 @@ pub(super) fn search_odf_file(
         &mut HitList,
     ) -> Result<(), Truncated<()>>,
 ) -> Result<(Vec<MatchResult>, Vec<String>), String> {
+    search_odf_file_with_total_limit(kind, path, criteria, limit, MAX_TOTAL_BYTES, parse)
+}
+
+/// [`search_odf_file`] の本体。展開の合計の上限はテストで小さい値を渡せるように引数で受ける。
+fn search_odf_file_with_total_limit(
+    kind: &str,
+    path: &Path,
+    criteria: &SearchCriteria,
+    limit: usize,
+    total_limit: u64,
+    parse: impl FnOnce(
+        &str,
+        &str,
+        &StyleMap,
+        &mut PartFailures,
+        &mut HitList,
+    ) -> Result<(), Truncated<()>>,
+) -> Result<(Vec<MatchResult>, Vec<String>), String> {
     let file = std::fs::File::open(path).map_err(|e| format!("{kind} オープンエラー: {e}"))?;
-    let mut zf = ZipArchive::new(file).map_err(|e| format!("{kind} ZIP エラー: {e}"))?;
+    let zip = ZipArchive::new(file).map_err(|e| format!("{kind} ZIP エラー: {e}"))?;
+    let mut zf = Archive::with_total_limit(zip, total_limit);
 
     // content.xml は本体なので、読み取り失敗はファイル全体の Err にする
     let content_xml = crate::zip_util::read_zip_entry_result(&mut zf, "content.xml")?
@@ -406,5 +425,57 @@ mod open_element_tests {
         );
         let t = super::odp::parse_odp_masters(&xml, &criteria, &re).unwrap_err();
         assert_eq!(values(t.partial), [pair("zzmaster", "段落 1")]);
+    }
+}
+
+/// 展開の合計の上限（S-23）を超えた `styles.xml` は読まず、`content.xml` はエラーにする。
+#[cfg(test)]
+mod total_limit_tests {
+    use super::*;
+
+    const CONTENT: &str = "<content>hit-body</content>";
+    const STYLES: &str = "<styles>hit-master</styles>";
+
+    /// `parse` は、渡された 2 つの文書をそのままヒットにする
+    fn search(total_limit: usize) -> Result<(Vec<MatchResult>, Vec<String>), String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.odt");
+        crate::hits::testing::write_zip(&path, &[("content.xml", CONTENT), ("styles.xml", STYLES)]);
+        search_odf_file_with_total_limit(
+            "ODT",
+            &path,
+            &SearchCriteria::default(),
+            crate::hits::MAX_HIT_BYTES,
+            total_limit as u64,
+            |content, styles, _common, _failures, hits| {
+                for text in [content, styles] {
+                    if !text.is_empty() {
+                        hits.push("s", "l", ItemType::Cell, text.to_string(), text);
+                    }
+                }
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn styles_over_the_total_limit_are_warned_and_the_content_is_searched() {
+        let (results, warnings) = search(CONTENT.len()).unwrap();
+        let values: Vec<&str> = results.iter().map(|r| r.full_value.as_str()).collect();
+        assert_eq!(values, [CONTENT]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("styles.xml を読むと、展開後の合計が"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn content_over_the_total_limit_fails_the_file() {
+        let error = search(CONTENT.len() - 1).unwrap_err();
+        assert!(
+            error.starts_with("content.xml を読むと、展開後の合計が"),
+            "{error}"
+        );
     }
 }

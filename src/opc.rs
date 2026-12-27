@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use crate::zip_util::{
-    PartFailures, Relationship, Rels, make_rels_path, normalize_zip_path, parse_rels, zip_names,
+    Archive, PartFailures, Relationship, Rels, make_rels_path, normalize_zip_path, parse_rels,
 };
 
 /// パッケージ全体の rels
@@ -170,11 +170,8 @@ pub(crate) struct Package {
 }
 
 impl Package {
-    pub(crate) fn new(
-        zf: &mut zip::ZipArchive<std::fs::File>,
-        failures: &mut PartFailures,
-    ) -> Self {
-        let names = zip_names(zf);
+    pub(crate) fn new(zf: &mut Archive, failures: &mut PartFailures) -> Self {
+        let names = zf.names();
         let exact = names.iter().cloned().collect();
         let mut folded = HashMap::with_capacity(names.len());
         for name in &names {
@@ -227,7 +224,7 @@ impl Package {
     /// [`Package::new`] が通知する）。1 つのパートについて 2 回呼ばないこと
     pub(crate) fn rels_of(
         &self,
-        zf: &mut zip::ZipArchive<std::fs::File>,
+        zf: &mut Archive,
         part: &str,
         failures: &mut PartFailures,
     ) -> (String, Rels) {
