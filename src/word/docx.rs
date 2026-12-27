@@ -1144,6 +1144,20 @@ mod tests {
         assert!(handler.instr.is_empty(), "取り出した後は空にする");
     }
 
+    /// コードを確定するのは `instrText` の終了だけ。中の要素の終了では確定せず、
+    /// 終了した後の文字は含めない
+    #[test]
+    fn only_the_end_of_instr_text_ends_field_code() {
+        let xml = r#"<d><r><instrText>XE "a<x/>b"</instrText><t>c</t></r></d>"#;
+        assert_eq!(extract_field_code_texts(xml).unwrap(), ["ab"]);
+
+        let xml = concat!(
+            r#"<d><fldChar fldCharType="begin"/><r><instrText>XE "a</instrText><t>c</t></r>"#,
+            r#"<r><instrText>b"</instrText></r></d>"#
+        );
+        assert_eq!(extract_field_code_texts(xml).unwrap(), ["ab"]);
+    }
+
     #[test]
     fn field_code_read_before_truncation_is_kept() {
         let (xe, a, b) = (code("XE \"語\""), code("HYPERLINK \"u"), code("rl\""));
@@ -1210,6 +1224,65 @@ mod truncation_tests {
         r#"<w:p><w:r><w:instrText> HYPERLINK "http://zzdocfield" </w:instrText></w:r></w:p>"#,
         r#"<w:p><w:r><w:drawing><wp:docPr id="1" name="zzdocshape" descr="zzdocalt"/></w:drawing></w:r></w:p>"#,
     );
+
+    /// 閉じていない最後の要素も、読めた文字の分まで返す
+    #[test]
+    fn text_in_open_elements_is_kept_on_truncation() {
+        let f = RunFilter::default();
+        let xml = |inner: &str| format!("<w:document {NS}><w:body>{inner}");
+        const T: &str = "<w:r><w:t>AB</w:t></w:r><w:r><w:t>CD";
+
+        let t = extract_paragraphs(&xml(&format!("<w:p>{T}")), f).unwrap_err();
+        assert_eq!(t.partial, ["ABCD"]);
+
+        // テキストボックスの中で切れたとき、外側の段落の前半も返す
+        let nested = xml(&format!(
+            "<w:p><w:r><w:t>outer</w:t></w:r><w:r><wps:txbx><w:txbxContent><w:p>{T}"
+        ));
+        let t = extract_paragraphs(&nested, f).unwrap_err();
+        assert_eq!(t.partial, ["ABCD", "outer"]);
+        assert_eq!(extract_textboxes(&nested, f).unwrap_err().partial, ["ABCD"]);
+
+        // 表の中の表で切れたとき、外側のセルの前半も返す
+        let cell = "<w:tbl><w:tr><w:tc><w:p>";
+        let t = extract_table_cells(
+            &xml(&format!("{cell}<w:r><w:t>outer</w:t></w:r></w:p>{cell}{T}")),
+            f,
+        )
+        .unwrap_err();
+        let texts: Vec<_> = t.partial.iter().map(|c| c.3.as_str()).collect();
+        assert_eq!(texts, ["ABCD", "outer"]);
+
+        // 名前の壊れた要素を、表の終了として数えない
+        let t = extract_table_cells(
+            &xml(&format!("{cell}<w:r><w:t>outer</w:t></w:r></w:p><w:tbl/x>")),
+            f,
+        )
+        .unwrap_err();
+        assert_eq!(t.partial, [(0, 0, 0, "outer".to_string())]);
+
+        let t = extract_comments(&format!("<w:comments {NS}><w:comment><w:p>{T}")).unwrap_err();
+        assert_eq!(t.partial, ["ABCD"]);
+
+        let deleted = xml(&format!("<w:p><w:del>{}", T.replace("w:t>", "w:delText>")));
+        assert_eq!(
+            extract_tracked_deletions(&deleted).unwrap_err().partial,
+            ["ABCD"]
+        );
+    }
+
+    /// 途中で切れても、取り消し線の除外は効く
+    #[test]
+    fn struck_text_stays_excluded_on_truncation() {
+        let xml = format!(
+            "<w:document {NS}><w:body><w:p><w:r><w:t>keep</w:t></w:r><w:r><w:rPr><w:strike/></w:rPr><w:t>gone"
+        );
+        let f = RunFilter {
+            skip_strikethrough: true,
+            exclude_hidden: false,
+        };
+        assert_eq!(extract_paragraphs(&xml, f).unwrap_err().partial, ["keep"]);
+    }
 
     /// 段落 1 つと表セル 1 つ（ヘッダー・フッター・脚注などの共通の中身）
     fn para_and_cell(prefix: &str) -> String {

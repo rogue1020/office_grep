@@ -329,16 +329,13 @@ impl XmlParseHandler for DmlParagraphHandler {
 /// `<a:br>` は改行にする。空の段落は返さない。
 /// skip_strikethrough=true のとき `<a:rPr strike="sngStrike/dblStrike">` を持つ run を除外する。
 ///
-/// 打ち切られた場合の `partial` には、閉じていない最後の段落も、閉じた `<a:t>` の分まで含める。
+/// 打ち切られた場合の `partial` には、閉じていない最後の段落も、読めた文字の分まで含める。
 pub(crate) fn extract_dml_paragraphs(
     xml: &str,
     skip_strikethrough: bool,
 ) -> Result<Vec<String>, Truncated<Vec<String>>> {
     let mut handler = DmlParagraphHandler::new(skip_strikethrough);
     let r = run_xml_loop(xml, &mut handler);
-    if r.is_err() {
-        handler.end_paragraph();
-    }
     finish(r, handler.paragraphs)
 }
 
@@ -353,12 +350,12 @@ pub(crate) mod dml_test_xml {
         "<a:p><a:r><a:t>line1</a:t></a:r><a:br/><a:r><a:t>line2</a:t></a:r></a:p>",
     );
     pub(crate) const EXPECTED: [&str; 2] = ["検索", "line1\nline2"];
-    /// 閉じた段落の後、2 つの `a:t` を閉じ、3 つ目の `a:t` の途中で切れる
+    /// 閉じた段落の後、2 つの `a:t` を閉じ、3 つ目の `a:t` の途中で切れる。読めた文字はすべて返す
     pub(crate) const CUT: &str = concat!(
         "<a:p><a:r><a:t>done</a:t></a:r></a:p>",
         "<a:p><a:r><a:t>AB</a:t></a:r><a:r><a:t>CD</a:t></a:r><a:r><a:t>part",
     );
-    pub(crate) const CUT_EXPECTED: [&str; 2] = ["done", "ABCD"];
+    pub(crate) const CUT_EXPECTED: [&str; 2] = ["done", "ABCDpart"];
 }
 
 #[cfg(test)]
@@ -924,6 +921,10 @@ pub(crate) trait XmlParseHandler {
     /// テキストノードを受け取る。CDATA セクションの中身もここへ来る。
     fn on_text(&mut self, text: &str);
     fn on_end(&mut self, e: &BytesEnd<'_>);
+    /// XML が途中で打ち切られたことを受け取る。この後、開いている要素の `on_end` が内側から順に来る。
+    ///
+    /// 途中までしか読めていない値を確定してはいけないハンドラーだけがオーバーライドする。
+    fn on_truncated(&mut self) {}
     /// XML 実体参照（`&amp;` `&#12354;` 等）をデコードした文字列を受け取る。
     /// 未定義の実体参照や不正な数値文字参照は原文（`&foo;`）のまま来る。
     ///
@@ -1229,7 +1230,7 @@ pub(crate) fn concat_partial<T>(
 /// 扱わない名前空間の要素と属性は、ハンドラーに渡さない（`xml_ns`、DP-XML-14）。
 ///
 /// 打ち切りは `Err` で返す（[`XmlTruncated`]）。それまでのイベントは通常どおり
-/// ハンドラーに渡っているので、呼び出し側は部分結果を残せる。
+/// ハンドラーに渡っていて、開いていた要素も `on_end` で閉じてあるので、呼び出し側は部分結果を残せる。
 pub(crate) fn run_xml_loop(
     xml: &str,
     handler: &mut impl XmlParseHandler,
@@ -1253,17 +1254,21 @@ pub(crate) fn run_xml_loop_with(
     let mut reader = crate::xml_ns::FilteringReader::new(reader);
     // 開いている要素の深さ。`Empty` は Start/End の対にならないので変えない
     let mut depth: usize = 0;
-    loop {
+    // ハンドラーに開始を渡した、開いている要素の位置と名前の長さ。位置から `<` までにあるのは空白だけ
+    let mut open: Vec<(u64, usize)> = Vec::new();
+    let truncated = loop {
+        let start = reader.buffer_position();
         // ハンドラーに渡さない要素（`foreign`）も、深さには数える
         match reader.read_event() {
             Ok((Event::Start(e), foreign)) => {
                 depth += 1;
                 if depth > MAX_XML_DEPTH {
-                    return Err(XmlTruncated::TooDeep {
+                    break XmlTruncated::TooDeep {
                         limit: MAX_XML_DEPTH,
-                    });
+                    };
                 }
                 if !foreign {
+                    open.push((start, e.name().as_ref().len()));
                     handler.on_start(&e);
                 }
             }
@@ -1273,6 +1278,7 @@ pub(crate) fn run_xml_loop_with(
                 // quick-xml は対の無い End を `Err` にするので 0 未満は通常来ないが、防御として止める
                 depth = depth.saturating_sub(1);
                 if !foreign {
+                    open.pop();
                     handler.on_end(&e);
                 }
             }
@@ -1282,21 +1288,33 @@ pub(crate) fn run_xml_loop_with(
             // CDATA の中身も本文テキストとして渡す（`<` `&` はそのまま）
             Ok((Event::CData(e), false)) => handler.on_text(&e),
             Ok((Event::Eof, _)) => {
-                return if depth == 0 {
-                    Ok(())
-                } else {
-                    Err(XmlTruncated::UnexpectedEof { open: depth })
-                };
+                if depth == 0 {
+                    return Ok(());
+                }
+                break XmlTruncated::UnexpectedEof { open: depth };
             }
             Err(e) => {
-                return Err(XmlTruncated::Malformed {
+                break XmlTruncated::Malformed {
                     pos: reader.buffer_position(),
                     message: e.to_string(),
-                });
+                };
             }
             _ => {}
         }
+    };
+    // 多くのハンドラーは要素の終了で結果を確定するので、開いている要素をここで閉じる
+    handler.on_truncated();
+    for (start, len) in open.into_iter().rev() {
+        handler.on_end(&BytesEnd::new(start_tag_name(xml, start, len)));
     }
+    Err(truncated)
+}
+
+/// `xml` の `pos` バイト目以降にある、最初の開始タグの名前。長さは `len` バイト
+fn start_tag_name(xml: &str, pos: u64, len: usize) -> &str {
+    let rest = usize::try_from(pos).ok().and_then(|pos| xml.get(pos..));
+    let tag = rest.and_then(|s| s.split_once('<')).map_or("", |(_, t)| t);
+    tag.get(..len).unwrap_or(tag)
 }
 
 #[cfg(test)]
@@ -1886,7 +1904,9 @@ mod truncation_tests {
         assert_eq!(r, Err(XmlTruncated::UnexpectedEof { open: 2 }));
         assert_eq!(
             h.events,
-            vec!["start:1", "start:1", "text:x", "end", "start:1", "text:ta"]
+            vec![
+                "start:1", "start:1", "text:x", "end", "start:1", "text:ta", "end", "end"
+            ]
         );
     }
 
@@ -1895,7 +1915,85 @@ mod truncation_tests {
         let mut h = Recorder::default();
         let r = run_xml_loop("<r><a>x</b>", &mut h);
         assert!(matches!(r, Err(XmlTruncated::Malformed { .. })), "{r:?}");
-        assert_eq!(h.events, vec!["start:1", "start:1", "text:x"]);
+        assert_eq!(h.events, vec!["start:1", "start:1", "text:x", "end", "end"]);
+    }
+
+    /// 終了タグの名前と、打ち切りの知らせを記録する
+    #[derive(Default)]
+    struct EndRecorder(Vec<String>);
+
+    impl XmlParseHandler for EndRecorder {
+        fn on_start(&mut self, _e: &BytesStart<'_>) {}
+        fn on_text(&mut self, _text: &str) {}
+        fn on_end(&mut self, e: &BytesEnd<'_>) {
+            self.0.push(e.name().as_ref().to_string());
+        }
+        fn on_truncated(&mut self) {
+            self.0.push("!".to_string());
+        }
+    }
+
+    #[test]
+    fn run_xml_loop_closes_open_elements_on_truncation() {
+        let word = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+        let foreign = format!(r#"<w:p {word} xmlns:x="urn:x"><x:r><w:r><x:t a="1">te"#);
+        let cases: [(&str, &str, &[&str]); 11] = [
+            (
+                "内側から順に閉じる",
+                "<r><a>x</a><b n='1'><c>ta",
+                &["a", "!", "c", "b", "r"],
+            ),
+            ("構文エラー", "<r><a>x</b>", &["!", "a", "r"]),
+            ("タグの途中", "<r><a>x</a><b", &["a", "!", "r"]),
+            (
+                "空要素は開いたままにならない",
+                "<r><a/><b>",
+                &["a", "!", "b", "r"],
+            ),
+            (
+                "空白とコメントの後の開始",
+                "<r>\n <!-- <z> -->\n <a\n>x",
+                &["!", "a", "r"],
+            ),
+            (
+                "BOM とマルチバイト文字",
+                "\u{feff}<r>あ<a>い",
+                &["!", "a", "r"],
+            ),
+            (
+                "CDATA の中の `<`",
+                "<r><![CDATA[<z>]]><a>",
+                &["!", "a", "r"],
+            ),
+            ("ハンドラーに渡さない要素", &foreign, &["!", "w:r", "w:p"]),
+            (
+                "処理命令・DOCTYPE・実体参照の後の開始",
+                "<?xml version='1.0'?><!DOCTYPE r><r>&amp;<a><?p <z> ?><b>x",
+                &["!", "b", "a", "r"],
+            ),
+            // 名前の終わりは空白だけ。開始を渡したときと同じ名前で閉じる
+            (
+                "区切りに見える文字を含む名前",
+                "<r><a/x><b\u{c}y>",
+                &["!", "b\u{c}y", "a/x", "r"],
+            ),
+            ("最後まで読めた XML", "<r><a>x</a></r>", &["a", "r"]),
+        ];
+        for (name, xml, expected) in cases {
+            for trim in [false, true] {
+                let mut h = EndRecorder::default();
+                let _ = run_xml_loop_with(xml, &mut h, trim);
+                assert_eq!(h.0, expected, "{name} (trim={trim})");
+            }
+        }
+    }
+
+    #[test]
+    fn run_xml_loop_closes_open_elements_beyond_max_depth() {
+        let mut h = EndRecorder::default();
+        let r = run_xml_loop(&"<a>".repeat(MAX_XML_DEPTH + 1), &mut h);
+        assert!(matches!(r, Err(XmlTruncated::TooDeep { .. })), "{r:?}");
+        assert_eq!(h.0.iter().filter(|e| *e == "a").count(), MAX_XML_DEPTH);
     }
 
     #[test]

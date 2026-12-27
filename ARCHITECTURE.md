@@ -1346,10 +1346,11 @@ ODF 3パーサー共通の「trim → `highlight_match` → `results.push`」ヘ
 #### DP-XML-9: **XML の打ち切りは `Result<T, Truncated<T>>` で運び、パートの重要度で `absorb` と `require` を使い分ける**
 
 **結論**: `run_xml_loop()` / `run_xml_loop_with()` は `Result<(), XmlTruncated>` を返す。打ち切りは、quick-xml が `Err` を返した（`Malformed`）か、`Eof` の時点で要素の深さが 0 でない（`UnexpectedEof`）か、要素の深さが `MAX_XML_DEPTH` を超えた（`TooDeep`。DP-XML-13）こと。深さは `Start` で +1、`End` で −1、`Empty` は変えない。パース関数は `Result<T, Truncated<T>>` を返し、`Err` は打ち切りまでに読めた分（`partial`）と原因を運ぶ。受ける側は 2 つ。`PartFailures::absorb(part, r)` は部分結果を返し、理由を警告に記録する（DP-PARSER-16 の経路）。`require(part, r)` はファイル全体を `Err` にする。`require` を使うのは DP-PARSER-16「例外」と同じ重要パートで、xlsx の `sharedStrings.xml`・`styles.xml`・`workbook.xml`・`workbook.xml.rels`、ODF の `content.xml`、`skip_strikethrough` のときの `styles.xml`。docx・pptx の全パート、xlsx のシート・コメント・グラフなど、docProps、ODP のマスターは `absorb` で、部分結果の検索を続ける。
+**開いている要素**: ハンドラーの多くは、段落やセルの終了で結果を確定する。打ち切りのときは、`run_xml_loop()` が開いている要素の `on_end` を内側から順に呼ぶので、部分結果は、開いている要素を閉じた XML を読んだ結果と同じになる。途中で切れた文字列も、読めた分まで含める。その前に `on_truncated()` を呼ぶ。途中までの値を確定してはいけないハンドラーは、ここで状態を直す（xlsx のセルの `<v>12` は `123` の途中かもしれず、別の共有文字列や数値を指すので、値にしない）。新しいハンドラーに、打ち切りのための処理は要らない。
 **壊れ方**: 以前は `Eof | Err(_) => break` で打ち切りを黙って捨て、前半だけが「成功」として返った（ヒット 0 件・スキップ 0 件に見える）。quick-xml は、要素の途中で切れた入力や閉じタグの欠落を `Err` にせず `Eof` で返す（0.42.0 を実測）ので、`Err` だけを見ても検知できない。
 **トレードオフ**: 整形式かどうかを確かめる別のパースは足さず、既存のループの深さカウンタだけで検知する。整形式の入力では、処理時間が増えるのはカウンタの加減算だけ。代わりに、検知できるのは構文として壊れたものに限る。
 **書き方の規則**: `?` で途中で返すと、後ろの子の部分結果が通知なしで捨てられる。複数の子を呼ぶ補助関数は、`concat_partial` で全部を最後まで実行して合成し、最初の原因を返す。この `Result` を `unwrap_or_default()`・`.ok()`・`let _ =` で捨てない。型の別名（`Parsed<T>` など）にはしない: cargo-mutants は戻り値が `Result` と書かれていないと「本体を `Ok(...)` に差し替える」変異を作れず、別名にした版では 516 件中 454 件が判定不能になった。clippy の `type_complexity` は、該当する署名ごとに理由つきの `#[allow]` で受けている。`run_xml_loop()` に渡すのは完全なパートで、断片を渡すと深さ ≠ 0 で終わって誤判定する（本番の呼び出し 30 か所に断片が無いことは、2026-12-07 に `rg` で確認した）。
-**残る限界**: (1) 引用符なし属性・二重属性は quick-xml が `Err` にしないので検知しない。(2)(3) 実体参照・数値文字参照と CDATA の中身が捨てられていた件は、2026-12-10 に解消した（DP-XML-10）。(4) odt・ods は、`skip_strikethrough` でなければ `styles.xml` を解析しないので、壊れていても通知しない（検索で失うものは無い）。(5) 0 バイトのパートや、XML 宣言だけのパートは、深さ 0 の `Eof` で `Ok`（空の結果）になり、警告は出ない（ODF の `styles.xml` が無いとき空文字列を渡す都合もあり、空入力は打ち切りとしない）。(6) 偽陽性（正しい XML を壊れていると判定すること）の確認は、`tests/fixtures/` の docx・xlsx・pptx の 50 ファイルを 2 つの条件で通して 0 件だった。ODF の実ファイルはリポジトリに無く、合成した ZIP のテストだけ。
+**残る限界**: (1) 引用符なし属性・二重属性は quick-xml が `Err` にしないので検知しない。(2)(3) 実体参照・数値文字参照と CDATA の中身が捨てられていた件は、2026-12-10 に解消した（DP-XML-10）。(4) odt・ods は、`skip_strikethrough` でなければ `styles.xml` を解析しないので、壊れていても通知しない（検索で失うものは無い）。(5) 0 バイトのパートや、XML 宣言だけのパートは、深さ 0 の `Eof` で `Ok`（空の結果）になり、警告は出ない（ODF の `styles.xml` が無いとき空文字列を渡す都合もあり、空入力は打ち切りとしない）。(6) 値の途中で切れたとき、グラフの `1.5E-` と文書プロパティの数値は、途中までの文字のまま検索される。(7) 偽陽性（正しい XML を壊れていると判定すること）の確認は、`tests/fixtures/` の docx・xlsx・pptx の 50 ファイルを 2 つの条件で通して 0 件だった。ODF の実ファイルはリポジトリに無く、合成した ZIP のテストだけ。
 **回帰テスト**: `xml_util.rs` の `truncation_tests`（契約。表駆動）、`zip_util.rs` の `truncation_failure_tests`（`absorb` / `require`）と `doc_props_truncation_tests`、各形式（`xlsx.rs`・`docx.rs`・`pptx.rs`・`odf/`）の `truncation_tests`。
 
 #### DP-XML-10: **参照は解決できたものだけ文字に戻し、それ以外は原文のまま残す（本文も属性も同じ規則）**
@@ -1506,11 +1507,11 @@ sharedStrings が `</si>` で run を連結するのと粒度を揃えないと�
 
 #### DP-XML-16: **DrawingML の文字は、`a:t` ごとではなく段落（`a:p`）ごとに連結して照合する**（`xml_util.rs::extract_dml_paragraphs`）
 
-**結論**: スライド本文、xlsx の図形、グラフのタイトル類、SmartArt、pptx のモダンコメントは、どれも `extract_dml_paragraphs` で読む。`a:br` は改行にし、空の段落は返さない。XML が途中で切れたときは、閉じていない最後の段落も、閉じた `a:t` の分まで部分結果に含める（DP-XML-9）。`a:fld`（日付・スライド番号などのフィールド）は `a:r` と同じ run として扱う。
+**結論**: スライド本文、xlsx の図形、グラフのタイトル類、SmartArt、pptx のモダンコメントは、どれも `extract_dml_paragraphs` で読む。`a:br` は改行にし、空の段落は返さない。XML が途中で切れたときは、閉じていない最後の段落も、読めた文字の分まで部分結果に含める（DP-XML-9）。`a:fld`（日付・スライド番号などのフィールド）は `a:r` と同じ run として扱う。
 **壊れ方**: 以前は、スライド本文のほかは `a:t` 1 つずつを照合していた。Office は 1 つの語を複数の run に分けて書くことがあり、境目をまたぐ語が通知なしに検索から漏れた（`tests/fixtures/` の pptx の SmartArt は、文字のある 29 段落のうち 19 段落が 2 つ以上の run に分かれている）。`a:fld` は、直前の run の取り消し線を引き継いで除外され、自分の取り消し線は無視されていた。
 **連結しないもの**: グラフの `c:v` と従来形式のコメントの `p:text` は run に分かれないので、`collect_tag_texts` で読む。
 **残る限界**: (1) 「取り消し線を除く」は、グラフ、SmartArt、モダンコメントには効かない。(2) `a:p` の外にある `a:t` は読まない（DrawingML のスキーマでは現れない）。
-**マスターとレイアウト**: フッター・ヘッダーとそれ以外を分けるため、別のハンドラー（`extract_hf_placeholders`・`extract_non_hf_paragraphs`）で読む。途中で切れたときに、閉じていない図形と段落を部分結果に含めるのは同じ。
+**マスターとレイアウト**: フッター・ヘッダーとそれ以外を分けるため、別のハンドラー（`extract_hf_placeholders`・`extract_non_hf_paragraphs`）で読む。
 **回帰テスト**: `*_join_runs_by_paragraph`・`*_joins_runs_by_paragraph`・`*_unclosed_paragraph_on_truncation`・`footer_placeholder_keeps_unclosed_shape_on_truncation`・`dml_fld_*`（`xml_util.rs`・`xlsx_xml.rs`・`pptx.rs`）、`tests/integration/office_integration.rs` の `*_words_split_into_runs_are_found`。
 
 ### 結果テーブルの並べ替え・絞り込み

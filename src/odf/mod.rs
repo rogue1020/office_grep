@@ -369,3 +369,55 @@ mod truncation_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod open_element_tests {
+    use super::styles::StyleMap;
+    use crate::criteria::SearchCriteria;
+    use crate::result::MatchResult;
+    use regex::Regex;
+
+    const NS: &str = r#"xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0""#;
+
+    fn values(results: Vec<MatchResult>) -> Vec<(String, String)> {
+        results
+            .into_iter()
+            .map(|r| (r.full_value, r.location))
+            .collect()
+    }
+
+    /// 閉じていない最後の段落と、それを囲む段落も、読めた文字の分まで検索する
+    #[test]
+    fn text_in_open_paragraphs_is_searched_on_truncation() {
+        let criteria = SearchCriteria::default();
+        let re = Regex::new("zz").unwrap();
+        let common = StyleMap::default();
+        let content = |inner: &str| format!("<office:document-content {NS}><office:body>{inner}");
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+
+        let xml = content(
+            "<office:text><text:p>zzouter<text:note><text:note-body><text:p>zz<text:span>note",
+        );
+        let t = super::odt::parse_odt_xml(&xml, &criteria, &re, &common).unwrap_err();
+        assert_eq!(
+            values(t.partial),
+            [pair("zznote", "脚注 1"), pair("zzouter", "段落 1")]
+        );
+
+        let xml = content(
+            r#"<office:spreadsheet><table:table table:name="S"><table:table-row><table:table-cell><text:p>zzcell"#,
+        );
+        let t = super::ods::parse_ods_xml(&xml, &criteria, &re, &common).unwrap_err();
+        assert_eq!(values(t.partial), [pair("zzcell", "A1")]);
+
+        let xml = content("<office:presentation><draw:page><draw:text-box><text:p>zzslide");
+        let t = super::odp::parse_odp_xml(&xml, &criteria, &re, &common).unwrap_err();
+        assert_eq!(values(t.partial), [pair("zzslide", "段落 1")]);
+
+        let xml = format!(
+            "<office:document-styles {NS}><office:master-styles><style:master-page><text:p>zzmaster"
+        );
+        let t = super::odp::parse_odp_masters(&xml, &criteria, &re).unwrap_err();
+        assert_eq!(values(t.partial), [pair("zzmaster", "段落 1")]);
+    }
+}

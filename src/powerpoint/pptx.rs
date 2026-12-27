@@ -132,9 +132,6 @@ pub fn extract_hf_placeholders(
         sp_buf: TextBuffer::default(),
     };
     let r = run_xml_loop(xml, &mut handler);
-    if r.is_err() {
-        handler.end_shape();
-    }
     finish(r, handler.results)
 }
 
@@ -225,9 +222,6 @@ pub fn extract_non_hf_paragraphs(
         para_buf: TextBuffer::default(),
     };
     let r = run_xml_loop(xml, &mut handler);
-    if r.is_err() {
-        handler.end_paragraph();
-    }
     finish(r, handler.results)
 }
 
@@ -1120,7 +1114,7 @@ mod tests {
     #[test]
     fn footer_placeholder_keeps_unclosed_shape_on_truncation() {
         let t = extract_hf_placeholders(&master_xml(r#"<p:ph type="ftr"/>"#), false).unwrap_err();
-        assert_eq!(t.partial, [(ItemType::Footer, "doneABCD".to_string())]);
+        assert_eq!(t.partial, [(ItemType::Footer, "doneABCDpart".to_string())]);
         let t = extract_hf_placeholders(&master_xml(""), false).unwrap_err();
         assert!(t.partial.is_empty());
     }

@@ -802,6 +802,10 @@ impl XmlParseHandler for ParseSheetCellsHandler<'_> {
             }
         }
     }
+    /// `12` は `123` の途中かもしれず、別の共有文字列や別の数値を指すので、値として確定しない
+    fn on_truncated(&mut self) {
+        self.in_v &= self.ctx.cell_type == "str";
+    }
 }
 
 /// テスト用: [`parse_sheet_cells_with_dates`] の日付の判定をしない版。
@@ -2951,5 +2955,72 @@ mod xml_loop_migration_characterization {
         let xml = drawing_xml(body) + DRAWING_END;
         assert_eq!(extract_drawing_texts(&xml, true).unwrap(), vec!["検索"]);
         assert_eq!(extract_drawing_texts(&xml, false).unwrap(), vec!["検XX索"]);
+    }
+}
+
+#[cfg(test)]
+mod open_element_tests {
+    use super::*;
+
+    const NS: &str = r#"xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main""#;
+
+    fn cells(cell: &str) -> Vec<String> {
+        let xml = format!(r#"<worksheet {NS}><sheetData><row r="1">{cell}"#);
+        let shared: Vec<Rc<str>> = (0..20).map(|i| Rc::from(format!("s{i}"))).collect();
+        let none = HashSet::new();
+        parse_sheet_cells_with_dates(&xml, &shared, false, &none, false, &none)
+            .unwrap_err()
+            .partial
+            .into_iter()
+            .map(|c| c.text.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn text_of_an_open_cell_is_kept_on_truncation() {
+        assert_eq!(
+            cells(r#"<c r="A1" t="inlineStr"><is><r><t>AB</t></r><r><t>CD"#),
+            ["ABCD"]
+        );
+        assert_eq!(cells(r#"<c r="A1" t="str"><f>X</f><v>AB"#), ["AB"]);
+    }
+
+    /// 途中で切れた番号や数値は別の値を指すので、確定しない
+    #[test]
+    fn cut_index_or_number_is_not_taken_as_a_value() {
+        assert!(cells(r#"<c r="A1" t="s"><v>1"#).is_empty());
+        assert!(cells(r#"<c r="A1"><v>12"#).is_empty());
+        assert!(cells(r#"<c r="A1" t="n"><v>12"#).is_empty());
+        // `v` が閉じていれば、セルが閉じていなくても値は確定している
+        assert_eq!(cells(r#"<c r="A1" t="s"><v>1</v>"#), ["s1"]);
+    }
+
+    #[test]
+    fn other_sheet_texts_in_open_elements_are_kept_on_truncation() {
+        let sheet = |inner: &str| format!("<worksheet {NS}>{inner}");
+        let pair = |a: &str, b: &str| vec![(a.to_string(), b.to_string())];
+
+        let xml = sheet(r#"<sheetData><row r="1"><c r="A1"><f>SUM(B"#);
+        let t = parse_cell_formulas(&xml, false, &HashSet::new()).unwrap_err();
+        assert_eq!(t.partial, pair("A1", "SUM(B"));
+
+        let xml =
+            sheet(r#"<conditionalFormatting sqref="A1"><cfRule><formula>X</formula><formula>Y"#);
+        let t = parse_conditional_formats(&xml).unwrap_err();
+        assert_eq!(t.partial, pair("A1", "X, Y"));
+
+        let xml = sheet(r#"<dataValidations><dataValidation sqref="A1"><formula1>X"#);
+        assert_eq!(
+            parse_data_validations(&xml).unwrap_err().partial,
+            pair("A1", "X")
+        );
+
+        let xml = format!(
+            r#"<comments {NS}><commentList><comment ref="A1"><text><r><t>AB</t></r><r><t>CD"#
+        );
+        assert_eq!(
+            parse_comments_xml(&xml).unwrap_err().partial,
+            pair("A1", "ABCD")
+        );
     }
 }
