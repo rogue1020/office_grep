@@ -167,7 +167,7 @@ main.rs
 
 | クレート | 用途 |
 |---------|------|
-| egui / eframe / egui_extras | 即時モードGUIフレームワーク・ウィンドウランナー（`default-features=false`。有効化は `clipboard`・`default_fonts`・`glow`・`persistence` と egui の `monochrome_emoji_fonts`。→ DP-UI-9）・画像ローダー登録 |
+| egui / eframe / egui_extras | 即時モードGUIフレームワーク・ウィンドウランナー（`default-features=false`。有効化は `accesskit`・`clipboard`・`default_fonts`・`glow`・`persistence` と egui の `monochrome_emoji_fonts`。→ DP-UI-9・DP-UI-17）・画像ローダー登録 |
 | egui_inbox | UI スレッドへの非同期通知チャネル（CSV 保存結果の安全な受渡）。実体は mpsc + repaint 要求のラッパーで自前実装コストは低いが、置き換え動機は egui マイナー版結合の解消のみで緊急性なし（2026-07-23 検討・現状維持） |
 | egui-notify | トースト通知ウィジェット（検索完了・保存成功・保存エラー・コピー）。自前実装はアニメーション/スタッキング実装コストが高く、外部クレートに委ねる方が合理的（2026-07-23 検討・現状維持） |
 | egui_table | 仮想スクロールテーブル（rerun-io 製。結果テーブル・全件連続表示）。仮想スクロールの自作は高コストで代替クレートも実質デファクトのため代替なし（2026-07-23 検討・現状維持） |
@@ -1853,8 +1853,21 @@ TextEdit の内側の余白は、0.36 ではウィジェット内の固定値 `(
 **見送った案**: 並べ替えのできる表を別ウィンドウで開く。確認だけの用途には大がかりなため。後から足せるように、まとめる処理は egui に依存しない `app_logic.rs` に置いた。
 **回帰テスト**: `results_toolbar.rs` の `not_target_headers_start_closed_and_open_on_click` / `tab_reaches_headers_outside_the_visible_rows` / `popover_width_does_not_change_and_fits_the_minimum_window` / `skipped_lists_are_not_rebuilt_every_frame`
 
+#### DP-UI-17: **`eframe` の `accesskit` を有効にし、画面の部品を UI Automation に公開する**（`app.rs::expansion_requested`）
+
+**結論**: `accesskit` が無いと、`widget_info` で付けた名前や役割が exe から Windows に伝わらず、UI Automation からは部品が 1 つも見えない。kittest は feature に関係なく AccessKit のノードを作るので、テストが通っていても気づけない。有効にすると、スクリーンリーダーに部品の情報が伝わり、画面の確認も背景操作でできる。
+**開閉する部品**: `set_expanded` で開閉状態を付けた部品には、UI Automation の `Invoke` が公開されず、操作は `Expand` / `Collapse` で届く。egui 0.37 はこの 2 つを処理しないので、部品の側で `has_accesskit_action_request` を見て開閉する。要求は次のフレームでまとめて処理されるので、複数の部品への要求が同じフレームに届いても、すべて反映する。処理しないと、状態は読めても操作できない部品になる。
+**コスト**: 2026-12-28 の release の実測で、exe は 29.9 MB から 30.4 MB になった。10 万件の結果をスクロールしたときの CPU 時間は、操作 1 回あたり 2.2〜3.1 ms から 4.2〜5.6 ms に増え、ウィンドウの応答時間（中央値 7〜8 ms）は変わらなかった。egui は UI Automation のクライアントが接続するまでノードを作らないが、この計測ではクライアントの接続を排除しておらず、接続が無いときの CPU 時間は分けて測れていない。ノードは表示中の行の分だけ作られる（10 万件で約 100 個）。
+**回帰テスト**: `results_toolbar.rs` の `assistive_technology_can_expand_and_collapse_a_header` / `requests_to_several_headers_in_one_frame_all_take_effect` / `assistive_technology_can_expand_a_header_outside_the_visible_rows`。feature の有無はテストで検出できないので、exe で確かめる。
+
 ### ビルド・依存管理
 
 #### DP-BUILD-1: **依存クールダウンは 7 日（`.cargo/config.toml` の `registry.global-min-publish-age`）**
 
 公開から 7 日未満の版はリゾルバが選ばない（Cargo 1.100 以降）。乗っ取られたアカウントから悪性の版が公開されても、見つかって取り下げられるまでの間に引き込まないようにする。Cargo.lock にある版はビルドでは保たれるが、`cargo update` は lock を作り直すので、7 日未満の版は古い版に戻る。緊急のセキュリティ修正で新しすぎる版が必要なときは、`CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE=allow` を付けて `cargo update --precise` で入れる。こうして入れた版も、公開から 7 日経つまでに普通の `cargo update` を実行すると黙って古い版に戻るので、その間は `cargo update -p` で対象を絞るか、同じ環境変数を付けて実行する。Dependabot は独自に依存を解決し、この設定は効いていなかった（2026-11-26 JST に公開 5〜6 日の walkdir 2.5.1・zip 9.8.1 の PR が開いた）。そのため `.github/dependabot.yml` の `cooldown.default-days` にも同じ 7 日を設定している（github-actions 側も同じ）。ただし Dependabot の cooldown は security updates には効かないので、security update の PR が 7 日未満の版を入れたときは、上の緊急修正と同じく普通の `cargo update` で戻らないよう注意する。
+
+#### DP-BUILD-2: **`cargo deny` は Windows のビルドに入る依存だけを検査する（`deny.toml` の `graph.targets`・`about.toml` の `targets`）**
+
+**結論**: 配布するのは Windows 版だけなので、`x86_64-pc-windows-msvc` に絞る。`Cargo.lock` には Linux や macOS でだけ使う依存も載り、絞らないと、配布物に入らないクレートの指摘で CI の `deny` ジョブが失敗する。`license.html` を作る `cargo about` も同じ範囲にする。`about.toml` だけ広いと、許可していないライセンスのクレートが他の OS 用の依存に入ったとき、CI は通るのに、リリースのジョブが `license.html` の生成で失敗する。
+**きっかけ**: `eframe` の `accesskit`（DP-UI-17）で Linux 用の `zbus` 5.19.0 が `Cargo.lock` に入り、RUSTSEC-2026-0724 が指摘された。`accesskit_unix` 0.24.2 が `zbus ^5.19` を求めるので、修正の入った 6.9.0 以降には上げられない。
+**トレードオフ**: 指摘を ID ごとに無視する方法では、Windows に関係のない指摘が出るたびに追記が要る。絞る方法では、Linux や macOS 向けにも配布するときに `targets` へ追加しないと、その依存が検査されない。

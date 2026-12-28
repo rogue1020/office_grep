@@ -23,6 +23,9 @@
 # dependencies not shared by any other crates, would be ignored, as the target
 # list here is effectively saying which targets you are building for.
 targets = [
+    # 配布するのは Windows 版だけなので、Windows のビルドに入る依存だけを検査する
+    # （ARCHITECTURE.md DP-BUILD-2）。
+    "x86_64-pc-windows-msvc",
     # The triple can be any string, but only the target triples built in to
     # rustc (as of 1.40) can be checked against actual config expressions
     #"x86_64-unknown-linux-musl",

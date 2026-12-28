@@ -575,8 +575,11 @@ pub(crate) fn show_skipped_contents(ui: &mut Ui, state: &mut AppState, max_heigh
         SkippedTab::NotTarget => {
             let items = &state.search.not_target_files;
             let list = state.skipped_cache.not_target_list(items);
-            if let Some(group) = show_not_target_list(ui, items, list, max_height) {
+            let toggled = show_not_target_list(ui, items, list, max_height);
+            for &group in &toggled {
                 state.skipped_cache.toggle(group);
+            }
+            if !toggled.is_empty() {
                 ui.ctx().request_repaint();
             }
         }
@@ -1714,6 +1717,90 @@ mod tests {
         h.run_steps(4);
         assert_eq!(is_expanded(&h, &a), Some(false), "閉じた後に開き直さない");
         assert!(h.query_by_label("a00000.png").is_none());
+    }
+
+    /// 支援技術（UI Automation の `ExpandCollapsePattern` など）から、`labels` の見出しすべてに
+    /// 同じフレームで `action` を要求する。
+    fn request_action(
+        h: &mut egui_kittest::Harness<'static, AppState>,
+        labels: &[&str],
+        action: egui::accesskit::Action,
+    ) {
+        for label in labels {
+            let (target_node, target_tree) = h.get_by_label(label).accesskit_node().locate();
+            // `Harness::event` は 1 件ごとにフレームを進めるので、入力へ直接積む
+            h.input_mut()
+                .events
+                .push(egui::Event::AccessKitActionRequest(
+                    egui::accesskit::ActionRequest {
+                        action,
+                        target_tree,
+                        target_node,
+                        data: None,
+                    },
+                ));
+        }
+        h.run();
+    }
+
+    /// 開閉状態を持つ部品には、支援技術からの操作が `Click` ではなく `Expand` / `Collapse` で届く。
+    #[test]
+    fn assistive_technology_can_expand_and_collapse_a_header() {
+        use egui::accesskit::Action;
+        let mut h = open_popover(default_window(), state_with_reasons(3, 2));
+        let a = header_label(REASON_A, 3);
+        let b = header_label(REASON_B, 2);
+
+        request_action(&mut h, &[&a], Action::Expand);
+        assert_eq!(is_expanded(&h, &a), Some(true));
+        assert_eq!(is_expanded(&h, &b), Some(false), "別の見出しまで開いた");
+        assert!(h.query_by_label("a00000.png").is_some());
+
+        request_action(&mut h, &[&a], Action::Expand);
+        assert_eq!(
+            is_expanded(&h, &a),
+            Some(true),
+            "開いた見出しへの Expand で閉じた"
+        );
+
+        request_action(&mut h, &[&a], Action::Collapse);
+        assert_eq!(is_expanded(&h, &a), Some(false));
+        assert!(h.query_by_label("a00000.png").is_none());
+
+        request_action(&mut h, &[&a], Action::Collapse);
+        assert_eq!(
+            is_expanded(&h, &a),
+            Some(false),
+            "閉じた見出しへの Collapse で開いた"
+        );
+    }
+
+    #[test]
+    fn requests_to_several_headers_in_one_frame_all_take_effect() {
+        use egui::accesskit::Action;
+        let mut h = open_popover(default_window(), state_with_reasons(3, 2));
+        let a = header_label(REASON_A, 3);
+        let b = header_label(REASON_B, 2);
+
+        request_action(&mut h, &[&a, &b], Action::Expand);
+        assert_eq!(is_expanded(&h, &a), Some(true));
+        assert_eq!(is_expanded(&h, &b), Some(true));
+    }
+
+    #[test]
+    fn assistive_technology_can_expand_a_header_outside_the_visible_rows() {
+        use egui::accesskit::Action;
+        let mut h = open_popover(default_window(), state_with_reasons(1_000, 2));
+        let a = header_label(REASON_A, 1_000);
+        let b = header_label(REASON_B, 2);
+        request_action(&mut h, &[&a], Action::Expand);
+        assert!(
+            drawn_text_colors(&h, &format!("▶ {b}")).is_empty(),
+            "前提: 見出し B は画面外"
+        );
+
+        request_action(&mut h, &[&b], Action::Expand);
+        assert_eq!(is_expanded(&h, &b), Some(true));
     }
 
     /// `label` の見出しにフォーカスが移るまで Tab を押す。

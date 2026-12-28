@@ -5,6 +5,10 @@
 # `assertion failed: self.is_char_boundary(idx)` で panic する。
 private = { ignore = true }
 
+# 配布する Windows 版に入る依存だけを license.html に載せる。deny.toml の graph.targets と
+# 同じ範囲にする（ARCHITECTURE.md DP-BUILD-2）。
+targets = ["x86_64-pc-windows-msvc"]
+
 accepted = [
     "MIT",
     "MIT-0",

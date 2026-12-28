@@ -1578,7 +1578,8 @@ pub(crate) fn show_skipped_list(
     );
 }
 
-/// 理由の見出し。行全体を押せて、Tab で移動して Enter / Space でも開閉できる。押されたら `true`。
+/// 理由の見出し。行全体を押せて、Tab で移動して Enter / Space でも、支援技術からの
+/// `Expand` / `Collapse` でも開閉できる。開閉を切り替えるなら `true`。
 fn reason_header(
     ui: &mut Ui,
     rect: egui::Rect,
@@ -1600,9 +1601,9 @@ fn reason_header(
     if resp.gained_focus() && !ui.input(|i| i.pointer.any_pressed() || i.pointer.any_down()) {
         ui.scroll_to_rect(rect, None);
     }
-    let clicked = resp.clicked();
+    let toggled = resp.clicked() || expansion_requested(ui, &resp, expanded);
     if !ui.is_rect_visible(rect) {
-        return clicked;
+        return toggled;
     }
     let visuals = *ui.style().interact(&resp);
     if resp.hovered() || resp.has_focus() {
@@ -1633,11 +1634,24 @@ fn reason_header(
     if elided {
         resp.on_hover_text(text);
     }
-    clicked
+    toggled
 }
 
-/// 対象外タブの一覧（理由の見出しと、開いた見出しの下のファイル）。押された見出しの
-/// 理由の番号を返す。
+/// 支援技術が、部品 `resp` の開閉状態を今の `expanded` から変えるように求めたか。
+///
+/// egui 0.37 は `Click` だけを `Response::clicked` に変え、`Expand` / `Collapse` は処理しない
+/// （`ARCHITECTURE.md` DP-UI-17）。
+fn expansion_requested(ui: &Ui, resp: &egui::Response, expanded: bool) -> bool {
+    let action = if expanded {
+        egui::accesskit::Action::Collapse
+    } else {
+        egui::accesskit::Action::Expand
+    };
+    resp.enabled() && ui.input(|i| i.has_accesskit_action_request(resp.id, action))
+}
+
+/// 対象外タブの一覧（理由の見出しと、開いた見出しの下のファイル）。開閉を切り替える見出しの
+/// 理由の番号を返す。支援技術からの要求は、同じフレームに複数の見出しへ届くことがある。
 ///
 /// ファイルの行は `show_rows` で仮想化する。見出しは理由の数だけなので、画面外のものも毎フレーム
 /// 登録して Tab で移動できるようにする。
@@ -1646,8 +1660,10 @@ pub(crate) fn show_not_target_list(
     items: &[(String, String)],
     list: &NotTargetList,
     max_height: f32,
-) -> Option<usize> {
-    let (row_height, height) = skipped_list_metrics(ui, list.rows.len(), max_height)?;
+) -> Vec<usize> {
+    let Some((row_height, height)) = skipped_list_metrics(ui, list.rows.len(), max_height) else {
+        return Vec::new();
+    };
     // 見出しの行番号。開いている理由のファイル数を足して求める（理由の数に比例）
     let mut headers = Vec::with_capacity(list.groups.len());
     let mut row = 0;
@@ -1660,7 +1676,7 @@ pub(crate) fn show_not_target_list(
         row += 1 + if expanded { g.indices.len() } else { 0 };
     }
 
-    let mut toggled = None;
+    let mut toggled = Vec::new();
     skipped_scroll_area("skipped_not_target", height).show_rows(
         ui,
         row_height,
@@ -1677,7 +1693,7 @@ pub(crate) fn show_not_target_list(
             let mut header = |ui: &mut Ui, &(row, group, expanded): &(usize, usize, bool)| {
                 let g = &list.groups[group];
                 if reason_header(ui, rect_of(row), &g.reason, g.indices.len(), expanded) {
-                    toggled = Some(group);
+                    toggled.push(group);
                 }
             };
             // Tab の順が行の順になるように、表示範囲より前の見出しから順に登録する

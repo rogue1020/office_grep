@@ -43,7 +43,7 @@ winreg      = "0.56"
 
 # --- GUI 層（office_grep_gui）---
 egui        = { version = "0.37", features = ["monochrome_emoji_fonts"] }
-eframe      = { version = "0.37", default-features = false, features = ["clipboard", "default_fonts", "glow", "persistence"] }
+eframe      = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "persistence"] }
 egui_extras = "0.37"
 egui-notify = "0.24"
 egui_inbox  = "0.14"

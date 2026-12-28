@@ -2,6 +2,25 @@
 
 ---
 
+## 2026-12-28 画面の部品の情報を Windows の UI Automation に伝えるようにした
+
+**変更:**
+
+- `eframe` の `accesskit` を有効にした。ボタンや入力欄の名前・役割・状態が、スクリーンリーダーなどの支援技術から読めるようになる。これまでは、コードで付けた名前も exe からは伝わっていなかった（`ARCHITECTURE.md` DP-UI-17）。
+- 対象外の一覧の見出しを、支援技術からの `Expand` / `Collapse` でも開閉できるようにした。
+- `cargo deny` の検査対象と、`license.html` に載せるクレートを、Windows のビルドに入る依存に絞った（DP-BUILD-2）。README のライセンスの表から、Windows のビルドに入らない `r-efi` を外した。
+- `THIRD_PARTY_NOTICES.txt` に、AccessKit が取り込んでいる Chromium のコードの BSD ライセンス表示を加えた。以前から配布物に入っていた `accesskit` クレートにも必要な表示で、これまで抜けていた。
+
+**依存:** Windows のビルドに入るクレートは 13 個増えた（`accesskit_winit`・`accesskit_windows`・`accesskit_consumer` と `windows` 系）。`Cargo.lock` には、ほかの OS 用を含めて 57 個増えた。既存のクレートの版は変わっていない。
+
+**テスト:** `results_toolbar.rs` の `assistive_technology_can_expand_and_collapse_a_header`・`requests_to_several_headers_in_one_frame_all_take_effect`・`assistive_technology_can_expand_a_header_outside_the_visible_rows`。
+
+**確認済み:** `cargo test --workspace`（失敗 0 件）、`cargo lint`、`cargo deny --all-features --workspace check`。リリースビルドの exe で、UI Automation から検索、対象外の一覧への切り替え、見出しの開閉ができた。日本語入力の変換と確定は、見出しの修正を入れる前の、同じ依存でビルドした exe で確かめた。
+
+**未検証:** ナレーターなどのスクリーンリーダーでの読み上げ。
+
+---
+
 ## 2026-12-28 `.gitattributes` を追加し、改行コードの扱いをリポジトリで決めた
 
 **変更:** テキストファイルは、各自の git 設定に関係なく LF でコミットされるようにした（`* text=auto`）。手元の改行コードは指定せず、各自の `core.autocrlf` と `core.eol` に従う。Windows で `core.autocrlf=false` かつ `core.eol` が未設定の場合だけは、チェックアウトしたファイルが LF ではなく CRLF になる。`*.ttf`・`*.png`・`*.xls` は `binary` とし、改行を変換しない。コミット済みのファイルはもともと LF なので、内容は変わらない。

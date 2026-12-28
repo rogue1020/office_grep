@@ -120,7 +120,7 @@ OfficeGrep 自身のソースコードは **MIT OR Apache-2.0** のデュアル�
 
 - `LICENSE-MIT` / `LICENSE-APACHE`: OfficeGrep 自身のライセンス
 - `license.html`: サードパーティクレートのライセンス（リリースビルド時に生成）
-- `THIRD_PARTY_NOTICES.txt`: 依存クレートが取り込んでいる他プロジェクトのコードの表示（MIT。`subsetter` の NOTICE から転記）
+- `THIRD_PARTY_NOTICES.txt`: 依存クレートが取り込んでいる他プロジェクトのコードの表示（`subsetter` が取り込んだコードの MIT と、AccessKit が取り込んだ Chromium のコードの BSD。それぞれの配布元の文書から転記）
 - `NotoSansJP-OFL.txt`: 埋め込みフォントのライセンス（SIL OFL 1.1。[assets/NotoSansJP-OFL.txt](assets/NotoSansJP-OFL.txt) と同じもの）
 
 ZIP のハッシュ（SHA256）は、同じ Release の `SHA256SUMS.txt` で確認できます。
@@ -130,6 +130,5 @@ ZIP のハッシュ（SHA256）は、同じ Release の `SHA256SUMS.txt` で確�
 | クレート | 選択肢 | 採用ライセンス |
 |---------|--------|--------------|
 | `self_cell` | Apache-2.0 OR GPL-2.0 | Apache-2.0 |
-| `r-efi` | Apache-2.0 OR LGPL-2.1-or-later OR MIT | Apache-2.0 |
 
 この選択は `deny.toml` の `[licenses]` セクションで管理・検証しています（`cargo deny check licenses`）。
