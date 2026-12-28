@@ -26,11 +26,12 @@ pub fn open_path(path: &Path) -> Result<(), String> {
 mod imp {
     use std::os::windows::ffi::OsStrExt;
     use std::path::{Component, Path, PathBuf, Prefix};
+    use std::sync::Once;
 
     use windows_sys::Win32::Foundation::{ERROR_CANCELLED, ERROR_NO_ASSOCIATION, GetLastError};
     use windows_sys::Win32::System::Com::{
-        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree,
-        CoUninitialize,
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoIncrementMTAUsage, CoInitializeEx,
+        CoTaskMemFree, CoUninitialize,
     };
     use windows_sys::Win32::System::SystemServices::{SFGAO_FOLDER, SFGAO_STREAM};
     use windows_sys::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -40,6 +41,20 @@ mod imp {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
+    /// COM を、プロセスが終わるまで有効なままにする。
+    ///
+    /// COM を保持し続けるスレッドが無いまま、複数のスレッドが初期化と解放を並行して行うと、まれに Windows の
+    /// DLL が `CO_E_SERVER_STOPPING` の例外を処理できず、プロセスごと異常終了する（`ARCHITECTURE.md` DP-UI-14）。
+    fn keep_com_alive() {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            let mut cookie = std::ptr::null_mut();
+            // SAFETY: 出力先は有効なローカル変数。解放しないので、受け取った値は使わない。
+            // 失敗しても、スレッドごとの初期化だけで開けるので、結果は見ない。
+            unsafe { CoIncrementMTAUsage(&mut cookie) };
+        });
+    }
+
     /// このスレッドの COM の初期化。初期化できたときだけ、破棄するときに対で解放する。
     struct Com {
         initialized: bool,
@@ -47,6 +62,7 @@ mod imp {
 
     impl Com {
         fn new() -> Self {
+            keep_com_alive();
             // SAFETY: 予約引数は NULL。成功した呼び出しは `drop` の `CoUninitialize` と対にする。
             let hr = unsafe {
                 CoInitializeEx(
@@ -223,6 +239,7 @@ mod tests {
     use std::os::windows::ffi::OsStringExt;
     use std::path::{Path, PathBuf};
     use windows_sys::Win32::Foundation::{ERROR_CANCELLED, ERROR_NO_ASSOCIATION};
+    use windows_sys::Win32::System::Com::{APTTYPE_MTA, CoGetApartmentType};
     use windows_sys::Win32::UI::Shell::{
         GPFIDL_DEFAULT, SEE_MASK_FLAG_NO_UI, SEE_MASK_IDLIST, SEE_MASK_NOASYNC,
         SHGetPathFromIDListEx,
@@ -447,6 +464,44 @@ mod tests {
         let os = std::io::Error::from_raw_os_error(5).to_string();
         assert!(other.contains(&os), "{other}");
         assert!(other.contains(r"C:\a.zzz"), "{other}");
+    }
+
+    /// COM を保持し続けるスレッドが無いと、`SHParseDisplayName` の並行実行中に、Windows の DLL の中で
+    /// プロセスごと異常終了する（0xc0000409）。開き終わった後も COM が残っていることを確かめる。
+    ///
+    /// ほかのテストが COM を使っている間は、対策が無くても COM が残っているように見えるので、
+    /// このテストだけを子プロセスで動かして判定する。
+    #[test]
+    fn com_stays_alive_after_the_opening_thread_ends() {
+        const CHILD: &str = "OFFICE_GREP_TEST_COM_CHILD";
+        const NAME: &str = "shell_open::tests::com_stays_alive_after_the_opening_thread_ends";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            // 名前が変わると 0 件の実行で成功してしまうので、件数も見る。
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{}\n{stdout}\n{stderr}",
+                output.status
+            );
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let note = file(dir.path(), "note.txt");
+        std::thread::spawn(move || open_path_with(&note, |_| Ok(())))
+            .join()
+            .unwrap()
+            .unwrap();
+        let (mut kind, mut qualifier) = (0, 0);
+        // SAFETY: 出力先はどちらも有効なローカル変数。
+        let hr = unsafe { CoGetApartmentType(&mut kind, &mut qualifier) };
+        // このスレッドは COM を初期化していないので、プロセスに MTA が無ければ CO_E_NOTINITIALIZED になる。
+        assert_eq!((hr, kind), (0, APTTYPE_MTA), "hr = {hr:#x}");
     }
 
     /// 構造体の大きさを 0 にして必ず失敗させるので、何も起動しない。

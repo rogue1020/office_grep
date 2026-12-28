@@ -1833,7 +1833,8 @@ TextEdit の内側の余白は、0.36 ではウィジェット内の固定値 `(
 **壊れ方**: 文字列を渡すと、拡張子のない `README`、フォルダ `docs`、拡張子に空白を含む `memo 1. gaiyo` を開いたときに、隣にある `README.bat` などが起動する（2026-12-26 に Windows 11 で、`ShellExecuteExW` への文字列渡しと、`open` クレート 5.4.5 が使う PowerShell の `Invoke-Item` の両方で再現）。
 **開く前の検査**（`checked_path` と `open_path_with`）: 名前の末尾が `.` か空白のパス（Windows が別の名前に読み替える。`std::path::absolute` も末尾の `.` を落とすので、その前に調べる）、ドライブ文字で始まらないパス、実行系のファイルを断る。最後の 1 つは `open_file` の判定（`docs/SECURITY.md` S-15）との二重の防御で、実行系の拡張子を持つ名前のフォルダは開けるように、フォルダかどうかを PIDL の属性で見る（ディスクを見て調べると、PIDL を取得するまでに同名のファイルへ差し替えられうる）。
 **スレッド**: 警告画面の表示中などに呼び出しが戻らないことがあるので、`app.rs::spawn_open` が専用のスレッドで実行する。失敗は `csv_inbox` に送り、時間で消える通知で出す（`show_error_toast` は表示中の保存エラーの通知を消すので使わない）。
-**回帰テスト**: `shell_open.rs` の `tests`（隣に `.bat` を置き、開く直前の PIDL が元のファイルを指すことを見る。実際には開かない）
+**COM の維持**（`keep_com_alive`）: 最初に開くときに `CoIncrementMTAUsage` を呼び、プロセスが終わるまで COM を有効なままにする。COM を保持し続けるスレッドが無いまま、複数のスレッドが COM の初期化・`SHParseDisplayName`・解放を並行して行うと、まれに `Windows.FileExplorer.Common.dll` の中で `CO_E_SERVER_STOPPING`（0x80080008）の例外が処理されず、プロセスごと異常終了する（終了コード 0xc0000409）。アプリでは winit がメインスレッドで `OleInitialize` を呼んだまま保持するので、この対策が無くても起きないはずだが、それには依存しない。
+**回帰テスト**: `shell_open.rs` の `tests`（隣に `.bat` を置き、開く直前の PIDL が元のファイルを指すことを見る。実際には開かない）。COM の維持は `com_stays_alive_after_the_opening_thread_ends`
 
 #### DP-UI-15: **描画のたびに、結果の件数や本文の長さに比例する処理をしない**（`detail_pane.rs` / `results_toolbar.rs::done_row` / `app.rs::save_data`）
 
