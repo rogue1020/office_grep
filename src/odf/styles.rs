@@ -439,6 +439,35 @@ mod tests {
         }
     }
 
+    /// `office:automatic-styles` か `office:styles` を閉じた後の定義は集めない
+    #[test]
+    fn styles_after_the_end_of_a_container_are_not_collected() {
+        let line = r#"<style:style style:name="T" style:family="text"><style:text-properties style:text-line-through-style="solid"/></style:style>"#;
+
+        let xml = format!(
+            "<office:document-styles {NS}><office:styles></office:styles>{line}</office:document-styles>"
+        );
+        let map = collect_common_styles(&xml).map_err(|t| t.cause).unwrap();
+        assert!(map.0.is_empty(), "styles.xml の office:styles の後ろ");
+
+        let empty = StyleMap::default();
+        for (place, after) in [
+            ("外側", line.to_string()),
+            (
+                "content.xml の office:styles",
+                format!("<office:styles>{line}</office:styles>"),
+            ),
+        ] {
+            let mut styles = Styles::for_content(&empty, true, false);
+            let xml = format!(
+                "<office:document-content {NS}><office:automatic-styles></office:automatic-styles>{after}</office:document-content>"
+            );
+            run_xml_loop(&xml, &mut BorrowedHandler(&mut styles)).unwrap();
+            assert!(styles.automatic.0.is_empty(), "{place}");
+            assert!(styles.common.0.is_empty(), "{place}");
+        }
+    }
+
     #[test]
     fn empty_styles_xml_collects_nothing() {
         let map = collect_common_styles("").map_err(|t| t.cause).unwrap();
