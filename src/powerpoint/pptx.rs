@@ -9,9 +9,10 @@ use crate::hits::{HitList, MAX_HIT_BYTES};
 use crate::opc::{Kind, Package, Unreadable, kind};
 use crate::result::{ItemType, MatchResult};
 use crate::xml_util::{
-    DmlRunState, TextBuffer, Truncated, XmlParseHandler, XmlTruncated, attr_str,
-    collect_attr_values, collect_shape_attr_values, collect_tag_texts, concat_partial,
-    extract_chart_texts, extract_diagram_texts, extract_dml_paragraphs, finish, run_xml_loop,
+    CollectShapeAttrValuesHandler, DmlParagraphHandler, DmlRunState, Partial, Tee, TextBuffer,
+    Truncated, XmlParseHandler, XmlTruncated, attr_str, collect_attr_values, collect_tag_texts,
+    concat_partial, extract_chart_texts, extract_diagram_texts, extract_dml_paragraphs, finish,
+    run_xml_loop,
 };
 use crate::zip_util::{
     Archive, MAX_TOTAL_BYTES, PartFailures, ReadParts, Rels, read_package_doc_props,
@@ -70,6 +71,17 @@ struct HfPlaceholderHandler {
 }
 
 impl HfPlaceholderHandler {
+    fn new(skip_strikethrough: bool) -> Self {
+        Self {
+            skip_strikethrough,
+            results: Vec::new(),
+            in_sp: false,
+            hf_label: None,
+            run: DmlRunState::default(),
+            sp_buf: TextBuffer::default(),
+        }
+    }
+
     /// 開いている図形を閉じ、フッター・ヘッダーで空でなければ結果に加える
     fn end_shape(&mut self) {
         self.in_sp = false;
@@ -125,14 +137,7 @@ pub fn extract_hf_placeholders(
     xml: &str,
     skip_strikethrough: bool,
 ) -> Result<Vec<(ItemType, String)>, Truncated<Vec<(ItemType, String)>>> {
-    let mut handler = HfPlaceholderHandler {
-        skip_strikethrough,
-        results: Vec::new(),
-        in_sp: false,
-        hf_label: None,
-        run: DmlRunState::default(),
-        sp_buf: TextBuffer::default(),
-    };
+    let mut handler = HfPlaceholderHandler::new(skip_strikethrough);
     let r = run_xml_loop(xml, &mut handler);
     finish(r, handler.results)
 }
@@ -159,6 +164,18 @@ struct NonHfParagraphHandler {
 }
 
 impl NonHfParagraphHandler {
+    fn new(skip_strikethrough: bool) -> Self {
+        Self {
+            skip_strikethrough,
+            results: Vec::new(),
+            in_sp: false,
+            is_hf: false,
+            in_para: false,
+            run: DmlRunState::default(),
+            para_buf: TextBuffer::default(),
+        }
+    }
+
     /// 開いている段落を閉じ、空でなければ結果に加える
     fn end_paragraph(&mut self) {
         self.in_para = false;
@@ -214,17 +231,58 @@ pub fn extract_non_hf_paragraphs(
     xml: &str,
     skip_strikethrough: bool,
 ) -> Result<Vec<String>, Truncated<Vec<String>>> {
-    let mut handler = NonHfParagraphHandler {
-        skip_strikethrough,
-        results: Vec::new(),
-        in_sp: false,
-        is_hf: false,
-        in_para: false,
-        run: DmlRunState::default(),
-        para_buf: TextBuffer::default(),
-    };
+    let mut handler = NonHfParagraphHandler::new(skip_strikethrough);
     let r = run_xml_loop(xml, &mut handler);
     finish(r, handler.results)
+}
+
+// ─── 1 回の解析 ───────────────────────────────────────────────────────────
+
+/// スライドを 1 回解析して集めた結果。打ち切られた場合は、どれも部分結果と同じ原因を持つ
+struct SlideParts {
+    paragraphs: Partial<Vec<String>>,
+    descrs: Partial<Vec<String>>,
+    names: Partial<Vec<String>>,
+}
+
+/// スライドの XML を 1 回解析して、段落と図形の代替テキスト・名前を集める
+fn parse_slide(xml: &str, skip_strikethrough: bool, exclude_hidden: bool) -> SlideParts {
+    let shapes =
+        |attr_name| CollectShapeAttrValuesHandler::new(&["cNvPr"], attr_name, exclude_hidden);
+    let mut all = Tee(
+        DmlParagraphHandler::new(skip_strikethrough),
+        Tee(shapes("descr"), shapes("name")),
+    );
+    let r = run_xml_loop(xml, &mut all);
+    let Tee(paragraphs, Tee(descrs, names)) = all;
+    SlideParts {
+        paragraphs: finish(r.clone(), paragraphs.into_results()),
+        descrs: finish(r.clone(), descrs.into_results()),
+        names: finish(r, names.into_results()),
+    }
+}
+
+/// レイアウト・マスターを 1 回解析して集めた結果。打ち切られた場合は、どちらも部分結果と同じ原因を持つ
+struct MasterParts {
+    /// ヘッダー・フッターなどのプレースホルダー
+    placeholders: Partial<Vec<(ItemType, String)>>,
+    /// それ以外の段落
+    paragraphs: Partial<Vec<String>>,
+}
+
+/// レイアウト・マスターを 1 回解析して、`extract_hf_placeholders` と
+/// `extract_non_hf_paragraphs` の結果を集める
+fn parse_master_part(xml: &str, skip_strikethrough: bool) -> MasterParts {
+    let mut all = Tee(
+        HfPlaceholderHandler::new(skip_strikethrough),
+        NonHfParagraphHandler::new(skip_strikethrough),
+    );
+    let r = run_xml_loop(xml, &mut all);
+    let Tee(placeholders, paragraphs) = all;
+    MasterParts {
+        placeholders: finish(r.clone(), placeholders.results),
+        paragraphs: finish(r, paragraphs.results),
+    }
 }
 
 /// スライド・ノートファイル名からスライド番号を取得する
@@ -604,19 +662,14 @@ fn search_pptx_with_limits(
         let section = format!("スライド{}", slide.number);
 
         if let Some(xml) = xml.filter(|_| !hidden) {
-            for para in failures.absorb(
-                slide_name,
-                extract_paragraphs(&xml, criteria.skip_strikethrough),
-            ) {
+            let parts = parse_slide(&xml, criteria.skip_strikethrough, criteria.exclude_hidden);
+            for para in failures.absorb(slide_name, parts.paragraphs) {
                 if let Some(h) = hits.highlight(&para, pattern, criteria.ignore_width()) {
                     hits.push(&section, String::new(), ItemType::Text, h, para);
                 }
             }
 
-            for descr in failures.absorb(
-                slide_name,
-                collect_shape_attr_values(&xml, &["cNvPr"], "descr", criteria.exclude_hidden),
-            ) {
+            for descr in failures.absorb(slide_name, parts.descrs) {
                 if let Some(h) = hits.highlight(&descr, pattern, criteria.ignore_width()) {
                     hits.push(
                         &section,
@@ -628,10 +681,7 @@ fn search_pptx_with_limits(
                 }
             }
 
-            for name in failures.absorb(
-                slide_name,
-                collect_shape_attr_values(&xml, &["cNvPr"], "name", criteria.exclude_hidden),
-            ) {
+            for name in failures.absorb(slide_name, parts.names) {
                 if let Some(h) = hits.highlight(&name, pattern, criteria.ignore_width()) {
                     hits.push(&section, "図形".to_string(), ItemType::ShapeName, h, name);
                 }
@@ -850,13 +900,16 @@ fn search_pptx_with_limits(
             let Some(xml) = failures.read(&mut zf, part_name) else {
                 continue;
             };
-            for (label, text) in failures.absorb(part_name, extract_hf_placeholders(&xml, skip_st))
-            {
+            let MasterParts {
+                placeholders,
+                paragraphs,
+            } = parse_master_part(&xml, skip_st);
+            for (label, text) in failures.absorb(part_name, placeholders) {
                 if let Some(h) = hits.highlight(&text, pattern, criteria.ignore_width()) {
                     hits.push(section, String::new(), label, h, text);
                 }
             }
-            for para in failures.absorb(part_name, extract_non_hf_paragraphs(&xml, skip_st)) {
+            for para in failures.absorb(part_name, paragraphs) {
                 if let Some(h) = hits.highlight(&para, pattern, criteria.ignore_width()) {
                     hits.push(section, String::new(), ItemType::Text, h, para);
                 }
@@ -1577,5 +1630,85 @@ mod total_limit_tests {
             warnings[0].contains("ppt/slides/slide2.xml を読むと、展開後の合計が"),
             "{warnings:?}"
         );
+    }
+}
+
+/// 1 回の解析（`parse_slide`・`parse_master_part`）の結果が、種類ごとに解析した結果と
+/// 一致すること
+#[cfg(test)]
+mod single_pass_tests {
+    use super::*;
+    use crate::xml_util::{collect_shape_attr_values, split_result};
+
+    /// 取り消し線、非表示の図形、フッターとヘッダーのプレースホルダー、改行を含むスライド
+    const SLIDE: &str = concat!(
+        r#"<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" "#,
+        r#"xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" "#,
+        r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><p:cSld><p:spTree>"#,
+        r#"<p:sp><p:nvSpPr><p:cNvPr id="2" name="本文" descr="説明"/></p:nvSpPr><p:txBody>"#,
+        r#"<a:p><a:r><a:t>A&amp;B</a:t></a:r><a:r><a:rPr strike="sngStrike"/><a:t>消</a:t></a:r>"#,
+        r#"<a:br/><a:fld><a:t><![CDATA[<d>]]></a:t></a:fld></a:p></p:txBody></p:sp>"#,
+        r#"<p:sp><p:nvSpPr><p:cNvPr id="3" name="非表示" descr="隠れた説明" hidden="1"/>"#,
+        r#"<p:nvPr><p:ph type="ftr"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>下</a:t></a:r>"#,
+        r#"<a:r><a:rPr strike="dblStrike"/><a:t>消</a:t></a:r></a:p></p:txBody></p:sp>"#,
+        r#"<p:sp><p:nvSpPr><p:nvPr><p:ph type="hdr"/></p:nvPr></p:nvSpPr><p:txBody>"#,
+        r#"<a:p><a:r><a:t>上</a:t></a:r></a:p></p:txBody></p:sp>"#,
+        r#"<mc:AlternateContent><mc:Fallback><p:cNvPr id="4" name="予備" descr="予備の説明"/>"#,
+        r#"</mc:Fallback></mc:AlternateContent></p:spTree></p:cSld></p:sld>"#,
+    );
+
+    fn assert_same(xml: &str, skip_strikethrough: bool, exclude_hidden: bool) {
+        let parts = parse_slide(xml, skip_strikethrough, exclude_hidden);
+        assert_eq!(
+            split_result(parts.paragraphs),
+            split_result(extract_paragraphs(xml, skip_strikethrough)),
+            "{xml}"
+        );
+        for (got, attr_name) in [(parts.descrs, "descr"), (parts.names, "name")] {
+            assert_eq!(
+                split_result(got),
+                split_result(collect_shape_attr_values(
+                    xml,
+                    &["cNvPr"],
+                    attr_name,
+                    exclude_hidden
+                )),
+                "{xml}"
+            );
+        }
+        let master = parse_master_part(xml, skip_strikethrough);
+        assert_eq!(
+            split_result(master.placeholders),
+            split_result(extract_hf_placeholders(xml, skip_strikethrough)),
+            "{xml}"
+        );
+        assert_eq!(
+            split_result(master.paragraphs),
+            split_result(extract_non_hf_paragraphs(xml, skip_strikethrough)),
+            "{xml}"
+        );
+    }
+
+    #[test]
+    fn single_pass_matches_separate_parses_at_every_cut() {
+        for cut in (0..=SLIDE.len()).filter(|&i| SLIDE.is_char_boundary(i)) {
+            for (skip_strikethrough, exclude_hidden) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                assert_same(&SLIDE[..cut], skip_strikethrough, exclude_hidden);
+            }
+        }
+    }
+
+    /// 比較の相手が空同士にならないこと
+    #[test]
+    fn single_pass_collects_every_kind() {
+        let parts = parse_slide(SLIDE, false, false);
+        assert_eq!(parts.paragraphs.unwrap(), ["A&B消\n<d>", "下消", "上"]);
+        assert_eq!(parts.descrs.unwrap(), ["説明", "隠れた説明"]);
+        assert_eq!(parts.names.unwrap(), ["本文", "非表示"]);
+        let master = parse_master_part(SLIDE, false);
+        assert_eq!(master.placeholders.unwrap().len(), 2);
+        assert_eq!(master.paragraphs.unwrap(), ["A&B消<d>"]);
     }
 }

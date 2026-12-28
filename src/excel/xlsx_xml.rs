@@ -7,7 +7,7 @@ use std::rc::Rc;
 use super::xls::col_num_to_letter;
 use crate::xml_ns::FilteringReader;
 use crate::xml_util::{
-    RunFilter, TextBuffer, Truncated, WmlRunState, XmlParseHandler, XmlTruncated,
+    Partial, RunFilter, Tee, TextBuffer, Truncated, WmlRunState, XmlParseHandler, XmlTruncated,
     extract_dml_paragraphs, finish, map_partial, run_xml_loop, run_xml_loop_with, wml_is_on,
 };
 use crate::zip_util::{shorten_middle, shorten_name};
@@ -16,6 +16,20 @@ struct ExtractHfTextHandler<'a> {
     tag: &'a str,
     inside: bool,
     buf: String,
+}
+
+impl<'a> ExtractHfTextHandler<'a> {
+    fn new(tag: &'a str) -> Self {
+        Self {
+            tag,
+            inside: false,
+            buf: String::new(),
+        }
+    }
+
+    fn into_text(self) -> Option<String> {
+        (!self.buf.is_empty()).then_some(self.buf)
+    }
 }
 
 impl XmlParseHandler for ExtractHfTextHandler<'_> {
@@ -36,23 +50,54 @@ impl XmlParseHandler for ExtractHfTextHandler<'_> {
     }
 }
 
-/// ヘッダー/フッター XML タグから文字列を取得
-pub(crate) fn extract_hf_text(
-    xml: &str,
-    tag: &str,
-) -> Result<Option<String>, Truncated<Option<String>>> {
-    let mut handler = ExtractHfTextHandler {
-        tag,
-        inside: false,
-        buf: String::new(),
-    };
+/// ヘッダー・フッターのタグ。[`SheetParts::header_footers`] はこの順に並ぶ
+const HF_TAGS: [&str; 6] = [
+    "oddHeader",
+    "oddFooter",
+    "evenHeader",
+    "evenFooter",
+    "firstHeader",
+    "firstFooter",
+];
+
+/// `HF_TAGS` の 6 種類を集める。開始と終了は、名前が一致するハンドラーにだけ渡す
+/// （シートの要素は多いので、要素ごとに 6 回は呼ばない）
+struct HfTextHandlers([ExtractHfTextHandler<'static>; 6]);
+
+impl HfTextHandlers {
+    fn new() -> Self {
+        Self(HF_TAGS.map(ExtractHfTextHandler::new))
+    }
+
+    fn matching(&mut self, name: &str) -> Option<&mut ExtractHfTextHandler<'static>> {
+        self.0.iter_mut().find(|h| h.tag == name)
+    }
+}
+
+impl XmlParseHandler for HfTextHandlers {
+    fn on_start(&mut self, e: &BytesStart<'_>) {
+        if let Some(h) = self.matching(e.local_name().as_ref()) {
+            h.on_start(e);
+        }
+    }
+    fn on_text(&mut self, text: &str) {
+        for h in &mut self.0 {
+            h.on_text(text);
+        }
+    }
+    fn on_end(&mut self, e: &BytesEnd<'_>) {
+        if let Some(h) = self.matching(e.local_name().as_ref()) {
+            h.on_end(e);
+        }
+    }
+}
+
+/// テスト用: ヘッダー/フッター XML タグから文字列を取得
+#[cfg(test)]
+fn extract_hf_text(xml: &str, tag: &str) -> Result<Option<String>, Truncated<Option<String>>> {
+    let mut handler = ExtractHfTextHandler::new(tag);
     let r = run_xml_loop(xml, &mut handler);
-    let text = if handler.buf.is_empty() {
-        None
-    } else {
-        Some(handler.buf)
-    };
-    finish(r, text)
+    finish(r, handler.into_text())
 }
 
 /// 表示形式の書式文字列（`numFmt` の `formatCode`）が日付・時刻を表すか。
@@ -541,7 +586,7 @@ fn is_cell_address(s: &str) -> bool {
 //    粒度を揃えるため。揃っていないと run をまたぐ語が格納方式次第でヒットしなくなる。
 /// セル単位のスキップ判定に必要な状態。
 ///
-/// `parse_sheet_cells_with_dates`（セル値）と `parse_cell_formulas`（数式）は、
+/// `ParseSheetCellsHandler`（セル値）と `ParseCellFormulasHandler`（数式）は、
 /// 収集する中身は違うが「どのセルを飛ばすか」の判断材料は完全に同じ。
 /// `<col>` / `<row>` / `<c>` の解釈とスキップ条件をここに集約する。
 struct CellContext<'a> {
@@ -632,9 +677,18 @@ impl<'a> CellContext<'a> {
                 self.cell_style = u32::MAX;
                 for attr in e.attributes().flatten() {
                     match attr.key.local_name().as_ref() {
-                        "r" => self.cell_ref = attr_str(&attr),
-                        "t" => self.cell_type = attr_str(&attr),
-                        "s" => self.cell_style = attr_str(&attr).parse().unwrap_or(u32::MAX),
+                        // セルは多いので、番地と型は領域を使い回し、書式番号は複製せずに読む
+                        "r" => set_attr(&mut self.cell_ref, &attr),
+                        "t" => set_attr(&mut self.cell_type, &attr),
+                        "s" => {
+                            let v = &attr.value;
+                            self.cell_style = if v.contains('&') {
+                                attr_str(&attr).parse()
+                            } else {
+                                v.parse()
+                            }
+                            .unwrap_or(u32::MAX);
+                        }
                         _ => {}
                     }
                 }
@@ -670,7 +724,7 @@ impl<'a> CellContext<'a> {
     }
 }
 
-/// `parse_sheet_cells_with_dates` 用ハンドラー
+/// セル値を集めるハンドラー
 ///
 /// inlineStr は `<is>` 配下の run（`<r>`）を `WmlRunState` で収集し、`</c>` で
 /// 1セル1エントリとして確定する。sharedStrings 側が `</si>` で run を連結するのと
@@ -699,6 +753,36 @@ struct ParseSheetCellsHandler<'a> {
     is_buf: String,
     /// `<rPh>`（ふりがな）配下にいるか（「ふりがな（`<rPh>`）の扱い」参照）
     in_rph: bool,
+}
+
+impl<'a> ParseSheetCellsHandler<'a> {
+    fn new(
+        shared_strings: &'a [Rc<str>],
+        exclude_hidden: bool,
+        strike_xf_indices: &'a HashSet<u32>,
+        skip_strikethrough: bool,
+        date_xf_indices: &'a HashSet<u32>,
+    ) -> Self {
+        // hidden row/col filtering は row/col の hidden 属性で行う
+        // exclude_hidden は非表示行/列の話で run 単位の隠し文字ではないため RunFilter には渡さない
+        let filter = RunFilter {
+            skip_strikethrough,
+            exclude_hidden: false,
+        };
+        Self {
+            shared_strings,
+            ctx: CellContext::new(exclude_hidden, strike_xf_indices),
+            date_xf_indices,
+            results: Vec::new(),
+            in_v: false,
+            value_buf: String::new(),
+            in_c: false,
+            filter,
+            run: WmlRunState::new(filter),
+            is_buf: String::new(),
+            in_rph: false,
+        }
+    }
 }
 
 impl XmlParseHandler for ParseSheetCellsHandler<'_> {
@@ -771,7 +855,6 @@ impl XmlParseHandler for ParseSheetCellsHandler<'_> {
                         };
                         self.results.push(SheetCell {
                             cell_ref: self.ctx.cell_ref.clone(),
-                            cell_type: self.ctx.cell_type.clone(),
                             text,
                             is_date: is_number && self.date_xf_indices.contains(&style),
                         });
@@ -788,7 +871,6 @@ impl XmlParseHandler for ParseSheetCellsHandler<'_> {
                 {
                     self.results.push(SheetCell {
                         cell_ref: self.ctx.cell_ref.clone(),
-                        cell_type: self.ctx.cell_type.clone(),
                         text: Rc::from(std::mem::take(&mut self.is_buf)),
                         is_date: false,
                     });
@@ -817,8 +899,34 @@ impl XmlParseHandler for ParseSheetCellsHandler<'_> {
     }
 }
 
-/// テスト用: [`parse_sheet_cells_with_dates`] の日付の判定をしない版。
-/// `(cell_ref, cell_type, text)` の組で返す。
+/// テスト用: セル値を集めながら、集めたセルごとの型（`t` 属性）も記録する。
+/// 型は検索結果に使わないので、`SheetCell` は持たない
+#[cfg(test)]
+struct CellTypeRecorder<'a> {
+    cells: ParseSheetCellsHandler<'a>,
+    types: Vec<String>,
+}
+
+#[cfg(test)]
+impl XmlParseHandler for CellTypeRecorder<'_> {
+    fn on_start(&mut self, e: &BytesStart<'_>) {
+        self.cells.on_start(e);
+    }
+    fn on_text(&mut self, text: &str) {
+        self.cells.on_text(text);
+    }
+    fn on_end(&mut self, e: &BytesEnd<'_>) {
+        self.cells.on_end(e);
+        // セルが増えたときの型が、そのセルの型
+        self.types
+            .resize(self.cells.results.len(), self.cells.ctx.cell_type.clone());
+    }
+    fn on_truncated(&mut self) {
+        self.cells.on_truncated();
+    }
+}
+
+/// テスト用: 日付の判定をせずにセル値を読み、`(cell_ref, cell_type, text)` の組で返す。
 #[cfg(test)]
 fn parse_sheet_cells(
     xml: &str,
@@ -828,44 +936,41 @@ fn parse_sheet_cells(
     skip_strikethrough: bool,
 ) -> Vec<(String, String, String)> {
     let shared_strings: Vec<Rc<str>> = shared_strings.iter().map(|s| Rc::from(&**s)).collect();
-    // returns vec of (cell_ref, cell_type, text_value)。日付の判定は行わない
-    parse_sheet_cells_with_dates(
-        xml,
-        &shared_strings,
-        exclude_hidden,
-        strike_xf_indices,
-        skip_strikethrough,
-        &HashSet::new(),
-    )
-    .unwrap()
-    .into_iter()
-    .map(|c| (c.cell_ref, c.cell_type, c.text.to_string()))
-    .collect()
+    let no_dates = HashSet::new();
+    let mut handler = CellTypeRecorder {
+        cells: ParseSheetCellsHandler::new(
+            &shared_strings,
+            exclude_hidden,
+            strike_xf_indices,
+            skip_strikethrough,
+            &no_dates,
+        ),
+        types: Vec::new(),
+    };
+    run_xml_loop(xml, &mut handler).unwrap();
+    handler
+        .cells
+        .results
+        .into_iter()
+        .zip(handler.types)
+        .map(|(c, cell_type)| (c.cell_ref, cell_type, c.text.to_string()))
+        .collect()
 }
 
 /// シート XML から抽出した 1 セル。
 #[derive(Debug, Clone, PartialEq)]
 pub struct SheetCell {
     pub cell_ref: String,
-    pub cell_type: String,
     /// 格納値（数値セルはシリアル値などの格納値のまま）。
-    /// 共有文字列のセル（`cell_type == "s"`）は、共有文字列テーブルと本文を共有する
+    /// 共有文字列のセル（`t="s"`）は、共有文字列テーブルと本文を共有する
     pub text: Rc<str>,
     /// 日付・時刻の表示形式を持つ数値セルか（呼び出し側が `date_text::date_texts` で照合文字列にする）
     pub is_date: bool,
 }
 
-/// シート XML からセル値を抽出する
-/// inline_string は type="inlineStr"、shared_string は type="s" でインデックス参照
-/// exclude_hidden=true のとき非表示行・列をスキップする
-/// strike_xf_indices: 取り消し線フォントを持つ xf インデックス集合（空=スキップなし）
-/// skip_strikethrough=true のとき inlineStr セル内の `<rPr><strike/>` を持つ run を除外する
-/// date_xf_indices（[`parse_date_xf_indices`]）の書式を持つ数値セルに `is_date` を立てる
-///
-/// `skip_strikethrough` を `exclude_hidden` と隣接させず後ろに置くのは意図的:
-/// 間に `&HashSet<u32>` が挟まるため、2つの bool を取り違えるとコンパイルエラーになる。
-/// bare bool を受けて内部で `RunFilter` を組むのは `parse_shared_strings` と同じ形。
-pub(crate) fn parse_sheet_cells_with_dates(
+/// テスト用: シート XML からセル値を抽出する（引数の意味は [`parse_sheet`] と同じ）
+#[cfg(test)]
+fn parse_sheet_cells_with_dates(
     xml: &str,
     shared_strings: &[Rc<str>],
     exclude_hidden: bool,
@@ -873,31 +978,98 @@ pub(crate) fn parse_sheet_cells_with_dates(
     skip_strikethrough: bool,
     date_xf_indices: &HashSet<u32>,
 ) -> Result<Vec<SheetCell>, Truncated<Vec<SheetCell>>> {
-    // hidden row/col filtering は row/col の hidden 属性で行う
-    // exclude_hidden は非表示行/列の話で run 単位の隠し文字ではないため RunFilter には渡さない
-    let filter = RunFilter {
-        skip_strikethrough,
-        exclude_hidden: false,
-    };
-    let mut handler = ParseSheetCellsHandler {
+    let mut handler = ParseSheetCellsHandler::new(
         shared_strings,
-        ctx: CellContext::new(exclude_hidden, strike_xf_indices),
+        exclude_hidden,
+        strike_xf_indices,
+        skip_strikethrough,
         date_xf_indices,
-        results: Vec::new(),
-        in_v: false,
-        value_buf: String::new(),
-        in_c: false,
-        filter,
-        run: WmlRunState::new(filter),
-        is_buf: String::new(),
-        in_rph: false,
-    };
+    );
     let r = run_xml_loop(xml, &mut handler);
     finish(r, handler.results)
 }
 
+/// シート 1 枚を 1 回解析して集めた結果。打ち切られた場合は、どれも部分結果と同じ原因を持つ
+pub(crate) struct SheetParts {
+    pub cells: Partial<Vec<SheetCell>>,
+    /// `include_formulas` のときだけ `Some`
+    pub formulas: Option<SheetFormulas>,
+    /// `HF_TAGS` の順（奇数ページ・偶数ページ・先頭ページの、ヘッダーとフッター）
+    pub header_footers: [Partial<Option<String>>; 6],
+}
+
+/// 数式を検索するときだけ集めるもの
+pub(crate) struct SheetFormulas {
+    /// `(cell_ref, formula_text)`
+    pub cells: Partial<Vec<(String, String)>>,
+    /// `(sqref, formula_text)`。1 cfRule = 1 件
+    pub conditional_formats: Partial<Vec<(String, String)>>,
+    /// `(sqref, formula_text)`。1 dataValidation = 1 件
+    pub data_validations: Partial<Vec<(String, String)>>,
+}
+
+/// シート XML を 1 回解析して、検索する内容を集める。
+/// inline_string は type="inlineStr"、shared_string は type="s" でインデックス参照
+/// exclude_hidden=true のとき非表示行・列をスキップする
+/// strike_xf_indices: 取り消し線フォントを持つ xf インデックス集合（空=スキップなし）
+/// skip_strikethrough=true のとき inlineStr セル内の `<rPr><strike/>` を持つ run を除外する
+/// date_xf_indices（[`parse_date_xf_indices`]）の書式を持つ数値セルに `is_date` を立てる
+/// include_formulas=false のときは、数式・条件付き書式・入力規則のハンドラーを動かさない
+///
+/// `skip_strikethrough` を `exclude_hidden` と隣接させず後ろに置くのは意図的:
+/// 間に `&HashSet<u32>` が挟まるため、2つの bool を取り違えるとコンパイルエラーになる。
+/// bare bool を受けて内部で `RunFilter` を組むのは `parse_shared_strings` と同じ形。
+pub(crate) fn parse_sheet(
+    xml: &str,
+    shared_strings: &[Rc<str>],
+    exclude_hidden: bool,
+    strike_xf_indices: &HashSet<u32>,
+    skip_strikethrough: bool,
+    date_xf_indices: &HashSet<u32>,
+    include_formulas: bool,
+) -> SheetParts {
+    let cells = ParseSheetCellsHandler::new(
+        shared_strings,
+        exclude_hidden,
+        strike_xf_indices,
+        skip_strikethrough,
+        date_xf_indices,
+    );
+    let formulas = include_formulas.then(|| {
+        Tee(
+            ParseCellFormulasHandler::new(exclude_hidden, strike_xf_indices),
+            Tee(
+                ParseConditionalFormatsHandler::default(),
+                ParseDataValidationsHandler::default(),
+            ),
+        )
+    });
+    let mut all = Tee(cells, Tee(HfTextHandlers::new(), formulas));
+    let r = run_xml_loop(xml, &mut all);
+    let Tee(cells, Tee(header_footers, formulas)) = all;
+    SheetParts {
+        cells: finish(r.clone(), cells.results),
+        formulas: formulas.map(|Tee(cells, Tee(conditional, validations))| SheetFormulas {
+            cells: finish(r.clone(), cells.results),
+            conditional_formats: finish(r.clone(), conditional.results),
+            data_validations: finish(r.clone(), validations.results),
+        }),
+        header_footers: header_footers.0.map(|h| finish(r.clone(), h.into_text())),
+    }
+}
+
 fn attr_str(a: &quick_xml::events::attributes::Attribute<'_>) -> String {
     crate::xml_util::attr_str(&a.value)
+}
+
+/// [`attr_str`] と同じ内容を、`buf` の領域を使い回して入れる
+fn set_attr(buf: &mut String, a: &quick_xml::events::attributes::Attribute<'_>) {
+    if a.value.contains('&') {
+        *buf = attr_str(a);
+    } else {
+        buf.clear();
+        buf.push_str(&a.value);
+    }
 }
 
 // 状態遷移:
@@ -908,12 +1080,23 @@ fn attr_str(a: &quick_xml::events::attributes::Attribute<'_>) -> String {
 //   text          → in_f のとき formula_buf に蓄積
 //   </f>         → in_f=false
 // </c>           → formula_buf が空でなければ非表示/取り消し線チェック後に results に push
-/// `parse_cell_formulas` 用ハンドラー
+/// セルの数式を集めるハンドラー
 struct ParseCellFormulasHandler<'a> {
     ctx: CellContext<'a>,
     results: Vec<(String, String)>,
     in_f: bool,
     formula_buf: String,
+}
+
+impl<'a> ParseCellFormulasHandler<'a> {
+    fn new(exclude_hidden: bool, strike_xf_indices: &'a HashSet<u32>) -> Self {
+        Self {
+            ctx: CellContext::new(exclude_hidden, strike_xf_indices),
+            results: Vec::new(),
+            in_f: false,
+            formula_buf: String::new(),
+        }
+    }
 }
 
 impl XmlParseHandler for ParseCellFormulasHandler<'_> {
@@ -951,22 +1134,18 @@ impl XmlParseHandler for ParseCellFormulasHandler<'_> {
     }
 }
 
-/// シート XML からセル数式テキストを抽出する
+/// テスト用: シート XML からセル数式テキストを抽出する
 /// 戻り値: Vec<(cell_ref, formula_text)>
 /// exclude_hidden=true のとき非表示行・列をスキップする
 /// strike_xf_indices に含まれるスタイルのセルをスキップする
+#[cfg(test)]
 #[allow(clippy::type_complexity)] // T を 2 回書く Result<T, Truncated<T>>。別名にすると cargo-mutants が戻り値を Result と認識できない（DP-XML-9）
-pub(crate) fn parse_cell_formulas(
+fn parse_cell_formulas(
     xml: &str,
     exclude_hidden: bool,
     strike_xf_indices: &HashSet<u32>,
 ) -> Result<Vec<(String, String)>, Truncated<Vec<(String, String)>>> {
-    let mut handler = ParseCellFormulasHandler {
-        ctx: CellContext::new(exclude_hidden, strike_xf_indices),
-        results: Vec::new(),
-        in_f: false,
-        formula_buf: String::new(),
-    };
+    let mut handler = ParseCellFormulasHandler::new(exclude_hidden, strike_xf_indices);
     let r = run_xml_loop(xml, &mut handler);
     finish(r, handler.results)
 }
@@ -980,7 +1159,8 @@ pub(crate) fn parse_cell_formulas(
 //   </cfRule>             → in_cf_rule=false, formula_parts を ", " で結合して results に push
 //                           （<formula> を持たない cfRule はスキップ）
 // </conditionalFormatting>→ in_cf=false
-/// `parse_conditional_formats` 用ハンドラー
+/// 条件付き書式の数式を集めるハンドラー
+#[derive(Default)]
 struct ParseConditionalFormatsHandler {
     results: Vec<(String, String)>,
     current_sqref: String,
@@ -1050,22 +1230,15 @@ impl XmlParseHandler for ParseConditionalFormatsHandler {
     }
 }
 
-/// シート XML から条件付き書式ルールの数式テキストを抽出する
+/// テスト用: シート XML から条件付き書式ルールの数式テキストを抽出する
 /// 戻り値: Vec<(sqref, formula_text)>
 /// 1 cfRule = 1 件。<formula> 複数（between 等）は ", " で連結する。
+#[cfg(test)]
 #[allow(clippy::type_complexity)] // T を 2 回書く Result<T, Truncated<T>>。別名にすると cargo-mutants が戻り値を Result と認識できない（DP-XML-9）
-pub(crate) fn parse_conditional_formats(
+fn parse_conditional_formats(
     xml: &str,
 ) -> Result<Vec<(String, String)>, Truncated<Vec<(String, String)>>> {
-    let mut handler = ParseConditionalFormatsHandler {
-        results: Vec::new(),
-        current_sqref: String::new(),
-        in_cf: false,
-        in_cf_rule: false,
-        in_formula: false,
-        formula_parts: Vec::new(),
-        formula_buf: TextBuffer::default(),
-    };
+    let mut handler = ParseConditionalFormatsHandler::default();
     let r = run_xml_loop(xml, &mut handler);
     finish(r, handler.results)
 }
@@ -1329,7 +1502,8 @@ pub(crate) fn parse_defined_names(
     finish(r, handler.results)
 }
 
-/// `parse_data_validations` 用ハンドラー
+/// 入力規則の数式を集めるハンドラー
+#[derive(Default)]
 struct ParseDataValidationsHandler {
     results: Vec<(String, String)>,
     current_sqref: String,
@@ -1386,22 +1560,16 @@ impl XmlParseHandler for ParseDataValidationsHandler {
     }
 }
 
-/// シート XML から入力規則（dataValidation）の formula1/formula2 テキストを抽出する。
+/// テスト用: シート XML から入力規則（dataValidation）の formula1/formula2 テキストを抽出する。
 /// 戻り値: Vec<(sqref, formula_text)>。1 dataValidation = 1 件。
 /// formula1・formula2 の両方がある場合（between 等）は ", " で連結する
 /// （`parse_conditional_formats` と同じ規約）。
+#[cfg(test)]
 #[allow(clippy::type_complexity)] // T を 2 回書く Result<T, Truncated<T>>。別名にすると cargo-mutants が戻り値を Result と認識できない（DP-XML-9）
-pub(crate) fn parse_data_validations(
+fn parse_data_validations(
     xml: &str,
 ) -> Result<Vec<(String, String)>, Truncated<Vec<(String, String)>>> {
-    let mut handler = ParseDataValidationsHandler {
-        results: Vec::new(),
-        current_sqref: String::new(),
-        in_dv: false,
-        in_formula: false,
-        formula_parts: Vec::new(),
-        formula_buf: TextBuffer::default(),
-    };
+    let mut handler = ParseDataValidationsHandler::default();
     let r = run_xml_loop(xml, &mut handler);
     finish(r, handler.results)
 }
@@ -3009,6 +3177,160 @@ mod xml_loop_migration_characterization {
         let xml = drawing_xml(body) + DRAWING_END;
         assert_eq!(extract_drawing_texts(&xml, true).unwrap(), vec!["検索"]);
         assert_eq!(extract_drawing_texts(&xml, false).unwrap(), vec!["検XX索"]);
+    }
+}
+
+/// 1 回の解析（`parse_sheet`）の結果が、種類ごとに解析した結果と一致すること
+#[cfg(test)]
+mod single_pass_tests {
+    use super::*;
+    use crate::xml_util::split_result;
+
+    /// 集めるものをすべて含むシート。非表示の行と列、取り消し線のセルと run、
+    /// 実体参照、CDATA、空要素を混ぜる
+    const SHEET: &str = concat!(
+        r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
+        r#"<cols><col min="4" max="4" hidden="1"/></cols><sheetData>"#,
+        r#"<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" s="1"><f>SUM(A1)&amp;"x"</f><v>46113</v></c>"#,
+        r#"<c r="C1" t="inlineStr"><is><r><t>A&amp;B</t></r><r><rPr><strike/></rPr><t>del</t></r><rPh><t>ヨミ</t></rPh></is></c>"#,
+        r#"<c r="D1" t="str"><f>列</f><v><![CDATA[<hidden col>]]></v></c></row>"#,
+        r#"<row r="2" hidden="1"><c r="A2"><f>行</f><v>2</v></c></row>"#,
+        r#"<row r="3"><c s="2"><f>取消</f><v>3</v></c><c><v/></c><c t="n"><v>4</v></c></row>"#,
+        r#"</sheetData><conditionalFormatting sqref="A1:B2"><cfRule><formula>A1&gt;1</formula><formula>2</formula></cfRule></conditionalFormatting>"#,
+        r#"<dataValidations><dataValidation sqref="C1"><formula1>1</formula1><formula2>9</formula2></dataValidation></dataValidations>"#,
+        r#"<headerFooter><oddHeader>&amp;L奇数上</oddHeader><oddFooter>奇数下</oddFooter><evenHeader>偶数上</evenHeader>"#,
+        r#"<evenFooter>偶数下</evenFooter><firstHeader><![CDATA[先頭上]]></firstHeader><firstFooter>先頭下</firstFooter></headerFooter>"#,
+        r#"</worksheet>"#,
+    );
+
+    /// `xml` の 1 回の解析と、種類ごとの解析を比べる
+    fn assert_same(xml: &str, exclude_hidden: bool, skip_strikethrough: bool) {
+        let shared: Vec<Rc<str>> = vec![Rc::from("共有")];
+        let strike = if skip_strikethrough {
+            HashSet::from([2])
+        } else {
+            HashSet::new()
+        };
+        let dates = HashSet::from([1]);
+        let parts = parse_sheet(
+            xml,
+            &shared,
+            exclude_hidden,
+            &strike,
+            skip_strikethrough,
+            &dates,
+            true,
+        );
+        assert_eq!(
+            split_result(parts.cells),
+            split_result(parse_sheet_cells_with_dates(
+                xml,
+                &shared,
+                exclude_hidden,
+                &strike,
+                skip_strikethrough,
+                &dates,
+            )),
+            "{xml}"
+        );
+        let formulas = parts.formulas.unwrap();
+        assert_eq!(
+            split_result(formulas.cells),
+            split_result(parse_cell_formulas(xml, exclude_hidden, &strike)),
+            "{xml}"
+        );
+        assert_eq!(
+            split_result(formulas.conditional_formats),
+            split_result(parse_conditional_formats(xml)),
+            "{xml}"
+        );
+        assert_eq!(
+            split_result(formulas.data_validations),
+            split_result(parse_data_validations(xml)),
+            "{xml}"
+        );
+        for (tag, got) in HF_TAGS.iter().zip(parts.header_footers) {
+            assert_eq!(
+                split_result(got),
+                split_result(extract_hf_text(xml, tag)),
+                "{tag}: {xml}"
+            );
+        }
+    }
+
+    #[test]
+    fn single_pass_matches_separate_parses_at_every_cut() {
+        for cut in (0..=SHEET.len()).filter(|&i| SHEET.is_char_boundary(i)) {
+            for (exclude_hidden, skip_strikethrough) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                assert_same(&SHEET[..cut], exclude_hidden, skip_strikethrough);
+            }
+        }
+    }
+
+    /// 比較の相手が空同士にならないこと
+    #[test]
+    fn single_pass_collects_every_kind() {
+        let none = HashSet::new();
+        let shared: Vec<Rc<str>> = vec![Rc::from("共有")];
+        let parts = parse_sheet(SHEET, &shared, false, &none, false, &none, true);
+        assert_eq!(parts.cells.unwrap().len(), 7);
+        let formulas = parts.formulas.unwrap();
+        assert_eq!(formulas.cells.unwrap().len(), 4);
+        assert_eq!(formulas.conditional_formats.unwrap().len(), 1);
+        assert_eq!(formulas.data_validations.unwrap().len(), 1);
+        for text in parts.header_footers {
+            assert!(text.unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn formulas_are_not_collected_unless_requested() {
+        let none = HashSet::new();
+        let parts = parse_sheet(SHEET, &[], false, &none, false, &none, false);
+        assert!(parts.formulas.is_none());
+    }
+
+    #[test]
+    fn set_attr_replaces_the_previous_contents() {
+        use quick_xml::events::attributes::Attribute;
+        let mut buf = String::from("前の値");
+        // `Attribute::from` は値をエスケープするので、`A&B` の格納値は `A&amp;B` になる
+        for value in ["B2", "A&B", ""] {
+            let attr = Attribute::from(("r", std::borrow::Cow::Borrowed(value)));
+            set_attr(&mut buf, &attr);
+            assert_eq!(buf, value);
+        }
+    }
+
+    /// 番地と型の領域は使い回すので、前のセルの値が残らないこと。参照は戻して読む
+    #[test]
+    fn cell_attributes_do_not_carry_over_to_the_next_cell() {
+        let xml = r#"<worksheet><row r="1"><c r="AA1" t="inlineStr" s="1"><is><t>x</t></is></c><c r="B&#49;" t="&#115;" s="&#49;"><v>0</v></c><c r="C1"><v>7</v></c><c s="&#49;"><v>8</v></c></row></worksheet>"#;
+        let shared: Vec<Rc<str>> = vec![Rc::from("共有")];
+        let cells = parse_sheet_cells_with_dates(
+            xml,
+            &shared,
+            false,
+            &HashSet::new(),
+            false,
+            &HashSet::from([1]),
+        )
+        .unwrap();
+        let got: Vec<(&str, &str, bool)> = cells
+            .iter()
+            .map(|c| (c.cell_ref.as_str(), &*c.text, c.is_date))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("AA1", "x", false),
+                ("B1", "共有", false),
+                ("C1", "7", false),
+                ("D1", "8", true),
+            ]
+        );
     }
 }
 

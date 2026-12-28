@@ -19,6 +19,19 @@ pub(crate) fn decode_bytes(bytes: &[u8]) -> String {
         return s.into_owned();
     }
 
+    // ESC を含まない正しい UTF-8 なら、判定器の答えは UTF-8（か、同じ結果になる ASCII）に決まる。
+    // ESC を含むものは ISO-2022-JP の可能性があるので、判定器に任せる
+    if !bytes.contains(&0x1b)
+        && let Ok(s) = std::str::from_utf8(bytes)
+    {
+        // encoding_rs の decode() と同じく、BOM は 1 つだけ除く
+        return s.strip_prefix('\u{feff}').unwrap_or(s).to_owned();
+    }
+    decode_detected(bytes)
+}
+
+/// 判定器で文字コードを推定してデコードする。UTF-16 の BOM は呼び出し側で処理しておく
+fn decode_detected(bytes: &[u8]) -> String {
     // UTF-8（BOM付き含む）・Shift-JIS・EUC-JP 等は chardetng に委ねる
     // allow_utf8=true により有効な UTF-8 は UTF-8 として検出される
     // UTF-8 BOM は encoding_rs の decode() が自動的に strip する
@@ -145,10 +158,70 @@ mod tests {
         assert_eq!(decode_bytes(&bytes), "テスト");
     }
 
+    // ASCII だけの本文はそのまま返す
+    #[test]
+    fn decode_ascii() {
+        assert_eq!(
+            decode_bytes(b"plain ascii\r\nline2"),
+            "plain ascii\r\nline2"
+        );
+    }
+
+    // ISO-2022-JP は全バイトが ASCII の範囲なので、UTF-8 としても正しい。ESC を含むので判定器が扱う
+    #[test]
+    fn decode_iso_2022_jp() {
+        assert_eq!(decode_bytes(b"\x1b$B%F%9%H\x1b(B abc"), "テスト abc");
+    }
+
+    // UTF-8 BOM は 1 つだけ除く。2 つ目は本文の文字
+    #[test]
+    fn decode_utf8_removes_only_one_bom() {
+        assert_eq!(decode_bytes("\u{feff}\u{feff}あ".as_bytes()), "\u{feff}あ");
+    }
+
+    // 末尾が文字の途中で切れた UTF-8 は、判定器の結果と同じ
+    #[test]
+    fn decode_truncated_utf8_is_left_to_the_detector() {
+        let bytes = &"日本語の文章です。日本語の文章です".as_bytes()[..50];
+        assert!(std::str::from_utf8(bytes).is_err());
+        assert_eq!(decode_bytes(bytes), decode_detected(bytes));
+    }
+
     // 空バイト列は空文字列を返す
     #[test]
     fn decode_empty_bytes() {
         assert_eq!(decode_bytes(&[]), "");
+    }
+}
+
+/// 判定器を通さない分岐が、判定器だけの結果と変わらないこと
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// 正しい UTF-8 になりやすい断片と、そうでないバイト列を混ぜた入力
+    fn bytes() -> impl Strategy<Value = Vec<u8>> {
+        let piece = prop_oneof![
+            any::<String>().prop_map(String::into_bytes),
+            "[ -~\r\n\t]{0,16}".prop_map(String::into_bytes),
+            "[ぁ-ん亜-腕a-z é€]{0,8}".prop_map(String::into_bytes),
+            prop::collection::vec(any::<u8>(), 0..8),
+            Just(b"\xEF\xBB\xBF".to_vec()),
+            Just(b"\x1b$B".to_vec()),
+            Just(b"\x1b(B".to_vec()),
+            Just(vec![0]),
+        ];
+        prop::collection::vec(piece, 0..6).prop_map(|pieces| pieces.concat())
+    }
+
+    proptest! {
+        #[test]
+        fn utf8_shortcut_matches_the_detector(bytes in bytes()) {
+            // UTF-16 の BOM は、どちらの分岐より前に処理する
+            prop_assume!(!bytes.starts_with(b"\xFF\xFE") && !bytes.starts_with(b"\xFE\xFF"));
+            prop_assert_eq!(decode_bytes(&bytes), decode_detected(&bytes));
+        }
     }
 }
 

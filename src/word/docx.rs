@@ -9,8 +9,8 @@ use crate::hits::{HitList, MAX_HIT_BYTES};
 use crate::opc::{Package, kind};
 use crate::result::{ItemType, MatchResult};
 use crate::xml_util::{
-    RunFilter, TextBuffer, Truncated, WmlRunState, XmlParseHandler, attr_str,
-    collect_shape_attr_values, extract_chart_texts, extract_diagram_texts, finish, run_xml_loop,
+    CollectShapeAttrValuesHandler, Partial, RunFilter, Tee, TextBuffer, Truncated, WmlRunState,
+    XmlParseHandler, attr_str, extract_chart_texts, extract_diagram_texts, finish, run_xml_loop,
 };
 use crate::zip_util::{Archive, MAX_TOTAL_BYTES, PartFailures, read_package_doc_props};
 
@@ -35,6 +35,17 @@ struct ParagraphHandler {
 }
 
 impl ParagraphHandler {
+    fn new(filter: RunFilter) -> Self {
+        Self {
+            paragraphs: Vec::new(),
+            in_para: false,
+            in_table: 0,
+            run: WmlRunState::new(filter),
+            para_buf: TextBuffer::default(),
+            outer: Vec::new(),
+        }
+    }
+
     /// 段落の状態を退避して、空の状態にする
     fn save_paragraph(&mut self) {
         let in_para = std::mem::take(&mut self.in_para);
@@ -99,14 +110,7 @@ pub fn extract_paragraphs(
     xml: &str,
     filter: RunFilter,
 ) -> Result<Vec<String>, Truncated<Vec<String>>> {
-    let mut handler = ParagraphHandler {
-        paragraphs: Vec::new(),
-        in_para: false,
-        in_table: 0,
-        run: WmlRunState::new(filter),
-        para_buf: TextBuffer::default(),
-        outer: Vec::new(),
-    };
+    let mut handler = ParagraphHandler::new(filter);
     finish(run_xml_loop(xml, &mut handler), handler.paragraphs)
 }
 
@@ -144,6 +148,23 @@ struct TableCellHandler {
     run: WmlRunState,
     cell_buf: TextBuffer,
     frames: Vec<TableCellFrame>,
+}
+
+impl TableCellHandler {
+    fn new(filter: RunFilter) -> Self {
+        Self {
+            results: Vec::new(),
+            table_idx: 0,
+            row_idx: 0,
+            col_idx: 0,
+            in_table: 0,
+            in_row: false,
+            in_cell: false,
+            run: WmlRunState::new(filter),
+            cell_buf: TextBuffer::default(),
+            frames: Vec::new(),
+        }
+    }
 }
 
 impl XmlParseHandler for TableCellHandler {
@@ -241,18 +262,7 @@ pub fn extract_table_cells(
     xml: &str,
     filter: RunFilter,
 ) -> Result<Vec<(usize, usize, usize, String)>, Truncated<Vec<(usize, usize, usize, String)>>> {
-    let mut handler = TableCellHandler {
-        results: Vec::new(),
-        table_idx: 0,
-        row_idx: 0,
-        col_idx: 0,
-        in_table: 0,
-        in_row: false,
-        in_cell: false,
-        run: WmlRunState::new(filter),
-        cell_buf: TextBuffer::default(),
-        frames: Vec::new(),
-    };
+    let mut handler = TableCellHandler::new(filter);
     finish(run_xml_loop(xml, &mut handler), handler.results)
 }
 
@@ -266,6 +276,17 @@ struct TextBoxHandler {
     in_txbx: usize,
     run: WmlRunState,
     txbx_buf: TextBuffer,
+}
+
+impl TextBoxHandler {
+    fn new(filter: RunFilter) -> Self {
+        Self {
+            results: Vec::new(),
+            in_txbx: 0,
+            run: WmlRunState::new(filter),
+            txbx_buf: TextBuffer::default(),
+        }
+    }
 }
 
 impl XmlParseHandler for TextBoxHandler {
@@ -302,15 +323,11 @@ impl XmlParseHandler for TextBoxHandler {
     }
 }
 
-/// テキストボックス (<wps:txbx> 内の <w:t>) を抽出する
+/// テスト用: テキストボックス (<wps:txbx> 内の <w:t>) を抽出する
 /// `filter` に該当する run（取り消し線・隠し文字）のテキストは除外する
+#[cfg(test)]
 fn extract_textboxes(xml: &str, filter: RunFilter) -> Result<Vec<String>, Truncated<Vec<String>>> {
-    let mut handler = TextBoxHandler {
-        results: Vec::new(),
-        in_txbx: 0,
-        run: WmlRunState::new(filter),
-        txbx_buf: TextBuffer::default(),
-    };
+    let mut handler = TextBoxHandler::new(filter);
     finish(run_xml_loop(xml, &mut handler), handler.results)
 }
 
@@ -383,6 +400,7 @@ fn extract_comments(xml: &str) -> Result<Vec<String>, Truncated<Vec<String>>> {
 //   text          → in_del_text のとき t_buf に蓄積
 //   </w:delText> → in_del_text=false, del_buf に t_buf を push
 // </w:del>       → in_del=false, del_buf を results に push
+#[derive(Default)]
 struct TrackedDeletionHandler {
     results: Vec<String>,
     in_del: bool,
@@ -431,15 +449,10 @@ impl XmlParseHandler for TrackedDeletionHandler {
     }
 }
 
-/// 変更履歴の削除テキストを抽出する (w:del/w:delText)
+/// テスト用: 変更履歴の削除テキストを抽出する (w:del/w:delText)
+#[cfg(test)]
 fn extract_tracked_deletions(xml: &str) -> Result<Vec<String>, Truncated<Vec<String>>> {
-    let mut handler = TrackedDeletionHandler {
-        results: Vec::new(),
-        in_del: false,
-        in_del_text: false,
-        del_buf: TextBuffer::default(),
-        t_buf: String::new(),
-    };
+    let mut handler = TrackedDeletionHandler::default();
     finish(run_xml_loop(xml, &mut handler), handler.results)
 }
 
@@ -458,7 +471,7 @@ struct Field {
 //   text          → in_instr のとき instr に蓄積
 // </w:instrText> → 一番内側のフィールドがコードの部分なら、そのコードに連結する。
 //                  フィールドの外と結果の部分では、1 要素を 1 つのコードとして読む
-// 最後まで end のないフィールドのコードは、extract_field_code_texts が最後に確定する
+// 最後まで end のないフィールドのコードは、FieldCodeHandler::into_results が最後に確定する
 #[derive(Default)]
 struct FieldCodeHandler {
     results: Vec<String>,
@@ -475,6 +488,18 @@ impl FieldCodeHandler {
         {
             self.results.extend(field_argument(&field.code));
         }
+    }
+
+    /// 集めた引数。`end` のないフィールドの、確定していないコードもここで読む
+    /// （正常に終わった XML でも起きる）
+    fn into_results(mut self) -> Vec<String> {
+        self.results.extend(
+            self.fields
+                .iter()
+                .filter(|field| field.in_code)
+                .filter_map(|field| field_argument(&field.code)),
+        );
+        self.results
     }
 }
 
@@ -536,24 +561,77 @@ fn field_argument(code: &str) -> Option<String> {
     Some(rest[start..end].to_string())
 }
 
-/// `w:instrText` のうち HYPERLINK/XE フィールドコードから引数
+/// テスト用: `w:instrText` のうち HYPERLINK/XE フィールドコードから引数
 /// （URL・索引語）のみを抽出する。複数の run に分かれたコードは連結する。
 /// TOC/PAGEREF/SEQ/REF 等の構造用フィールドコードは対象外
 /// （実データ調査で無価値なノイズと確認済み。詳細は
 /// `tests/integration/gif_realworld.rs::gif_smoke_docx_pagerefs_are_not_indexed_as_field_code` 参照）。
 ///
 /// 打ち切られた場合の `partial` には、閉じていないフィールドの、読めたコードの分も含める。
+#[cfg(test)]
 fn extract_field_code_texts(xml: &str) -> Result<Vec<String>, Truncated<Vec<String>>> {
     let mut handler = FieldCodeHandler::default();
     let r = run_xml_loop(xml, &mut handler);
-    // `end` のないフィールドの、確定していないコード（正常に終わった XML でも起きる）
-    let open = std::mem::take(&mut handler.fields);
-    handler.results.extend(
-        open.iter()
-            .filter(|field| field.in_code)
-            .filter_map(|field| field_argument(&field.code)),
+    finish(r, handler.into_results())
+}
+
+/// 本文を 1 回解析して集めた結果。打ち切られた場合は、どれも部分結果と同じ原因を持つ
+struct BodyParts {
+    paragraphs: Partial<Vec<String>>,
+    /// `(table_idx, row_idx, col_idx, text)`
+    cells: Partial<Vec<(usize, usize, usize, String)>>,
+    textboxes: Partial<Vec<String>>,
+    fields: Partial<Vec<String>>,
+    descrs: Partial<Vec<String>>,
+    names: Partial<Vec<String>>,
+    deletions: Partial<Vec<String>>,
+}
+
+/// 本文の XML を 1 回解析して、検索する内容を集める
+fn parse_body(xml: &str, filter: RunFilter, exclude_hidden: bool) -> BodyParts {
+    let shapes =
+        |attr_name| CollectShapeAttrValuesHandler::new(&["docPr"], attr_name, exclude_hidden);
+    let mut all = Tee(
+        Tee(ParagraphHandler::new(filter), TableCellHandler::new(filter)),
+        Tee(
+            Tee(TextBoxHandler::new(filter), FieldCodeHandler::default()),
+            Tee(
+                Tee(shapes("descr"), shapes("name")),
+                TrackedDeletionHandler::default(),
+            ),
+        ),
     );
-    finish(r, handler.results)
+    let r = run_xml_loop(xml, &mut all);
+    let Tee(Tee(paragraphs, cells), Tee(Tee(textboxes, fields), Tee(Tee(descrs, names), dels))) =
+        all;
+    BodyParts {
+        paragraphs: finish(r.clone(), paragraphs.paragraphs),
+        cells: finish(r.clone(), cells.results),
+        textboxes: finish(r.clone(), textboxes.results),
+        fields: finish(r.clone(), fields.into_results()),
+        descrs: finish(r.clone(), descrs.into_results()),
+        names: finish(r.clone(), names.into_results()),
+        deletions: finish(r, dels.results),
+    }
+}
+
+/// 本文以外の本文形式のパートを 1 回解析して集めた結果。打ち切られた場合は、どちらも部分結果と同じ原因を持つ
+struct StoryParts {
+    paragraphs: Partial<Vec<String>>,
+    /// (表の番号, 行の番号, 列の番号, 内容)
+    cells: Partial<Vec<(usize, usize, usize, String)>>,
+}
+
+/// 本文以外の本文形式のパート（ヘッダー・フッター・脚注・文末脚注・文書パーツ）を
+/// 1 回解析して、段落と表のセルを集める
+fn parse_story(xml: &str, filter: RunFilter) -> StoryParts {
+    let mut all = Tee(ParagraphHandler::new(filter), TableCellHandler::new(filter));
+    let r = run_xml_loop(xml, &mut all);
+    let Tee(paragraphs, cells) = all;
+    StoryParts {
+        paragraphs: finish(r.clone(), paragraphs.paragraphs),
+        cells: finish(r, cells.results),
+    }
 }
 
 /// .docx / .docm / .dotx / .dotm ファイルを検索する
@@ -636,8 +714,9 @@ fn search_docx_with_limits(
         );
     }
     if let Some(doc_xml) = failures.read(&mut zf, &body) {
+        let parts = parse_body(&doc_xml, filter, criteria.exclude_hidden);
         for (i, para) in failures
-            .absorb(&body, extract_paragraphs(&doc_xml, filter))
+            .absorb(&body, parts.paragraphs)
             .into_iter()
             .enumerate()
         {
@@ -648,9 +727,7 @@ fn search_docx_with_limits(
                 &para,
             );
         }
-        for (t_idx, r_idx, c_idx, text) in
-            failures.absorb(&body, extract_table_cells(&doc_xml, filter))
-        {
+        for (t_idx, r_idx, c_idx, text) in failures.absorb(&body, parts.cells) {
             add(
                 "本文",
                 &format!("表{}[行{}列{}]", t_idx + 1, r_idx + 1, c_idx + 1),
@@ -658,26 +735,20 @@ fn search_docx_with_limits(
                 &text,
             );
         }
-        for text in failures.absorb(&body, extract_textboxes(&doc_xml, filter)) {
+        for text in failures.absorb(&body, parts.textboxes) {
             add("本文", "テキストボックス", ItemType::TextBox, &text);
         }
-        for text in failures.absorb(&body, extract_field_code_texts(&doc_xml)) {
+        for text in failures.absorb(&body, parts.fields) {
             add("本文", "フィールドコード", ItemType::FieldCode, &text);
         }
-        for descr in failures.absorb(
-            &body,
-            collect_shape_attr_values(&doc_xml, &["docPr"], "descr", criteria.exclude_hidden),
-        ) {
+        for descr in failures.absorb(&body, parts.descrs) {
             add("本文", "図形(代替テキスト)", ItemType::AltText, &descr);
         }
-        for name in failures.absorb(
-            &body,
-            collect_shape_attr_values(&doc_xml, &["docPr"], "name", criteria.exclude_hidden),
-        ) {
+        for name in failures.absorb(&body, parts.names) {
             add("本文", "図形", ItemType::ShapeName, &name);
         }
         for (i, text) in failures
-            .absorb(&body, extract_tracked_deletions(&doc_xml))
+            .absorb(&body, parts.deletions)
             .into_iter()
             .enumerate()
         {
@@ -821,8 +892,9 @@ fn search_docx_with_limits(
 
     for (label, entry_name) in hf_entries {
         if let Some(xml) = failures.read(&mut zf, &entry_name) {
+            let parts = parse_story(&xml, filter);
             for (i, para) in failures
-                .absorb(&entry_name, extract_paragraphs(&xml, filter))
+                .absorb(&entry_name, parts.paragraphs)
                 .into_iter()
                 .enumerate()
             {
@@ -833,9 +905,7 @@ fn search_docx_with_limits(
                     &para,
                 );
             }
-            for (t_idx, r_idx, c_idx, text) in
-                failures.absorb(&entry_name, extract_table_cells(&xml, filter))
-            {
+            for (t_idx, r_idx, c_idx, text) in failures.absorb(&entry_name, parts.cells) {
                 add(
                     label,
                     &format!("表{}[行{}列{}]", t_idx + 1, r_idx + 1, c_idx + 1),
@@ -875,16 +945,15 @@ fn search_docx_with_limits(
             let Some(xml) = failures.read(&mut zf, &entry) else {
                 continue;
             };
+            let parts = parse_story(&xml, filter);
             for (i, para) in failures
-                .absorb(&entry, extract_paragraphs(&xml, filter))
+                .absorb(&entry, parts.paragraphs)
                 .into_iter()
                 .enumerate()
             {
                 add(section, &format!("段落{}", i + 1), para_type.clone(), &para);
             }
-            for (t_idx, r_idx, c_idx, text) in
-                failures.absorb(&entry, extract_table_cells(&xml, filter))
-            {
+            for (t_idx, r_idx, c_idx, text) in failures.absorb(&entry, parts.cells) {
                 add(
                     section,
                     &format!("表{}[行{}列{}]", t_idx + 1, r_idx + 1, c_idx + 1),
@@ -1612,6 +1681,114 @@ mod truncation_tests {
                 && warnings[0].contains("XML が途中で壊れています"),
             "{warnings:?}"
         );
+    }
+}
+
+/// 1 回の解析（`parse_body`・`parse_story`）の結果が、種類ごとに解析した結果と一致すること
+#[cfg(test)]
+mod single_pass_tests {
+    use super::*;
+    use crate::xml_util::{collect_shape_attr_values, split_result};
+
+    /// 集めるものをすべて含む本文。表の中のテキストボックス、非表示の図形、取り消し線、
+    /// 隠し文字、削除範囲の中の空要素の `<w:del/>`、閉じていないフィールドを含む
+    const BODY: &str = concat!(
+        r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" "#,
+        r#"xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" "#,
+        r#"xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" "#,
+        r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"><w:body>"#,
+        r#"<w:p><w:r><w:t>A&amp;B</w:t></w:r><w:r><w:rPr><w:strike/></w:rPr><w:t>消</w:t></w:r>"#,
+        r#"<w:r><w:rPr><w:vanish/></w:rPr><w:t>隠</w:t></w:r><w:r><w:br/><w:t><![CDATA[<c>]]></w:t></w:r></w:p>"#,
+        r#"<w:tbl><w:tr><w:tc><w:p><w:r><w:t>表</w:t></w:r><w:r><w:rPr><w:strike/></w:rPr><w:t>消</w:t></w:r><w:r><wps:txbx><w:p><w:r><w:t>箱</w:t></w:r>"#,
+        r#"<w:r><w:rPr><w:vanish/></w:rPr><w:t>隠</w:t></w:r></w:p>"#,
+        r#"</wps:txbx></w:r></w:p></w:tc></w:tr></w:tbl>"#,
+        r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>XE "索引"</w:instrText></w:r>"#,
+        r#"<w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:instrText>HYPERLINK "u"</w:instrText></w:r></w:p>"#,
+        r#"<wp:docPr id="1" name="図1" descr="説明"/><wp:docPr id="2" name="非表示" descr="隠れた説明" hidden="1"/>"#,
+        r#"<mc:AlternateContent><mc:Fallback><wp:docPr id="3" name="予備" descr="予備の説明"/></mc:Fallback></mc:AlternateContent>"#,
+        r#"<w:p><w:del><w:r><w:delText>削</w:delText></w:r><w:del/><w:r><w:delText>除</w:delText></w:r></w:del></w:p>"#,
+        r#"<w:p><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>XE "未完"</w:instrText></w:r></w:p>"#,
+        r#"</w:body></w:document>"#,
+    );
+
+    fn assert_same(xml: &str, filter: RunFilter, exclude_hidden: bool) {
+        let parts = parse_body(xml, filter, exclude_hidden);
+        assert_eq!(
+            split_result(parts.paragraphs),
+            split_result(extract_paragraphs(xml, filter)),
+            "{xml}"
+        );
+        assert_eq!(
+            split_result(parts.cells),
+            split_result(extract_table_cells(xml, filter)),
+            "{xml}"
+        );
+        assert_eq!(
+            split_result(parts.textboxes),
+            split_result(extract_textboxes(xml, filter)),
+            "{xml}"
+        );
+        assert_eq!(
+            split_result(parts.fields),
+            split_result(extract_field_code_texts(xml)),
+            "{xml}"
+        );
+        for (got, attr_name) in [(parts.descrs, "descr"), (parts.names, "name")] {
+            assert_eq!(
+                split_result(got),
+                split_result(collect_shape_attr_values(
+                    xml,
+                    &["docPr"],
+                    attr_name,
+                    exclude_hidden
+                )),
+                "{xml}"
+            );
+        }
+        assert_eq!(
+            split_result(parts.deletions),
+            split_result(extract_tracked_deletions(xml)),
+            "{xml}"
+        );
+        let story = parse_story(xml, filter);
+        assert_eq!(
+            split_result(story.paragraphs),
+            split_result(extract_paragraphs(xml, filter)),
+            "{xml}"
+        );
+        assert_eq!(
+            split_result(story.cells),
+            split_result(extract_table_cells(xml, filter)),
+            "{xml}"
+        );
+    }
+
+    #[test]
+    fn single_pass_matches_separate_parses_at_every_cut() {
+        for cut in (0..=BODY.len()).filter(|&i| BODY.is_char_boundary(i)) {
+            for (skip_strikethrough, exclude_hidden) in
+                [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let filter = RunFilter {
+                    skip_strikethrough,
+                    exclude_hidden,
+                };
+                assert_same(&BODY[..cut], filter, exclude_hidden);
+            }
+        }
+    }
+
+    /// 比較の相手が空同士にならないこと
+    #[test]
+    fn single_pass_collects_every_kind() {
+        let parts = parse_body(BODY, RunFilter::default(), false);
+        assert_eq!(parts.paragraphs.unwrap(), ["A&B消隠\n<c>"]);
+        assert_eq!(parts.cells.unwrap().len(), 1);
+        assert_eq!(parts.textboxes.unwrap(), ["箱隠"]);
+        assert_eq!(parts.fields.unwrap(), ["索引", "u", "未完"]);
+        assert_eq!(parts.descrs.unwrap(), ["説明", "隠れた説明"]);
+        assert_eq!(parts.names.unwrap(), ["図1", "非表示"]);
+        assert_eq!(parts.deletions.unwrap(), ["削除"]);
     }
 }
 

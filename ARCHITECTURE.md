@@ -385,7 +385,8 @@ search_xlsx(path)
   → xl/styles.xml → 取り消し線スタイルインデックス収集（skip_strikethrough のとき）
   → xl/styles.xml → parse_date_xf_indices()（常に）、xl/workbook.xml → parse_date1904()
   → 各シート xl/worksheets/sheetN.xml:
-      セル値 parse_sheet_cells_with_dates() → 取り消し線スキップ判定
+      シートの XML は parse_sheet() で 1 回だけ解析する（DP-XML-17）
+      セル値 ParseSheetCellsHandler → 取り消し線スキップ判定
         → date_text::cell_texts()（日付の書式の数値セルは日付の書き方の候補。DP-PARSER-14）
         → date_text::first_match() → MatchResult
         （inlineStr `<is>` 配下のふりがな `<rPh>` は sharedStrings と同様に除外）
@@ -398,9 +399,9 @@ search_xlsx(path)
       シート rels の種類が slicer（または Target に "slicers/slicer"）→ parse_slicer_names() → ItemType::Slicer（location: "(スライサー名)"）
       図形の rels の種類が chart・chartEx（または Target に "chart"）→ extract_chart_texts() → ItemType::Chart（location: "グラフ"）
       [include_formulas=true のとき]
-        セル数式 <f> → parse_cell_formulas() → ItemType::Formula
-        条件付き書式 <conditionalFormatting> → parse_conditional_formats() → ItemType::ConditionalFormat
-        入力規則 <dataValidation> → parse_data_validations() → ItemType::DataValidation（location: sqref。数式（`<formula1>`等）を持つ要素のみ対象）
+        セル数式 <f> → ParseCellFormulasHandler → ItemType::Formula
+        条件付き書式 <conditionalFormatting> → ParseConditionalFormatsHandler → ItemType::ConditionalFormat
+        入力規則 <dataValidation> → ParseDataValidationsHandler → ItemType::DataValidation（location: sqref。数式（`<formula1>`等）を持つ要素のみ対象）
   → ヘッダー/フッター xl/worksheets/sheetN.xml 内 <headerFooter>
       oddHeader / oddFooter / evenHeader / evenFooter / firstHeader / firstFooter
       → split_hf_sections()（書式コードを除き左・中央・右に分割）→ 区画ごとに ItemType::HeaderFooter
@@ -415,22 +416,22 @@ search_xlsx(path)
 ```
 search_docx(path)
   → 本体（officeDocument。通常 word/document.xml）→ 本文段落・表セル
-      図形の代替テキスト（<wp:docPr descr="...">）→ collect_shape_attr_values() → ItemType::AltText（location: "図形(代替テキスト)"）
-      図形名（<wp:docPr name="...">）→ collect_shape_attr_values() → ItemType::ShapeName（location: "図形"）
+      図形の代替テキスト（<wp:docPr descr="...">）→ CollectShapeAttrValuesHandler → ItemType::AltText（location: "図形(代替テキスト)"）
+      図形名（<wp:docPr name="...">）→ CollectShapeAttrValuesHandler → ItemType::ShapeName（location: "図形"）
       ※ docx は `docPr`（外側のDrawing要素）のみ対象。内側の `pic:cNvPr` は対象外（同一図形で descr/name が重複しうるため二重ヒット回避。xlsx/pptx は逆に `cNvPr` のみが descr/name を持つため対称的に正しい）
   ※ 以下のパート名は通常の名前。本体の rels の種類から探し、固定の名前のものも検索する（DP-PARSER-18）
   → word/header*.xml, footer*.xml → H&F（rels の順、残りは名前順。表示の「ヘッダー」「フッター」は、種類で見つけたものは種類で決める）
   → word/comments.xml → コメント
-  → word/footnotes.xml → 脚注（表セルも extract_table_cells() で ItemType::TableCell として配線）
+  → word/footnotes.xml → 脚注（表セルも TableCellHandler で ItemType::TableCell として配線）
   → word/endnotes.xml → 文末脚注（同上）
   → word/glossary/document.xml → 文書パーツ（ビルディングブロック）
-      本文と同一スキーマとして extract_paragraphs()/extract_table_cells() を再利用 → ItemType::BuildingBlock（location: "段落N" / "表N[行R列C]"。区分名は sheet_or_section の "文書パーツ" が持つので location に重ねない。ヘッダー/フッター・脚注・文末脚注も同じ形。コメントは通し番号 "N"）
-  → word/document.xml <w:instrText> → extract_field_code_texts() → ItemType::FieldCode（location: "フィールドコード"）
+      本文と同一スキーマとして parse_story()（ParagraphHandler と TableCellHandler）で読む → ItemType::BuildingBlock（location: "段落N" / "表N[行R列C]"。区分名は sheet_or_section の "文書パーツ" が持つので location に重ねない。ヘッダー/フッター・脚注・文末脚注も同じ形。コメントは通し番号 "N"）
+  → word/document.xml <w:instrText> → FieldCodeHandler → ItemType::FieldCode（location: "フィールドコード"）
       HYPERLINK/XE のみ対象。TOC/PAGEREF/SEQ/REF 等の構造用フィールドコードは対象外
       （実データ調査（fixture 29件・instrText 861件）で無価値なノイズと確認済み。
       tests/integration/gif_realworld.rs::gif_smoke_docx_pagerefs_are_not_indexed_as_field_code で実fixture回帰検知）
       ※ word/document.xml の本文のみ走査（ヘッダー/フッターは対象外。コスト抑制のための意図的な非対応）
-      ※ RunFilter（隠し文字/取り消し線スキップ）は適用されない。extract_tracked_deletions と同じ既存パターン
+      ※ RunFilter（隠し文字/取り消し線スキップ）は適用されない。TrackedDeletionHandler と同じ既存パターン
       ※ 複数の run に分かれた instrText は、fldChar の begin から separate（なければ end）までを連結して読む。
         入れ子のフィールドは外側と別に読む。フィールドの外と結果の部分にある instrText は、1 要素ずつ読む。
         separate も end もないフィールドには、後ろにある、自分の begin を持たない instrText もつながる
@@ -445,18 +446,18 @@ search_docx(path)
       ※ 実装では本文より先に処理する。3パートの連結順は DP-PARSER-10
   ※ テキストボックス: <mc:AlternateContent> 内 <w:txbxContent>
   ※ 隠し文字（<w:vanish>）: RunFilter.exclude_hidden が真のとき run 単位で除外（WmlRunState が判定）。
-    コメント（extract_comments）・変更履歴の削除テキスト（extract_tracked_deletions）は対象外（意図的な非対応）
-  ※ extract_paragraphs() は <w:tbl> 内の <w:p> を段落として扱わない（in_table カウンタで判定）。
-    表セルは extract_table_cells() が別途担当するため、本文/H&F/脚注/文末脚注/グロッサリーの
-    全呼び出し箇所で両関数を対で呼ぶ（片方だけ呼ぶとテーブル内容が欠落する）。
-    extract_table_cells() 側は <w:tbl> のネスト（表の中の表）を frames（TableCellFrame の
+    コメント（extract_comments）・変更履歴の削除テキスト（TrackedDeletionHandler）は対象外（意図的な非対応）
+  ※ ParagraphHandler は <w:tbl> 内の <w:p> を段落として扱わない（in_table カウンタで判定）。
+    表セルは TableCellHandler が別途担当するため、本文/H&F/脚注/文末脚注/グロッサリーの
+    全パートで 2 つのハンドラーを対で使う（片方だけ使うとテーブル内容が欠落する）。
+    TableCellHandler は <w:tbl> のネスト（表の中の表）を frames（TableCellFrame の
     スタック）で追跡し、ネスト表に入る前の外側セルの状態（in_row/row_idx/col_idx/in_cell/cell_buf）
     を退避・復元する。これによりネストしたテーブルを含むセルでも、ネスト前後の外側テキストが
     失われない（frames がない場合、ネスト表の開始/終了で外側セルの蓄積が破棄・未 push になる）。
-  ※ テキストボックスは段落の中に段落が入れ子になる。extract_paragraphs() は外側の段落の状態を退避し、
+  ※ テキストボックスは段落の中に段落が入れ子になる。ParagraphHandler は外側の段落の状態を退避し、
     前後の文字をつないだ 1 段落として、中の段落より後に返す（DP-XML-13）。
   ※ w:moveFrom/w:moveTo（変更履歴の移動）は通常の <w:t>（<w:delText> ではない）を使うため、
-    特別扱いなしに extract_paragraphs() で拾われる。移動元・移動先の両方に同じテキストが
+    特別扱いなしに ParagraphHandler で拾われる。移動元・移動先の両方に同じテキストが
     出現するため、検索結果には同じ移動文が2箇所（移動元段落・移動先段落）でヒットする
     （Word 自体が変更履歴表示時に両方表示する挙動と一致するため意図的に変更していない）。
 ```
@@ -473,8 +474,8 @@ search_pptx(path)
   → ppt/slides/slideN.xml → スライド本文（番号順。番号の決め方は DP-PARSER-18）
       exclude_hidden=true のとき <p:sld show="0"|"false"> のスライドを除外（is_slide_hidden()）
       除外したスライドをエントリ名で hidden_entries に記録
-      図形の代替テキスト（<p:cNvPr descr="...">）→ collect_shape_attr_values() → ItemType::AltText（location: "図形(代替テキスト)"）
-      図形名（<p:cNvPr name="...">）→ collect_shape_attr_values() → ItemType::ShapeName（location: "図形"）
+      図形の代替テキスト（<p:cNvPr descr="...">）→ CollectShapeAttrValuesHandler → ItemType::AltText（location: "図形(代替テキスト)"）
+      図形名（<p:cNvPr name="...">）→ CollectShapeAttrValuesHandler → ItemType::ShapeName（location: "図形"）
       → 各スライドの rels を走査（非表示のスライドは notesSlide と slideLayout だけ）:
           種類が chart・chartEx（または Target に "chart"）→ extract_chart_texts() → ItemType::Chart（location: "グラフ"）
           種類が diagramData（または Target に "diagrams/data"）→ extract_diagram_texts() → ItemType::Diagram（location: "図表"、SmartArt）
@@ -504,6 +505,7 @@ search_pptx(path)
 search_text(path)
   → ファイル全体読み込み (bytes)
   → UTF-16 BOM 手動判定 (FF FE / FE FF)
+  → ESC（0x1B）を含まない正しい UTF-8: そのまま使う（BOM は除く）
   → それ以外: chardetng::EncodingDetector で推定
   → encoding_rs でデコード
   → 行単位で matcher に渡す
@@ -1403,7 +1405,7 @@ ODF 3パーサー共通の「trim → `HitList::highlight` → `HitList::push`�
 
 #### DP-XML-5: **`ph_type_of` ヘルパー** (`src/powerpoint/pptx.rs`)
 
-`<p:ph>` 要素の `type` 属性値を取り出すファイルローカル関数。`extract_hf_placeholders` / `extract_non_hf_paragraphs` の計4箇所で使用。
+`<p:ph>` 要素の `type` 属性値を取り出すファイルローカル関数。`HfPlaceholderHandler` / `NonHfParagraphHandler` の計4箇所で使用。
 
 #### DP-XML-6: **`on_general_ref` の既定実装は `on_text` へ委譲する**
 
@@ -1429,7 +1431,7 @@ ODF 3パーサー共通の「trim → `HitList::highlight` → `HitList::push`�
 **開いている要素**: ハンドラーの多くは、段落やセルの終了で結果を確定する。打ち切りのときは、`run_xml_loop()` が開いている要素の `on_end` を内側から順に呼ぶので、部分結果は、開いている要素を閉じた XML を読んだ結果と同じになる。途中で切れた文字列も、読めた分まで含める。その前に `on_truncated()` を呼ぶ。途中までの値を確定してはいけないハンドラーは、ここで状態を直す（xlsx のセルの `<v>12` は `123` の途中かもしれず、別の共有文字列や数値を指すので、値にしない）。新しいハンドラーに、打ち切りのための処理は要らない。
 **壊れ方**: 以前は `Eof | Err(_) => break` で打ち切りを黙って捨て、前半だけが「成功」として返った（ヒット 0 件・スキップ 0 件に見える）。quick-xml は、要素の途中で切れた入力や閉じタグの欠落を `Err` にせず `Eof` で返す（0.42.0 を実測）ので、`Err` だけを見ても検知できない。
 **トレードオフ**: 整形式かどうかを確かめる別のパースは足さず、既存のループの深さカウンタだけで検知する。整形式の入力では、処理時間が増えるのはカウンタの加減算だけ。代わりに、検知できるのは構文として壊れたものに限る。
-**書き方の規則**: `?` で途中で返すと、後ろの子の部分結果が通知なしで捨てられる。複数の子を呼ぶ補助関数は、`concat_partial` で全部を最後まで実行して合成し、最初の原因を返す。この `Result` を `unwrap_or_default()`・`.ok()`・`let _ =` で捨てない。型の別名（`Parsed<T>` など）にはしない: cargo-mutants は戻り値が `Result` と書かれていないと「本体を `Ok(...)` に差し替える」変異を作れず、別名にした版では 516 件中 454 件が判定不能になった。clippy の `type_complexity` は、該当する署名ごとに理由つきの `#[allow]` で受けている。`run_xml_loop()` に渡すのは完全なパートで、断片を渡すと深さ ≠ 0 で終わって誤判定する（本番の呼び出し 30 か所に断片が無いことは、2026-12-07 に `rg` で確認した）。
+**書き方の規則**: `?` で途中で返すと、後ろの子の部分結果が通知なしで捨てられる。複数の子を呼ぶ補助関数は、`concat_partial` で全部を最後まで実行して合成し、最初の原因を返す。この `Result` を `unwrap_or_default()`・`.ok()`・`let _ =` で捨てない。型の別名（`Parsed<T>` など）にはしない: cargo-mutants は戻り値が `Result` と書かれていないと「本体を `Ok(...)` に差し替える」変異を作れず、別名にした版では 516 件中 454 件が判定不能になった。例外として、1 回の解析で複数の結果を集める関数（DP-XML-17）は、結果を構造体にまとめて返し、そのフィールドの型にだけ別名 `Partial<T>` を使う。構造体を返す関数には、別名の有無によらず `Ok(...)` に差し替える変異が作られないので、結果の取り違えや欠落は `single_pass_tests` で確かめる。clippy の `type_complexity` は、該当する署名ごとに理由つきの `#[allow]` で受けている。`run_xml_loop()` に渡すのは完全なパートで、断片を渡すと深さ ≠ 0 で終わって誤判定する（本番の呼び出し 30 か所に断片が無いことは、2026-12-07 に `rg` で確認した）。
 **残る限界**: (1) 引用符なし属性・二重属性は quick-xml が `Err` にしないので検知しない。(2)(3) 実体参照・数値文字参照と CDATA の中身が捨てられていた件は、2026-12-10 に解消した（DP-XML-10）。(4) odt・ods は、`skip_strikethrough` でなければ `styles.xml` を解析しないので、壊れていても通知しない（検索で失うものは無い）。(5) 0 バイトのパートや、XML 宣言だけのパートは、深さ 0 の `Eof` で `Ok`（空の結果）になり、警告は出ない（ODF の `styles.xml` が無いとき空文字列を渡す都合もあり、空入力は打ち切りとしない）。(6) 値の途中で切れたとき、グラフの `1.5E-` と文書プロパティの数値は、途中までの文字のまま検索される。(7) 偽陽性（正しい XML を壊れていると判定すること）の確認は、`tests/fixtures/` の docx・xlsx・pptx の 50 ファイルを 2 つの条件で通して 0 件だった。ODF の実ファイルはリポジトリに無く、合成した ZIP のテストだけ。
 **回帰テスト**: `xml_util.rs` の `truncation_tests`（契約。表駆動）、`zip_util.rs` の `truncation_failure_tests`（`absorb` / `require`）と `doc_props_truncation_tests`、各形式（`xlsx.rs`・`docx.rs`・`pptx.rs`・`odf/`）の `truncation_tests`。
 
@@ -1440,9 +1442,9 @@ ODF 3パーサー共通の「trim → `HitList::highlight` → `HitList::push`�
 **理由**: 原文のまま残すと、テキストが消えず、前後の文字もつながらない。C0 制御文字を戻さないのは、`\x01` `\x02` が検索結果のマッチマーカー（「主要な型・構造体」）と衝突するため。参照経由のものはここで原文のまま残す。XML に生で書かれた制御文字は、Text・CDATA のどちらでもそのまま抽出テキストに入る（quick-xml の Reader は文字を検証しない）ので、マッチと結果の出口で置き換える（DP-PARSER-7）。本文と属性で規則を分けないのは、片方だけ直すと同じ取りこぼしが残るため（判定は `resolve_ref()` の 1 か所）。
 **回帰テスト**: `xml_util.rs` の `run_xml_loop_resolves_*`・`run_xml_loop_keeps_*`・`run_xml_loop_delivers_cdata_as_text`・`attr_str_resolves_references_like_body_text`、`tests/integration/xml_references.rs`。
 
-#### DP-XML-11: **図形の名前・代替テキストは `mc:Fallback` の中を読まず、`exclude_hidden` のときは `hidden` の図形を除く**（`xml_util.rs::collect_shape_attr_values`）
+#### DP-XML-11: **図形の名前・代替テキストは `mc:Fallback` の中を読まず、`exclude_hidden` のときは `hidden` の図形を除く**（`xml_util.rs::CollectShapeAttrValuesHandler`）
 
-**結論**: 図形の名前（`name`）と代替テキスト（`descr`）を `cNvPr` / `docPr` から集める xlsx・docx・pptx の 6 か所は、汎用の `collect_attr_values` ではなく `collect_shape_attr_values` を使う。(1) `mc:Fallback` の内側にある要素は集めず、`mc:Choice` 側だけを読む。(2) `exclude_hidden` が真のとき、`hidden="1"` または `hidden="true"` の要素は集めない。偽のときは `hidden` を見ない。
+**結論**: 図形の名前（`name`）と代替テキスト（`descr`）を `cNvPr` / `docPr` から集める xlsx・docx・pptx の 6 か所は、汎用の `collect_attr_values` ではなく `CollectShapeAttrValuesHandler` を使う（docx と pptx は `Tee` の中で直接、xlsx は `collect_shape_attr_values()` から。DP-XML-17）。判定はハンドラーに書く。(1) `mc:Fallback` の内側にある要素は集めず、`mc:Choice` 側だけを読む。(2) `exclude_hidden` が真のとき、`hidden="1"` または `hidden="true"` の要素は集めない。偽のときは `hidden` を見ない。
 **壊れ方**: 汎用の `collect_attr_values` はタグ名と属性名しか見ない。`mc:Choice` と `mc:Fallback` の両方に同じ図形があると同じ名前が 2 回ヒットし、`hidden` の図形も `exclude_hidden` の ON で除外されなかった。
 **理由**: 汎用関数に判定を足すと、表名・スライサー名・セクション名の用途にも影響が及ぶので、図形専用のハンドラーに分けた（2026-12-15 ユーザー決定）。Fallback は入れ子の深さで数える。自己閉じの `<mc:Fallback/>` は中身がないので深さを変えない。
 **残る限界**: (1) 判定は各図形自身の `hidden` 属性だけで、非表示にしたグループの中の図形は、図形自身に `hidden` が付いていなければ除外されない。(2) docx の `w:del`（変更履歴で削除）内の `docPr` は除外しない。(3) 実ファイルでの再現は未確認。`tests/fixtures/GIF/` の Office ファイルには、Fallback 内の名前付き図形も `hidden="1"` の図形も無く、テストは合成 XML による。
@@ -1493,9 +1495,9 @@ ODF 3パーサー共通の「trim → `HitList::highlight` → `HitList::push`�
 
 #### DP-XLSX-1: **`CellContext`（excel/xlsx_xml.rs）はセル単位のスキップ判定を集約する構造体**
 
-**結論**: `parse_sheet_cells_with_dates` と `parse_cell_formulas` で同一の「どのセルを飛ばすか」の判断を `CellContext` に集約する。`handle_start()` の `bool` は**共通部分を処理したかを呼び出し側に伝える**ための戻り値。
+**結論**: `ParseSheetCellsHandler` と `ParseCellFormulasHandler` で同一の「どのセルを飛ばすか」の判断を `CellContext` に集約する。`handle_start()` の `bool` は**共通部分を処理したかを呼び出し側に伝える**ための戻り値。
 
-`parse_sheet_cells_with_dates`（セル値）と `parse_cell_formulas`（数式）は収集する中身が違うだけで、「どのセルを飛ばすか」の判断材料（非表示行/列・取り消し線スタイル）は同一。`<col>` / `<row>` / `<c>` の解釈と `should_skip_cell()` をここに集約する。`handle_start()` が `bool` を返すのは、**共通部分を処理したかどうかを呼び出し側に伝えるため**で、`<c>` のときだけ各ハンドラーが自分の収集バッファ（`value_buf` / `formula_buf`）をリセットする。
+`ParseSheetCellsHandler`（セル値）と `ParseCellFormulasHandler`（数式）は収集する中身が違うだけで、「どのセルを飛ばすか」の判断材料（非表示行/列・取り消し線スタイル）は同一。`<col>` / `<row>` / `<c>` の解釈と `should_skip_cell()` をここに集約する。`handle_start()` が `bool` を返すのは、**共通部分を処理したかどうかを呼び出し側に伝えるため**で、`<c>` のときだけ各ハンドラーが自分の収集バッファ（`value_buf` / `formula_buf`）をリセットする。
 
 #### DP-XLSX-2: **`on_empty` を共有しない規則は廃止した**（欠番ではなく廃止の記録。ID は再利用しない）
 
@@ -1519,7 +1521,7 @@ sharedStrings が `</si>` で run を連結するのと粒度を揃えないと�
 
 #### DP-XLSX-5: **ヘッダー/フッターは書式コードを除き、左・中央・右の区画ごとに照合する**（`excel/xlsx_xml.rs::split_hf_sections` / `excel/xlsx.rs`）
 
-**結論**: `extract_hf_text()` が返す生の文字列を `split_hf_sections()` で `&L`/`&C`/`&R` の区画に分け、区画ごとに照合して別の結果にする（location は `ヘッダー(左)`、`フッター(偶数ページ・中央)` など）。書式コードは取り除き、印刷時に値が入るフィールドは Excel のヘッダー編集画面に倣った表記にする（`&P`→`&[ページ番号]`、`&N`→`&[総ページ数]`、`&D`→`&[日付]`、`&T`→`&[時刻]`、`&Z`→`&[パス]`、`&F`→`&[ファイル名]`、`&A`→`&[シート名]`、`&G`→`&[図]`。`&+`/`&-` は `+`/`-`）。区画とフィールドの扱いはユーザー決定（2026-10-12）。
+**結論**: `HfTextHandlers` が集めた生の文字列を `split_hf_sections()` で `&L`/`&C`/`&R` の区画に分け、区画ごとに照合して別の結果にする（location は `ヘッダー(左)`、`フッター(偶数ページ・中央)` など）。書式コードは取り除き、印刷時に値が入るフィールドは Excel のヘッダー編集画面に倣った表記にする（`&P`→`&[ページ番号]`、`&N`→`&[総ページ数]`、`&D`→`&[日付]`、`&T`→`&[時刻]`、`&Z`→`&[パス]`、`&F`→`&[ファイル名]`、`&A`→`&[シート名]`、`&G`→`&[図]`。`&+`/`&-` は `+`/`-`）。区画とフィールドの扱いはユーザー決定（2026-10-12）。
 **壊れ方**: 生の文字列で照合すると、語の途中に入った書式コード（一部だけ太字にした `機&B密`、フォント指定の `&"ＭＳ ゴシック,太字"`、サイズの `&12`）で語が分断され、**その語がヒットしない**。以前はこの状態で、制御コードが見えるだけの問題として扱っていた。
 コードの一覧は ISO/IEC 29500-1 の evenHeader（§18.3.1.39）の本文（Microsoft Learn の `DocumentFormat.OpenXml.Spreadsheet.EvenHeader` の Remarks に転載）による。同じ区画のマーカーが繰り返されたときは出現順に連結する（同節の規定）。取り除くのは装飾（`&B &I &U &E &S &X &Y &O &H`）、`&"フォント名,種類"`、`&数字`（フォントサイズ）、`&K`＋色。
 **未検証の限界**（仕様に無い扱いを含む）: (1) 区画マーカーより前の文字列は中央とみなす（仕様に記述なし）。(2) `&&` は文字の `&` にする（仕様の一覧に無い。Microsoft のサポート記事「ワークシートのヘッダーとフッター」（https://support.microsoft.com/ja-JP/excel/headers-and-footers-in-a-worksheet）に、`&` を 1 つ入れるには 2 つ続けて入力するとある。保存形式でも同じ書き方になるかは実ファイルで未確認）。(3) `&K` のテーマ色は仕様上 `TTSNN` の 5 文字だが、符号の後の数字を 3 桁まで読む（3 桁で書く実ファイルは未確認）。(4) `&数字` は続く数字をすべてサイズとして読むので、サイズの直後に数字で始まる本文があると先頭の数字が落ちる。(5) `ST_Xstring` のエスケープ（`_x000A_` など）は復号しない（セル値の経路も同じ）。(6) 閉じない `&"` は残りをすべてフォント名として読み飛ばすので、それ以降の本文は照合されない（壊れたファイルの扱い）。(7) Excel の画面表記（`&[ページ番号]` など）は日本語版 Excel の表示との突き合わせ未実施（(2) の Microsoft の記事には表記の一覧が無い。第三者の解説記事 https://www.choge-blog.com/programming/excel-edit-header/ を Web 検索の要約で見た範囲では `&[ページ番号]` `&[シート名]` `&[パス]` `&[ファイル名]` の 4 つが一致した。記事本文は取得しておらず、残りは照合していない。2026-10-13 時点で開発環境に Excel が無い）。実ファイルで確認したのは GIF fixture の `&L&28GIFコアデータモデル　&A` の 1 種類だけ。
@@ -1590,8 +1592,17 @@ sharedStrings が `</si>` で run を連結するのと粒度を揃えないと�
 **壊れ方**: 以前は、スライド本文のほかは `a:t` 1 つずつを照合していた。Office は 1 つの語を複数の run に分けて書くことがあり、境目をまたぐ語が通知なしに検索から漏れた（`tests/fixtures/` の pptx の SmartArt は、文字のある 29 段落のうち 19 段落が 2 つ以上の run に分かれている）。`a:fld` は、直前の run の取り消し線を引き継いで除外され、自分の取り消し線は無視されていた。
 **連結しないもの**: グラフの `c:v` と従来形式のコメントの `p:text` は run に分かれないので、`collect_tag_texts` で読む。
 **残る限界**: (1) 「取り消し線を除く」は、グラフ、SmartArt、モダンコメントには効かない。(2) `a:p` の外にある `a:t` は読まない（DrawingML のスキーマでは現れない）。
-**マスターとレイアウト**: フッター・ヘッダーとそれ以外を分けるため、別のハンドラー（`extract_hf_placeholders`・`extract_non_hf_paragraphs`）で読む。
+**マスターとレイアウト**: フッター・ヘッダーとそれ以外を分けるため、別のハンドラー（`HfPlaceholderHandler`・`NonHfParagraphHandler`）で読む。
 **回帰テスト**: `*_join_runs_by_paragraph`・`*_joins_runs_by_paragraph`・`*_unclosed_paragraph_on_truncation`・`footer_placeholder_keeps_unclosed_shape_on_truncation`・`dml_fld_*`（`xml_util.rs`・`xlsx_xml.rs`・`pptx.rs`）、`tests/integration/office_integration.rs` の `*_words_split_into_runs_are_found`。
+
+#### DP-XML-17: **1 つのパートから複数の種類の内容を集めるときは、解析を 1 回で済ませる**（`xml_util.rs::Tee`）
+
+**結論**: `Tee<A, B>` は、1 回の `run_xml_loop()` のイベントを 2 つのハンドラーに同じ順で渡す。入れ子にして 3 つ以上に渡す。条件つきのハンドラーは `Option<H>` にする（`None` は何もしない）。使うのは、xlsx のシート（`parse_sheet()`）、docx の本文（`parse_body()`）とヘッダー・フッター・脚注・文末脚注・文書パーツ（`parse_story()`）、pptx のスライド（`parse_slide()`）とマスター・レイアウト（`parse_master_part()`）。
+**理由**: 以前は集める種類ごとに解析していて、シートは 7 回（数式も検索するときは 10 回）、docx の本文は 7 回、スライドは 3 回解析していた。解析と名前空間の選り分け（DP-XML-14）の処理時間が、回数の分だけかかる。実測値は `docs/PERFORMANCE.md`「XML の解析回数」。
+**注意**: `XmlParseHandler` にメソッドを足したら、`Tee` と `Option<H>` にも転送を足す。既定の実装があるメソッドは、転送を忘れてもコンパイルが通り、上書きしているハンドラーの処理だけが呼ばれなくなる。
+**打ち切り**: 途中で切れた XML では、すべてのハンドラーの部分結果に同じ原因を付けて返す。同じパートの理由は 1 件にまとまる（DP-PARSER-16）ので、警告は増えない。
+**トレードオフ**: すべての種類の結果を同時に持つので、ピークメモリは増える。本文が約 49MB の細工した docx で測った範囲では、倍率は最大 1.68 倍（71MB から 120MB）、増加量は最大 67MB（124MB から 191MB）だった。パートの展開サイズの上限（`docs/SECURITY.md` S-2）は変わらないので、増加を許容した（2026-12-28 ユーザー決定）。
+**対象外**: グラフ（`extract_chart_texts()`）、xlsx の `styles.xml`・`workbook.xml`、xlsx の図形は、今も複数回解析する。
 
 ### 結果テーブルの並べ替え・絞り込み
 

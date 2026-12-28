@@ -6,9 +6,8 @@ use zip::ZipArchive;
 
 use super::date_text::{cell_texts, first_match};
 use super::xlsx_xml::{
-    HfSection, extract_drawing_texts, extract_hf_text, parse_cell_formulas, parse_comments_xml,
-    parse_conditional_formats, parse_data_validations, parse_date_xf_indices, parse_date1904,
-    parse_defined_names, parse_shared_strings, parse_sheet_cells_with_dates, parse_slicer_names,
+    HfSection, extract_drawing_texts, parse_comments_xml, parse_date_xf_indices, parse_date1904,
+    parse_defined_names, parse_shared_strings, parse_sheet, parse_slicer_names,
     parse_strike_xf_indices, parse_table_name, parse_workbook_sheets, split_hf_sections,
 };
 use crate::criteria::SearchCriteria;
@@ -285,18 +284,19 @@ fn search_xlsx_with_limits(
             }
         };
 
-        // セル値（日付・時刻の書式を持つ数値セルは日付の書き方で照合する。DP-PARSER-14）
-        let cells = failures.absorb(
-            &sheet_path,
-            parse_sheet_cells_with_dates(
-                &sheet_xml,
-                &shared_strings,
-                criteria.exclude_hidden,
-                &strike_xf_indices,
-                criteria.skip_strikethrough,
-                &date_xf_indices,
-            ),
+        // シートの XML は 1 回だけ解析して、セル・数式・ヘッダー/フッターを集める
+        let parts = parse_sheet(
+            &sheet_xml,
+            &shared_strings,
+            criteria.exclude_hidden,
+            &strike_xf_indices,
+            criteria.skip_strikethrough,
+            &date_xf_indices,
+            criteria.include_formulas,
         );
+
+        // セル値（日付・時刻の書式を持つ数値セルは日付の書き方で照合する。DP-PARSER-14）
+        let cells = failures.absorb(&sheet_path, parts.cells);
         for cell in cells {
             if hits.is_full() {
                 break;
@@ -308,29 +308,23 @@ fn search_xlsx_with_limits(
         }
 
         // 数式・条件付き書式（include_formulas=true のとき）
-        if criteria.include_formulas {
+        if let Some(formulas) = parts.formulas {
             // セル数式
-            for (cell_ref, formula) in failures.absorb(
-                &sheet_path,
-                parse_cell_formulas(&sheet_xml, criteria.exclude_hidden, &strike_xf_indices),
-            ) {
+            for (cell_ref, formula) in failures.absorb(&sheet_path, formulas.cells) {
                 if let Some(h) = hits.highlight(&formula, pattern, criteria.ignore_width()) {
                     hits.push(sheet_name, cell_ref, ItemType::Formula, h, formula);
                 }
             }
 
             // 条件付き書式
-            for (sqref, formula) in
-                failures.absorb(&sheet_path, parse_conditional_formats(&sheet_xml))
-            {
+            for (sqref, formula) in failures.absorb(&sheet_path, formulas.conditional_formats) {
                 if let Some(h) = hits.highlight(&formula, pattern, criteria.ignore_width()) {
                     hits.push(sheet_name, sqref, ItemType::ConditionalFormat, h, formula);
                 }
             }
 
             // 入力規則
-            for (sqref, formula) in failures.absorb(&sheet_path, parse_data_validations(&sheet_xml))
-            {
+            for (sqref, formula) in failures.absorb(&sheet_path, formulas.data_validations) {
                 if let Some(h) = hits.highlight(&formula, pattern, criteria.ignore_width()) {
                     hits.push(sheet_name, sqref, ItemType::DataValidation, h, formula);
                 }
@@ -338,15 +332,10 @@ fn search_xlsx_with_limits(
         }
 
         // ヘッダー / フッター（書式コードを除き、左・中央・右の区画ごとに照合する）
-        for (kind, page, tag) in [
-            (0, 0, "oddHeader"),
-            (1, 0, "oddFooter"),
-            (0, 1, "evenHeader"),
-            (1, 1, "evenFooter"),
-            (0, 2, "firstHeader"),
-            (1, 2, "firstFooter"),
-        ] {
-            let Some(raw) = failures.absorb(&sheet_path, extract_hf_text(&sheet_xml, tag)) else {
+        // `SheetParts::header_footers` と同じ順の (種類, ページ)
+        let hf_labels = [(0, 0), (1, 0), (0, 1), (1, 1), (0, 2), (1, 2)];
+        for ((kind, page), hf) in hf_labels.into_iter().zip(parts.header_footers) {
+            let Some(raw) = failures.absorb(&sheet_path, hf) else {
                 continue;
             };
             for (section, text) in split_hf_sections(&raw) {

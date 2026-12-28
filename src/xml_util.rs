@@ -265,7 +265,7 @@ impl DmlRunState {
 //   <a:r>/<a:t>  → DmlRunState が管理（in_t, run_strike）
 //   text          → run.in_t のとき DmlRunState に蓄積
 // </a:p>         → para_buf を paragraphs に push して in_para=false
-struct DmlParagraphHandler {
+pub(crate) struct DmlParagraphHandler {
     skip_strikethrough: bool,
     paragraphs: Vec<String>,
     in_para: bool,
@@ -274,7 +274,7 @@ struct DmlParagraphHandler {
 }
 
 impl DmlParagraphHandler {
-    fn new(skip_strikethrough: bool) -> Self {
+    pub(crate) fn new(skip_strikethrough: bool) -> Self {
         Self {
             skip_strikethrough,
             paragraphs: Vec::new(),
@@ -282,6 +282,11 @@ impl DmlParagraphHandler {
             run: DmlRunState::default(),
             para_buf: TextBuffer::default(),
         }
+    }
+
+    /// 集めた段落
+    pub(crate) fn into_results(self) -> Vec<String> {
+        self.paragraphs
     }
 
     /// 開いている段落を閉じ、空でなければ結果に加える
@@ -939,6 +944,73 @@ pub(crate) trait XmlParseHandler {
     }
 }
 
+/// 1 回の解析のイベントを、2 つのハンドラーに同じ順で渡す。3 つ以上は入れ子にする。
+///
+/// 同じ XML を読むハンドラーが複数あるときに、解析を 1 回にするために使う。
+/// どのメソッドもそのまま渡す。既定実装に任せると、上書きしているハンドラーの動作が変わる。
+pub(crate) struct Tee<A, B>(pub A, pub B);
+
+impl<A: XmlParseHandler, B: XmlParseHandler> XmlParseHandler for Tee<A, B> {
+    fn on_start(&mut self, e: &BytesStart<'_>) {
+        self.0.on_start(e);
+        self.1.on_start(e);
+    }
+    fn on_empty(&mut self, e: &BytesStart<'_>) {
+        self.0.on_empty(e);
+        self.1.on_empty(e);
+    }
+    fn on_text(&mut self, text: &str) {
+        self.0.on_text(text);
+        self.1.on_text(text);
+    }
+    fn on_end(&mut self, e: &BytesEnd<'_>) {
+        self.0.on_end(e);
+        self.1.on_end(e);
+    }
+    fn on_truncated(&mut self) {
+        self.0.on_truncated();
+        self.1.on_truncated();
+    }
+    fn on_general_ref(&mut self, text: &str) {
+        self.0.on_general_ref(text);
+        self.1.on_general_ref(text);
+    }
+}
+
+/// 条件つきで動かすハンドラー。`None` は何もしない
+impl<H: XmlParseHandler> XmlParseHandler for Option<H> {
+    fn on_start(&mut self, e: &BytesStart<'_>) {
+        if let Some(h) = self {
+            h.on_start(e);
+        }
+    }
+    fn on_empty(&mut self, e: &BytesStart<'_>) {
+        if let Some(h) = self {
+            h.on_empty(e);
+        }
+    }
+    fn on_text(&mut self, text: &str) {
+        if let Some(h) = self {
+            h.on_text(text);
+        }
+    }
+    fn on_end(&mut self, e: &BytesEnd<'_>) {
+        if let Some(h) = self {
+            h.on_end(e);
+        }
+    }
+    fn on_truncated(&mut self) {
+        if let Some(h) = self {
+            h.on_truncated();
+        }
+    }
+    fn on_general_ref(&mut self, text: &str) {
+        if let Some(h) = self {
+            h.on_general_ref(text);
+        }
+    }
+}
+
 struct CollectAttrValuesHandler<'a> {
     tag_names: &'a [&'a str],
     attr_name: &'a str,
@@ -1004,27 +1076,37 @@ pub(crate) fn collect_shape_attr_values(
     attr_name: &str,
     exclude_hidden: bool,
 ) -> Result<Vec<String>, Truncated<Vec<String>>> {
-    let mut handler = CollectShapeAttrValuesHandler {
-        inner: CollectAttrValuesHandler {
-            tag_names,
-            attr_name,
-            results: Vec::new(),
-        },
-        exclude_hidden,
-        fallback_depth: 0,
-    };
+    let mut handler = CollectShapeAttrValuesHandler::new(tag_names, attr_name, exclude_hidden);
     let r = run_xml_loop(xml, &mut handler);
-    finish(r, handler.inner.results)
+    finish(r, handler.into_results())
 }
 
-struct CollectShapeAttrValuesHandler<'a> {
+/// `collect_shape_attr_values` のハンドラー。ほかのハンドラーと同じ解析で使うときは直接作る
+pub(crate) struct CollectShapeAttrValuesHandler<'a> {
     inner: CollectAttrValuesHandler<'a>,
     exclude_hidden: bool,
     /// `mc:Fallback` の入れ子の深さ。0 より大きい間は集めない
     fallback_depth: usize,
 }
 
-impl CollectShapeAttrValuesHandler<'_> {
+impl<'a> CollectShapeAttrValuesHandler<'a> {
+    pub(crate) fn new(tag_names: &'a [&'a str], attr_name: &'a str, exclude_hidden: bool) -> Self {
+        Self {
+            inner: CollectAttrValuesHandler {
+                tag_names,
+                attr_name,
+                results: Vec::new(),
+            },
+            exclude_hidden,
+            fallback_depth: 0,
+        }
+    }
+
+    /// 集めた属性値
+    pub(crate) fn into_results(self) -> Vec<String> {
+        self.inner.results
+    }
+
     fn is_hidden(e: &BytesStart<'_>) -> bool {
         e.attributes()
             .flatten()
@@ -1183,11 +1265,25 @@ pub struct Truncated<T> {
     pub cause: XmlTruncated,
 }
 
+/// 打ち切りのあり得る結果。1 回の解析の結果をまとめる構造体のフィールドに使う
+/// （関数の戻り値には使わない。DP-XML-9）
+pub(crate) type Partial<T> = Result<T, Truncated<T>>;
+
 /// `run_xml_loop` の結果とハンドラーの収集結果を `Result<T, Truncated<T>>` にまとめる。
 pub(crate) fn finish<T>(r: Result<(), XmlTruncated>, partial: T) -> Result<T, Truncated<T>> {
     match r {
         Ok(()) => Ok(partial),
         Err(cause) => Err(Truncated { partial, cause }),
+    }
+}
+
+/// テスト用: 結果を、値（打ち切りなら部分結果）と打ち切りの原因に分ける。
+/// `Truncated` は比較できないので、2 つの結果が同じことを確かめるときに使う
+#[cfg(test)]
+pub(crate) fn split_result<T>(r: Result<T, Truncated<T>>) -> (T, Option<XmlTruncated>) {
+    match r {
+        Ok(v) => (v, None),
+        Err(t) => (t.partial, Some(t.cause)),
     }
 }
 
@@ -1325,6 +1421,73 @@ fn start_tag_name(xml: &str, pos: u64, len: usize) -> &str {
     let rest = usize::try_from(pos).ok().and_then(|pos| xml.get(pos..));
     let tag = rest.and_then(|s| s.split_once('<')).map_or("", |(_, t)| t);
     tag.get(..len).unwrap_or(tag)
+}
+
+#[cfg(test)]
+mod tee_tests {
+    use super::*;
+
+    /// 呼ばれたメソッドを、そのまま記録するハンドラー
+    #[derive(Default)]
+    struct Log(Vec<String>);
+
+    impl XmlParseHandler for Log {
+        fn on_start(&mut self, e: &BytesStart<'_>) {
+            self.0.push(format!("start {}", e.name().as_ref()));
+        }
+        fn on_empty(&mut self, e: &BytesStart<'_>) {
+            self.0.push(format!("empty {}", e.name().as_ref()));
+        }
+        fn on_text(&mut self, text: &str) {
+            self.0.push(format!("text {text}"));
+        }
+        fn on_end(&mut self, e: &BytesEnd<'_>) {
+            self.0.push(format!("end {}", e.name().as_ref()));
+        }
+        fn on_truncated(&mut self) {
+            self.0.push("truncated".to_string());
+        }
+        fn on_general_ref(&mut self, text: &str) {
+            self.0.push(format!("ref {text}"));
+        }
+    }
+
+    fn call_all(handler: &mut impl XmlParseHandler) {
+        handler.on_start(&BytesStart::new("a"));
+        handler.on_empty(&BytesStart::new("b"));
+        handler.on_text("t");
+        handler.on_general_ref("&");
+        handler.on_truncated();
+        handler.on_end(&BytesEnd::new("a"));
+    }
+
+    const ALL: [&str; 6] = [
+        "start a",
+        "empty b",
+        "text t",
+        "ref &",
+        "truncated",
+        "end a",
+    ];
+
+    #[test]
+    fn tee_passes_every_method_to_both_handlers() {
+        let mut tee = Tee(Log::default(), Log::default());
+        call_all(&mut tee);
+        assert_eq!(tee.0.0, ALL);
+        assert_eq!(tee.1.0, ALL);
+    }
+
+    #[test]
+    fn optional_handler_receives_every_method() {
+        let mut some = Some(Log::default());
+        call_all(&mut some);
+        assert_eq!(some.unwrap().0, ALL);
+
+        let mut none: Option<Log> = None;
+        call_all(&mut none);
+        assert!(none.is_none());
+    }
 }
 
 #[cfg(test)]
