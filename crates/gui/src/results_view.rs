@@ -108,12 +108,14 @@ fn handle_move_keys(ui: &Ui, state: &mut AppState, view: Effective, page: usize)
     })?;
     let rows: Vec<Option<usize>> = match view {
         Effective::List => state
-            .cached_filtered_indices
+            .view_cache
+            .filtered_indices
             .iter()
             .map(|&i| Some(i))
             .collect(),
         Effective::Grouped(_) => state
-            .cached_rows
+            .view_cache
+            .rows
             .iter()
             .map(|r| match r {
                 ResultRow::Hit { index } => Some(*index),
@@ -211,7 +213,7 @@ pub(crate) fn show(ui: &mut Ui, state: &mut AppState) {
 
     let (num_rows, salt, columns) = match view {
         Effective::List => (
-            state.cached_filtered_indices.len(),
+            state.view_cache.filtered_indices.len(),
             "results_list_v2",
             LIST_COLUMNS
                 .iter()
@@ -224,7 +226,7 @@ pub(crate) fn show(ui: &mut Ui, state: &mut AppState) {
                 .collect::<Vec<_>>(),
         ),
         Effective::Grouped(_) => (
-            state.cached_rows.len(),
+            state.view_cache.rows.len(),
             "results_grouped_v2",
             GROUPED_COLUMNS
                 .iter()
@@ -588,7 +590,7 @@ impl ResultsDelegate<'_> {
     /// 全ファイルの一括折りたたみ／展開ボタン。見えている行に開いたグループが 1 つでもあれば
     /// 「折りたたむ」側、全部閉じていれば「展開」側（判定は `any_group_expanded`）。
     fn bulk_toggle_ui(&mut self, ui: &mut Ui, name_right: f32) {
-        let expanded = any_group_expanded(&self.state.cached_rows);
+        let expanded = any_group_expanded(&self.state.view_cache.rows);
         let (label, hover) = if expanded {
             (
                 COLLAPSE_ALL_LABEL,
@@ -721,14 +723,16 @@ impl TableDelegate for ResultsDelegate<'_> {
         ui.data_mut(|d| d.insert_temp(viewport_id(), ui.clip_rect()));
         match self.view {
             Effective::List => {
-                let Some(&index) = self.state.cached_filtered_indices.get(row_nr as usize) else {
+                let Some(&index) = self.state.view_cache.filtered_indices.get(row_nr as usize)
+                else {
                     return;
                 };
                 self.paint_hit_row(ui, row_nr, index);
                 // 一覧の行: 右ダブルクリックで編集可能として開く（左は各セルが受ける）
                 self.open_on_row_double_click(ui, index, false);
             }
-            Effective::Grouped(_) => match self.state.cached_rows.get(row_nr as usize).copied() {
+            Effective::Grouped(_) => match self.state.view_cache.rows.get(row_nr as usize).copied()
+            {
                 Some(ResultRow::FileHeader {
                     first,
                     count,
@@ -754,7 +758,11 @@ impl TableDelegate for ResultsDelegate<'_> {
         }
         match self.view {
             Effective::List => {
-                let Some(&idx) = self.state.cached_filtered_indices.get(cell.row_nr as usize)
+                let Some(&idx) = self
+                    .state
+                    .view_cache
+                    .filtered_indices
+                    .get(cell.row_nr as usize)
                 else {
                     return;
                 };
@@ -762,8 +770,12 @@ impl TableDelegate for ResultsDelegate<'_> {
                 with_stable_id(ui, id, |ui| self.list_cell_ui(ui, cell.col_nr, idx));
             }
             Effective::Grouped(_) => {
-                let Some(ResultRow::Hit { index }) =
-                    self.state.cached_rows.get(cell.row_nr as usize).copied()
+                let Some(ResultRow::Hit { index }) = self
+                    .state
+                    .view_cache
+                    .rows
+                    .get(cell.row_nr as usize)
+                    .copied()
                 else {
                     return; // 見出し行は `row_ui` が描く
                 };
@@ -2638,14 +2650,14 @@ mod tests {
     fn grouped_rows_are_cached_only_for_the_grouped_view() {
         let mut state = state_with_hits(&[("a.docx", 2)]);
         state.refresh_view_order();
-        assert_eq!(state.cached_rows.len(), 3, "見出し 1 + ヒット 2");
+        assert_eq!(state.view_cache.rows.len(), 3, "見出し 1 + ヒット 2");
         state.view_mode = ViewMode::List;
         state.refresh_view_order();
-        assert!(state.cached_rows.is_empty(), "一覧では計算しない");
+        assert!(state.view_cache.rows.is_empty(), "一覧では計算しない");
         state.view_mode = ViewMode::Grouped;
         state.search.set_searching_for_test(true);
         state.refresh_view_order();
-        assert!(state.cached_rows.is_empty(), "検索中は一覧");
+        assert!(state.view_cache.rows.is_empty(), "検索中は一覧");
     }
 
     #[test]
@@ -2656,7 +2668,7 @@ mod tests {
         state.collapsed.insert("C:/tmp/a.docx".into());
         state.collapsed_rev += 1;
         state.refresh_view_order();
-        assert_eq!(state.cached_rows.len(), 1, "見出しだけ");
+        assert_eq!(state.view_cache.rows.len(), 1, "見出しだけ");
         assert_eq!(state.selected, Some(1), "見えなくても選択は保持");
     }
 

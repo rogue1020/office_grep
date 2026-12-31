@@ -235,7 +235,7 @@ fn done_row(ui: &mut Ui, state: &mut AppState) {
     let count_text = if filtering {
         format!(
             "{} / {} 件",
-            state.cached_filtered_indices.len(),
+            state.view_cache.filtered_indices.len(),
             summary.total_hits
         )
     } else {
@@ -266,7 +266,7 @@ fn done_row(ui: &mut Ui, state: &mut AppState) {
     // ─── 幅の見積もり（省く順の判定。描画と同じフォントで測る）───
     let small = TextStyle::Small;
     let badge_margin = 8.0;
-    let rerun_name = rerun_label(state.cached_drilldown_files.len());
+    let rerun_name = rerun_label(state.view_cache.drilldown_files.len());
     let clear_w = if filtering {
         button_width(ui, CLEAR_FILTER_MARK) + sp
     } else {
@@ -494,7 +494,7 @@ fn done_row(ui: &mut Ui, state: &mut AppState) {
                 state.result_filename_filter.clear();
             }
             // lock_focus を直接使うと、IME が Disabled を発行しない環境で
-            // ime_composing が true のまま残り Tab が塞がれる。widgets 側のガードを通す。
+            // `ime.composing` が true のまま残り Tab が塞がれる。widgets 側のガードを通す。
             let width = if plan.filter_narrow {
                 FILTER_WIDTH_NARROW
             } else {
@@ -502,12 +502,11 @@ fn done_row(ui: &mut Ui, state: &mut AppState) {
             };
             // id を固定する（「×」が絞り込み中だけ欄の前に出るため、自動 id だと 1 文字目で id がずれ、
             // 欄がフォーカスを失う）。
-            let resp = crate::widgets::ime_text_field_with_id(
+            let resp = crate::widgets::ime_text_field(
                 ui,
-                egui::Id::unique("result_filter_field"),
+                Some(egui::Id::unique("result_filter_field")),
                 &mut state.result_filename_filter,
-                &mut state.ime_composing,
-                &mut state.ime_committed_this_frame,
+                &mut state.ime,
                 width,
                 FILTER_HINT,
             );
@@ -1024,7 +1023,7 @@ mod tests {
         let width_at = |size: egui::Vec2| {
             let mut h = app_harness(size, state_with_longest_toolbar(false, false));
             h.run_steps(3);
-            let n = h.state().cached_drilldown_files.len();
+            let n = h.state().view_cache.drilldown_files.len();
             h.get_by_label(&rerun_label(n)).rect().width()
         };
         let narrow = width_at(min_window());
@@ -1360,7 +1359,7 @@ mod tests {
             let mut h = app_harness(default_window(), state);
             h.run_steps(3);
             let label = if target == "rerun" {
-                rerun_label(h.state().cached_drilldown_files.len())
+                rerun_label(h.state().view_cache.drilldown_files.len())
             } else {
                 target.to_owned()
             };

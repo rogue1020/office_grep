@@ -337,6 +337,45 @@ struct FolderFilterKey {
     filter: String,
 }
 
+/// 検索結果から作る、表示順・集計・詳細ペインの全文のキャッシュ（ランタイムのみ）。
+///
+/// どれも今の検索結果に対する値なので、`start_search` が丸ごと既定値に戻す。
+/// 検索をまたいで残す値は、ここに入れない。
+///
+/// 表示順は二段構成。ソート順序は絞り込み文字列に依存しないため、両者を別のキーでキャッシュする。
+/// 同居させると絞り込みボックスの打鍵ごとに全件ソートが走る（`ARCHITECTURE.md` DP-SORT-5）。
+#[derive(Default)]
+pub(crate) struct ViewCache {
+    /// 第1段: ソート順序のキャッシュキー。
+    /// `sort_column` は `AppState::sort_column` そのものではなく、
+    /// 検索中は `None` になる実効値（`SortOrderKey` の doc 参照）。
+    sort_key: Option<SortOrderKey>,
+    /// 第1段: 全結果をソートした並び順（絞り込み前）
+    sorted_order: Vec<usize>,
+    /// 第2段: 絞り込みのキャッシュキー。`FilterOrderKey` が第1段のキーを構造として含むため、
+    /// 「第2段キーは第1段キーの上位集合」という不変条件が型で保たれる。
+    filter_key: Option<FilterOrderKey>,
+    pub(crate) filtered_indices: Vec<usize>,
+    pub(crate) drilldown_files: Vec<PathBuf>,
+    /// ファイル別表示（`Sorted`）用: 全結果を Folder・昇順に並べた順序と、その作成時の件数。
+    /// 件数が変わったとき（と検索完了時）にだけ作り直す。打鍵・▼/▶ では再ソートしない（DP-SORT-10）。
+    folder_order_len: Option<usize>,
+    folder_order: Vec<usize>,
+    /// ファイル別表示（`Sorted`）用: 上の順序を絞り込んだもの（O(n) の走査で作る）。
+    folder_filter_key: Option<FolderFilterKey>,
+    folder_filtered: Vec<usize>,
+    /// 第3段: グループ表示の行のキャッシュキー。
+    /// グループ表示で描くときだけ計算する（一覧・検索中は `None`）。
+    group_key: Option<GroupCacheKey>,
+    /// 第3段: グループ表示の行。**読むのは描画時点の値だけ**（テーブルの行数もここから取る）。
+    /// 更新は `refresh_view_order` の中でだけ行う（Task 5 の panic 修正と同じ原則）。
+    pub(crate) rows: Vec<ResultRow>,
+    /// 集計と、作った時点の（結果の件数, スキップの件数）。
+    pub(crate) summary: Option<((usize, usize), Arc<SearchSummary>)>,
+    /// 詳細ペインの全文（選択行の番号ごと）。
+    pub(crate) full_text: Option<crate::detail_pane::FullTextCache>,
+}
+
 /// 詳細条件の入力欄の不正な値を、ステータスバーに出す警告にする。なければ `None`。
 ///
 /// `build_criteria` は不正な値を既定値に倒す（セッション復元などで使う）ので、
@@ -432,8 +471,7 @@ pub struct AppState {
     pub(crate) input_error: Option<InputErrorField>,
 
     // ─── IME 状態（日本語入力中に Enter で検索が起動しないよう）───
-    pub(crate) ime_composing: bool,
-    pub(crate) ime_committed_this_frame: bool,
+    pub(crate) ime: crate::widgets::ImeState,
     /// このフレーム / 直前のフレームに、マウスの押下かクリックでフォーカスを失った入力欄。
     pub(crate) field_left_by_click_this_frame: Option<egui::Id>,
     pub(crate) field_left_by_click_last_frame: Option<egui::Id>,
@@ -457,41 +495,9 @@ pub struct AppState {
     pub(crate) sort_column: Option<ResultColumn>,
     pub(crate) sort_ascending: bool,
 
-    // ─── フィルタ/ソートキャッシュ（ランタイムのみ）───
-    //
-    // 二段構成。ソート順序は絞り込み文字列に依存しないため、両者を別のキーでキャッシュする。
-    // 同居させると絞り込みボックスの打鍵ごとに全件ソートが走る
-    // （詳細: `ARCHITECTURE.md`「注意事項・設計判断」）。
-    /// 第1段: ソート順序のキャッシュキー。
-    /// `sort_column` は `AppState::sort_column` そのものではなく、
-    /// 検索中は `None` になる実効値（`SortOrderKey` の doc 参照）。
-    cached_sort_key: Option<SortOrderKey>,
-    /// 第1段: 全結果をソートした並び順（絞り込み前）
-    cached_sorted_order: Vec<usize>,
-    /// 第2段: 絞り込みのキャッシュキー。`FilterOrderKey` が第1段のキーを構造として含むため、
-    /// 「第2段キーは第1段キーの上位集合」という不変条件が型で保たれる。
-    cached_filter_key: Option<FilterOrderKey>,
-    pub(crate) cached_filtered_indices: Vec<usize>,
-    pub(crate) cached_drilldown_files: Vec<PathBuf>,
-    /// ファイル別表示（`Sorted`）用: 全結果を Folder・昇順に並べた順序と、その作成時の件数。
-    /// 件数が変わったとき（と検索完了時）にだけ作り直す。打鍵・▼/▶ では再ソートしない（DP-SORT-10）。
-    cached_folder_order_len: Option<usize>,
-    cached_folder_order: Vec<usize>,
-    /// ファイル別表示（`Sorted`）用: 上の順序を絞り込んだもの（O(n) の走査で作る）。
-    cached_folder_filter_key: Option<FolderFilterKey>,
-    cached_folder_filtered: Vec<usize>,
-    /// 第3段: グループ表示の行のキャッシュキー。
-    /// グループ表示で描くときだけ計算する（一覧・検索中は `None`）。
-    cached_group_key: Option<GroupCacheKey>,
-    /// 第3段: グループ表示の行。**読むのは描画時点の値だけ**（テーブルの行数もここから取る）。
-    /// 更新は `refresh_view_order` の中でだけ行う（Task 5 の panic 修正と同じ原則）。
-    pub(crate) cached_rows: Vec<ResultRow>,
-
-    // ─── 集計・詳細ペインのキャッシュ（ランタイムのみ。新しい検索で消す）───
-    /// 集計と、作った時点の（結果の件数, スキップの件数）。
-    pub(crate) cached_summary: Option<((usize, usize), Arc<SearchSummary>)>,
-    /// 詳細ペインの全文（選択行の番号ごと）。
-    pub(crate) cached_full_text: Option<crate::detail_pane::FullTextCache>,
+    // ─── 表示順・集計・全文のキャッシュ（ランタイムのみ）───
+    /// 新しい検索で、丸ごと既定値に戻す。
+    pub(crate) view_cache: ViewCache,
 
     // ─── 行選択・折りたたみ（ランタイムのみ）───
     /// 折りたたんだグループの `file_path`。新しい検索でクリアする。
@@ -540,8 +546,7 @@ impl Default for AppState {
             search: SearchController::new(),
             regex_error: None,
             input_error: None,
-            ime_composing: false,
-            ime_committed_this_frame: false,
+            ime: crate::widgets::ImeState::default(),
             field_left_by_click_this_frame: None,
             field_left_by_click_last_frame: None,
             skipped_tab: SkippedTab::Errors,
@@ -552,19 +557,7 @@ impl Default for AppState {
             drilldown_files: Vec::new(),
             sort_column: None,
             sort_ascending: true,
-            cached_sort_key: None,
-            cached_sorted_order: Vec::new(),
-            cached_filter_key: None,
-            cached_filtered_indices: Vec::new(),
-            cached_drilldown_files: Vec::new(),
-            cached_folder_order_len: None,
-            cached_folder_order: Vec::new(),
-            cached_folder_filter_key: None,
-            cached_folder_filtered: Vec::new(),
-            cached_group_key: None,
-            cached_rows: Vec::new(),
-            cached_summary: None,
-            cached_full_text: None,
+            view_cache: ViewCache::default(),
             collapsed: HashSet::new(),
             collapsed_rev: 0,
             selected: None,
@@ -746,7 +739,7 @@ impl AppState {
         // `start_search` は `drilldown_files` を見て検索フォルダを決めるので、先に入れ替える
         let previous = std::mem::replace(
             &mut self.drilldown_files,
-            self.cached_drilldown_files.clone(),
+            self.view_cache.drilldown_files.clone(),
         );
         if !self.start_search() {
             // 断られたら前回の結果が残るので、限定の対象も戻す
@@ -883,19 +876,7 @@ impl AppState {
 
         // SearchController のリセット
         self.search.reset();
-        self.cached_sort_key = None;
-        self.cached_sorted_order = Vec::new();
-        self.cached_filter_key = None;
-        self.cached_filtered_indices = Vec::new();
-        self.cached_drilldown_files = Vec::new();
-        self.cached_folder_order_len = None;
-        self.cached_folder_order = Vec::new();
-        self.cached_folder_filter_key = None;
-        self.cached_folder_filtered = Vec::new();
-        self.cached_group_key = None;
-        self.cached_rows = Vec::new();
-        self.cached_summary = None;
-        self.cached_full_text = None;
+        self.view_cache = ViewCache::default();
         self.skipped_cache = SkippedCache::default();
         self.collapsed.clear();
         self.collapsed_rev += 1;
@@ -962,9 +943,9 @@ impl AppState {
         };
 
         // 第1段: ソート順序（絞り込み文字列に依存しないので、打鍵では再計算しない）
-        if self.cached_sort_key != Some(sort_key) {
-            self.cached_sorted_order = compute_sorted_order(&self.search.results, &sort_key);
-            self.cached_sort_key = Some(sort_key);
+        if self.view_cache.sort_key != Some(sort_key) {
+            self.view_cache.sorted_order = compute_sorted_order(&self.search.results, &sort_key);
+            self.view_cache.sort_key = Some(sort_key);
         }
 
         // 第2段: 結果のファイル名絞り込みフィルタ（dirty flag キャッシュ）
@@ -975,15 +956,15 @@ impl AppState {
             sort: sort_key,
             filter: self.result_filename_filter.clone(),
         };
-        if self.cached_filter_key.as_ref() != Some(&filter_key) {
-            self.cached_filtered_indices = filter_sorted_order(
+        if self.view_cache.filter_key.as_ref() != Some(&filter_key) {
+            self.view_cache.filtered_indices = filter_sorted_order(
                 &self.search.results,
-                &self.cached_sorted_order,
+                &self.view_cache.sorted_order,
                 &filter_key.filter,
             );
-            self.cached_drilldown_files =
-                drilldown_files(&self.search.results, &self.cached_filtered_indices);
-            self.cached_filter_key = Some(filter_key);
+            self.view_cache.drilldown_files =
+                drilldown_files(&self.search.results, &self.view_cache.filtered_indices);
+            self.view_cache.filter_key = Some(filter_key);
         }
 
         // 第3段: グループ表示の行。グループ表示で描くときだけ計算する。
@@ -1000,41 +981,41 @@ impl AppState {
                     collapsed_rev: self.collapsed_rev,
                     order,
                 };
-                if self.cached_group_key.as_ref() != Some(&key) {
+                if self.view_cache.group_key.as_ref() != Some(&key) {
                     // 並びの元になる順序。Sorted は Folder・昇順の全件ソートを件数が変わるまで使い回し、
                     // 打鍵では絞り込むだけ、▼/▶ では束ね直すだけにする（どちらもソートなし）。
                     let ordered: &[usize] = match order {
-                        GroupOrder::Arrival => &self.cached_filtered_indices,
+                        GroupOrder::Arrival => &self.view_cache.filtered_indices,
                         GroupOrder::Sorted => {
-                            if self.cached_folder_order_len != Some(result_len) {
-                                self.cached_folder_order =
+                            if self.view_cache.folder_order_len != Some(result_len) {
+                                self.view_cache.folder_order =
                                     compute_folder_order(&self.search.results);
-                                self.cached_folder_order_len = Some(result_len);
-                                self.cached_folder_filter_key = None;
+                                self.view_cache.folder_order_len = Some(result_len);
+                                self.view_cache.folder_filter_key = None;
                             }
                             let fkey = FolderFilterKey {
                                 result_len,
                                 filter: self.result_filename_filter.clone(),
                             };
-                            if self.cached_folder_filter_key.as_ref() != Some(&fkey) {
-                                self.cached_folder_filtered = filter_sorted_order(
+                            if self.view_cache.folder_filter_key.as_ref() != Some(&fkey) {
+                                self.view_cache.folder_filtered = filter_sorted_order(
                                     &self.search.results,
-                                    &self.cached_folder_order,
+                                    &self.view_cache.folder_order,
                                     &fkey.filter,
                                 );
-                                self.cached_folder_filter_key = Some(fkey);
+                                self.view_cache.folder_filter_key = Some(fkey);
                             }
-                            &self.cached_folder_filtered
+                            &self.view_cache.folder_filtered
                         }
                     };
-                    self.cached_rows =
+                    self.view_cache.rows =
                         bundle_grouped_rows(&self.search.results, ordered, &self.collapsed);
-                    self.cached_group_key = Some(key);
+                    self.view_cache.group_key = Some(key);
                 }
             }
             crate::results_view::Effective::List => {
-                self.cached_group_key = None;
-                self.cached_rows = Vec::new();
+                self.view_cache.group_key = None;
+                self.view_cache.rows = Vec::new();
             }
         }
     }
@@ -1042,20 +1023,20 @@ impl AppState {
     /// 結果の集計。結果かスキップの件数が変わったときだけ計算し直す。
     pub(crate) fn summary(&mut self) -> Arc<SearchSummary> {
         let key = (self.search.results.len(), self.search.skipped_files.len());
-        if let Some((cached_key, summary)) = &self.cached_summary
+        if let Some((cached_key, summary)) = &self.view_cache.summary
             && *cached_key == key
         {
             return summary.clone();
         }
         let summary = Arc::new(self.search.summary());
-        self.cached_summary = Some((key, summary.clone()));
+        self.view_cache.summary = Some((key, summary.clone()));
         summary
     }
 
     fn save_data(&self) -> SaveData {
         SaveData {
             results: self.search.results.clone(),
-            rows: self.cached_filtered_indices.clone(),
+            rows: self.view_cache.filtered_indices.clone(),
             skipped: self.search.skipped_files.clone(),
             search_folder: self.search.search_folder().to_path_buf(),
             criteria: self.searched_form.clone(),
@@ -1252,9 +1233,9 @@ pub(crate) fn draw_app(ui: &mut egui::Ui, state: &mut AppState) {
     // IME コンポジション追跡（日本語入力の確定前に Enter で検索が起動しないよう）
     //
     // 【重要】Commit イベントと Enter キーは同一フレームに届く。
-    // Commit で ime_composing を false にするだけでは同フレームの Enter を捕捉できないため、
+    // Commit で `ime.composing` を false にするだけでは同フレームの Enter を捕捉できないため、
     // 「今フレームで確定した」フラグを別途持ち、次フレームの先頭でリセットする。
-    state.ime_committed_this_frame = false;
+    state.ime.committed_this_frame = false;
     // 押下かクリックでフォーカスを失った欄の記録（`handle_input_field_enter`）。`lost_focus()` は
     // 失った次のフレームまで真なので、直前フレームの記録も残す。
     state.field_left_by_click_last_frame = state.field_left_by_click_this_frame.take();
@@ -1265,11 +1246,11 @@ pub(crate) fn draw_app(ui: &mut egui::Ui, state: &mut AppState) {
                     // egui 0.36 で `Preedit` はタプル→構造体バリアントに変更（`text` フィールド化）。
                     // 空の preedit 文字列は IME が解除されたことを示す（egui 側のドキュメント通り）。
                     egui::ImeEvent::Preedit { text, .. } => {
-                        state.ime_composing = !text.is_empty();
+                        state.ime.composing = !text.is_empty();
                     }
                     egui::ImeEvent::Commit(_) => {
-                        state.ime_composing = false;
-                        state.ime_committed_this_frame = true;
+                        state.ime.composing = false;
+                        state.ime.committed_this_frame = true;
                     }
                     // egui 0.36 で追加（カーソル周辺テキストの削除要求）。
                     // 編集自体は egui の TextEdit 側が処理するため、ここではコンポジション状態の
@@ -1283,7 +1264,7 @@ pub(crate) fn draw_app(ui: &mut egui::Ui, state: &mut AppState) {
                     egui::ImeEvent::Enabled => {}
                     #[allow(deprecated)]
                     egui::ImeEvent::Disabled => {
-                        state.ime_composing = false;
+                        state.ime.composing = false;
                     }
                 }
             }
@@ -1378,7 +1359,7 @@ impl eframe::App for OfficeGrepApp {
 }
 
 /// `drop_text_during_ime_composition` がフレームをまたいで持つ状態。
-/// `AppState::ime_composing`（`draw_app` 内で更新）とは独立で、`raw_input_hook` だけが触る。
+/// `AppState::ime`（`draw_app` 内で更新）とは独立で、`raw_input_hook` だけが触る。
 #[derive(Default)]
 pub(crate) struct ImeTextFilter {
     composing: bool,
@@ -1462,13 +1443,13 @@ pub(crate) fn handle_input_field_enter(ui: &Ui, response: &egui::Response, state
     // IME 確定直後のフォーカス喪失を保護（lock_focus 漏れへのフォールバック）。
     // クリックで離れた欄は引き戻さないが、このフレームの Enter はその欄のものではない
     // （離れた次のフレームも `lost_focus()` が真なので、移った先の欄の確定＋Enter がここに届く）。
-    if state.ime_committed_this_frame {
+    if state.ime.committed_this_frame {
         if !left_by_click {
             response.request_focus();
         }
         return;
     }
-    if !state.ime_composing
+    if !state.ime.composing
         && !state.search.is_running()
         && ui.input(|i| i.key_pressed(egui::Key::Enter))
     {
@@ -2732,7 +2713,7 @@ mod tests {
             s.form.search_pattern = "x".into();
             s.form.exclude_pattern = "b;".repeat(1_001);
             s.drilldown_files = before.clone();
-            s.cached_drilldown_files = vec!["C:\\a\\b.txt".into()];
+            s.view_cache.drilldown_files = vec!["C:\\a\\b.txt".into()];
 
             s.start_drilldown_search();
 
@@ -3341,13 +3322,13 @@ mod tests {
         state.refresh_view_order();
 
         assert_eq!(
-            state.cached_filtered_indices.len(),
+            state.view_cache.filtered_indices.len(),
             2,
             "描画を経ずに絞り込み結果が構築されること: {:?}",
-            state.cached_filtered_indices
+            state.view_cache.filtered_indices
         );
         assert_eq!(
-            state.cached_drilldown_files.len(),
+            state.view_cache.drilldown_files.len(),
             2,
             "ドリルダウン対象も同時に構築されること"
         );
@@ -3366,7 +3347,7 @@ mod tests {
 
         state.refresh_view_order();
 
-        assert_eq!(state.cached_filtered_indices, vec![0]);
+        assert_eq!(state.view_cache.filtered_indices, vec![0]);
     }
 
     /// S-10-2: usize::MAX を渡しても apply_session() がクランプして正常値になること。
@@ -4299,14 +4280,14 @@ b: 0 件"
         let state = crate::test_support::state_with_hits(&[("a.docx", 2)]);
         let mut h = crate::test_support::app_harness(crate::test_support::default_window(), state);
         h.run();
-        let first = h.state().cached_summary.as_ref().unwrap().1.clone();
+        let first = h.state().view_cache.summary.as_ref().unwrap().1.clone();
         assert_eq!(first.total_hits, 2);
 
         // 件数を変えずに中身を変える。集計し直していれば「2 ファイル」になる
         h.state_mut().search.results[1].file_path = "C:/tmp/other.docx".into();
         h.run();
         h.run();
-        let second = h.state().cached_summary.as_ref().unwrap().1.clone();
+        let second = h.state().view_cache.summary.as_ref().unwrap().1.clone();
         assert!(Arc::ptr_eq(&first, &second), "描画のたびに集計しない");
         assert!(h.query_by_label("1 ファイル").is_some());
 
@@ -4315,7 +4296,13 @@ b: 0 件"
         h.run();
         assert!(h.query_by_label("3 件").is_some());
         assert_eq!(
-            h.state().cached_summary.as_ref().unwrap().1.matched_files,
+            h.state()
+                .view_cache
+                .summary
+                .as_ref()
+                .unwrap()
+                .1
+                .matched_files,
             2
         );
 
@@ -4325,7 +4312,13 @@ b: 0 件"
             .push(("x.docx".into(), "理由".into()));
         h.run();
         assert_eq!(
-            h.state().cached_summary.as_ref().unwrap().1.skipped_files,
+            h.state()
+                .view_cache
+                .summary
+                .as_ref()
+                .unwrap()
+                .1
+                .skipped_files,
             1
         );
     }

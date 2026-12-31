@@ -238,7 +238,7 @@ UI フォーム入力・表示制御・ファイル保存通知のみを保持�
 | `search` | `SearchController` | 検索ライフサイクル全体（状態・進捗・結果）を委譲 |
 | `form` | `FormState` | 検索フォームの全入力値（永続化可能なスナップショット）。詳細は `session.rs` 参照 |
 | `searched_form` | `FormState` | 直近に始めた検索の条件（検証で止まった検索では変わらない）。「結果を保存」の条件 JSON に使う |
-| `drilldown_files` | `Vec<PathBuf>` | ドリルダウン対象ファイルリスト（空=通常検索）。結果ツールバーの「この N ファイルで再検索」が `cached_drilldown_files` から設定し、その場で再検索する（`start_drilldown_search`） |
+| `drilldown_files` | `Vec<PathBuf>` | ドリルダウン対象ファイルリスト（空=通常検索）。結果ツールバーの「この N ファイルで再検索」が `view_cache.drilldown_files` から設定し、その場で再検索する（`start_drilldown_search`） |
 | `regex_error` | `Option<String>` | 正規表現のコンパイルエラー文言（`input_panel::regex_error_band` が表示） |
 | `input_error` | `Option<InputErrorField>` | 検索開始の検証で弾かれた欄（`Folder` / `Pattern`）。該当欄の枠を警告色にする。その欄を編集するか検索が始まるとクリア。詳細条件（更新日時・サイズ上限・タイムアウト）の不正な値も検索開始時に弾くが、枠は付けず `status_message` だけで知らせる（`advanced_value_error`。`build_criteria` は不正な値を既定値に倒すので、その前で止める） |
 | `view_mode` | `ViewMode` | 結果の表示形式の希望（`Grouped` が既定 / `List`）。実際に描く表示は `results_view::effective_view`（DP-SORT-10） |
@@ -246,8 +246,7 @@ UI フォーム入力・表示制御・ファイル保存通知のみを保持�
 | `collapsed` / `collapsed_rev` | `HashSet<String>` / `u64` | 折りたたんだグループの `file_path`、およびその変更のたびに増やす版番号（第3段キャッシュのキー）。ランタイムのみ・新しい検索でクリア |
 | `sort_column` | `Option<ResultColumn>` | ソート列（`None`=ソートなし）。`app_logic.rs` の enum で、素の `usize` ではない。一覧表示のヘッダークリックだけが変える |
 | `sort_ascending` | `bool` | 選択列の昇順/降順。タイブレークキーは常に昇順（DP-SORT-3 参照） |
-| `ime_composing` | `bool` | IME 変換中フラグ（Enter 誤起動防止） |
-| `ime_committed_this_frame` | `bool` | IME 確定が今フレームで発生したフラグ |
+| `ime` | `ImeState` | IME の状態（`widgets.rs`）。`composing` は変換中フラグ（Enter 誤起動防止）、`committed_this_frame` は IME 確定が今フレームで発生したフラグ |
 | `field_left_by_click_this_frame` / `field_left_by_click_last_frame` | `Option<egui::Id>` | 今 / 直前のフレームに、マウスの押下かクリックでフォーカスを失った入力欄（「IME 制御」参照） |
 | `skipped_tab` | `SkippedTab` | スキップ一覧ポップオーバーのタブの記憶（⚠ エラー / 📁 対象外）。開閉は egui が持つので開閉フラグは無い |
 | `skipped_cache` | `SkippedCache` | エラー・対象外の一覧の並べ替え、表示行、開いている理由。件数か開閉が変わったときだけ作り直し、新しい検索で消す（DP-UI-16）。ランタイムのみ |
@@ -257,14 +256,24 @@ UI フォーム入力・表示制御・ファイル保存通知のみを保持�
 | `csv_inbox` | `egui_inbox::UiInbox<CsvResult>` | CSV 保存スレッドと、ファイル・フォルダを開くスレッドからの通知チャネル（保存の成功/エラー/条件保存/開けなかった理由）。旧 `Arc<Mutex>` 2本を統合 |
 | `toasts` | `egui_notify::Toasts` | トースト通知ウィジェット（検索完了、CSV保存成功・エラー、コピーなど）。左下に出し、下の余白は `draw_app` がステータスバーの高さから毎フレーム決める（右上は検索ボタンなど、右下は詳細ペイン下端のボタンを隠すため）。egui-notify は文を折り返さないので、通知は `show_timed_toast`・`show_error_toast`・`show_copied_toast`（`app.rs`）から出す。文を折り返し、時間で消える通知を同時に 1 件までにするため（保存エラーを「❌」で閉じた後、通知がすべて消えるまでは 2 件になりうる） |
 | `office_opener` | `OfficeOpener` | Excel/PowerPoint 起動ヘルパー（起動時に初期化済み） |
-| `cached_sort_key` | `Option<SortOrderKey>` | 第1段（並べ替え）のキャッシュキー。ランタイムのみ・セッション保存なし |
-| `cached_sorted_order` | `Vec<usize>` | 第1段: 全結果をソートした並び順（絞り込み前） |
-| `cached_filter_key` | `Option<FilterOrderKey>` | 第2段（絞り込み）のキャッシュキー。`SortOrderKey` を構造として含む |
-| `cached_filtered_indices` | `Vec<usize>` | キャッシュ済みフィルタ済みインデックス列。キーが変化したフレームのみ再計算 |
-| `cached_drilldown_files` | `Vec<PathBuf>` | フィルタ変化時のみ再計算するドリルダウン対象ファイルセット。ランタイムのみ・セッション保存なし |
-| `cached_summary` | `Option<((usize, usize), Arc<SearchSummary>)>` | 結果ツールバーの集計と、計算した時点の（結果の件数, スキップの件数）。件数が変わったときだけ計算し直す（DP-UI-15）。ランタイムのみ |
-| `cached_full_text` | `Option<FullTextCache>` | 詳細ペインに出す全文（印を付け、長さを切ったもの）。選択行が変わるか、新しい検索を始めるまで使い回す（DP-UI-15）。ランタイムのみ |
-| `cached_group_key` / `cached_rows` | `Option<GroupCacheKey>` / `Vec<ResultRow>` | 第3段: ファイル別表示の行（見出し行とヒット行）とそのキャッシュキー。ファイル別で描くときだけ計算し、一覧では空に戻す（DP-SORT-10）。ランタイムのみ |
+| `view_cache` | `ViewCache` | 表示順・集計・詳細ペインの全文のキャッシュ（下の表）。`start_search` が丸ごと既定値に戻す。ランタイムのみ・セッション保存なし |
+
+### `ViewCache`（app.rs）
+
+今の検索結果から作るキャッシュ。初期値はどれも `None` か空（`#[derive(Default)]`）。検索をまたいで残す値は入れない。
+
+| フィールド | 型 | 意味 |
+|-----------|---|------|
+| `sort_key` | `Option<SortOrderKey>` | 第1段（並べ替え）のキャッシュキー |
+| `sorted_order` | `Vec<usize>` | 第1段: 全結果をソートした並び順（絞り込み前） |
+| `filter_key` | `Option<FilterOrderKey>` | 第2段（絞り込み）のキャッシュキー。`SortOrderKey` を構造として含む |
+| `filtered_indices` | `Vec<usize>` | キャッシュ済みフィルタ済みインデックス列。キーが変化したフレームのみ再計算 |
+| `drilldown_files` | `Vec<PathBuf>` | フィルタ変化時のみ再計算するドリルダウン対象ファイルセット |
+| `folder_order_len` / `folder_order` | `Option<usize>` / `Vec<usize>` | ファイル別表示用: 全結果を Folder・昇順に並べた順序と、作った時点の件数（DP-SORT-10） |
+| `folder_filter_key` / `folder_filtered` | `Option<FolderFilterKey>` / `Vec<usize>` | ファイル別表示用: 上の順序を絞り込んだものと、そのキャッシュキー（DP-SORT-10） |
+| `group_key` / `rows` | `Option<GroupCacheKey>` / `Vec<ResultRow>` | 第3段: ファイル別表示の行（見出し行とヒット行）とそのキャッシュキー。ファイル別で描くときだけ計算し、一覧では空に戻す（DP-SORT-10） |
+| `summary` | `Option<((usize, usize), Arc<SearchSummary>)>` | 結果ツールバーの集計と、計算した時点の（結果の件数, スキップの件数）。件数が変わったときだけ計算し直す（DP-UI-15） |
+| `full_text` | `Option<FullTextCache>` | 詳細ペインに出す全文（印を付け、長さを切ったもの）。選択行が変わるか、新しい検索を始めるまで使い回す（DP-UI-15） |
 
 条件チップの開閉状態を表すフィールドは無い。「詳細設定」を折りたたみで開閉する仕組み
 （旧 `FormState::show_advanced`）は廃止した（DP-SESSION-3）。
@@ -646,10 +655,10 @@ eframe::App::update() 毎フレーム
        └─ csv_inbox.read(ui) で CSV 保存通知を回収 → toasts でトースト表示
 
 結果操作
-  ├─ 並べ替え（sort_column）→ dirty flag キャッシュ第1段（cached_sort_key）→ cached_sorted_order
-  ├─ 絞り込み（result_filename_filter）→ dirty flag キャッシュ第2段（cached_filter_key）→ cached_filtered_indices
+  ├─ 並べ替え（sort_column）→ dirty flag キャッシュ第1段（view_cache.sort_key）→ view_cache.sorted_order
+  ├─ 絞り込み（result_filename_filter）→ dirty flag キャッシュ第2段（view_cache.filter_key）→ view_cache.filtered_indices
   │   ※ 二段に分ける理由は DP-SORT-5 参照
-  │   → ファイル別表示のときだけ第3段（cached_group_key → cached_rows）: DP-SORT-10
+  │   → ファイル別表示のときだけ第3段（view_cache.group_key → view_cache.rows）: DP-SORT-10
   │   → egui_table の仮想スクロールで全件を連続描画（ページ送りなし）
   ├─ ドリルダウン: drilldown_files にファイルリストをセット → その場で再検索（start_drilldown_search）
   ├─ 検索結果保存: AppState::save_data() で結果・スキップ一覧・検索フォルダ・検索時の条件（searched_form）を複製し、別スレッドで実行
@@ -690,7 +699,7 @@ eframe::App::ui(ui, frame)  [app.rs]  ※ egui 0.34: update→ui に移行
                               テストから駆動できないため本体を分離している
        ├─ text_edit_focused_at_frame_start の記録（結果テーブルのキー操作用。DP-UI-8。enforce_min_window_size の直後）
        ├─ poll_receiver()             [毎フレーム: SearchMsg 回収]
-       ├─ Esc キー: 検索中断 / IME イベント処理（ime_composing・ime_committed_this_frame）
+       ├─ Esc キー: 検索中断 / IME イベント処理（ime.composing・ime.committed_this_frame）
        │
        ├─ Panel::top("input_panel_v2")  ※ min_size / max_size を付けない（内容の高さに追従）
        │      ※ パネル直下に ScrollArea は置かない（下記「永続化される UI 状態に注意」）
@@ -724,7 +733,7 @@ eframe::App::ui(ui, frame)  [app.rs]  ※ egui 0.34: update→ui に移行
        │                （ポップオーバー: 2タブ（⚠ エラー: `show_skipped_list` / 📁 対象外: `show_not_target_list`、
        │                理由の見出しつき → DP-UI-16）。どちらも `ScrollArea::show_rows` で行仮想化 → DP-UI-1。
        │                高さの上限 SKIPPED_LIST_MAX_HEIGHT、幅は SKIPPED_LIST_WIDTH に固定）
-       │                右寄せ: 絞り込み欄（widgets::ime_text_field_with_id で id 固定。前に出入りする × で自動 id がずれないため）/ × / 「ファイル別｜一覧」トグル
+       │                右寄せ: 絞り込み欄（widgets::ime_text_field に id を渡して固定。前に出入りする × で自動 id がずれないため）/ × / 「ファイル別｜一覧」トグル
        │                （選ばれていない側にも枠を描き、隙間なく並べて内側の角を落とした 1 組。`selectable_label` は選ばれていない側を
        │                枠のない文字で描き、押せる部品に見えないため。`view_toggle_is_a_segmented_pair`。選ばれている側は色に加えて
        │                `VIEW_SELECTED_STROKE_WIDTH`（2px）の `selection.stroke` 色の枠で示す。`Button::stroke` だと枠の分だけ
@@ -789,7 +798,7 @@ eframe::App::ui(ui, frame)  [app.rs]  ※ egui 0.34: update→ui に移行
        │         │   ファイル名との間に隙間を空けない。幅が足りないときはファイル名を優先する（`Label::truncate` は残りの幅を
        │         │   使い切るので、ファイル名の幅を先に測り、フォルダには残りだけを与えて省略。残りが `FOLDER_MIN_WIDTH` 未満なら
        │         │   フォルダを出さない）。検索ルート直下のファイルはフォルダを出さない
-       │         │   「該当箇所」列のヘッダー右端に一括トグル（`bulk_toggle_ui`）。ラベルは `app_logic::any_group_expanded(cached_rows)`
+       │         │   「該当箇所」列のヘッダー右端に一括トグル（`bulk_toggle_ui`）。ラベルは `app_logic::any_group_expanded(view_cache.rows)`
        │         │   （開いた見出し行が 1 つでもあれば「▼ すべて折りたたむ」、全部閉じていれば「▶ すべて展開」）。折りたたみは
        │         │   `results` の全 `file_path` を `collapsed` に入れる（絞り込みで見えないファイルも含む。`AppState::collapse_all_groups`）、
        │         │   展開は `collapsed.clear()`（`expand_all_groups`）。どちらも `collapsed_rev` を進めるだけで全件ソートは走らず、`selected` も変えない
@@ -1024,17 +1033,17 @@ UI コンポーネント境界 3:1）。半透明色は `blend_over()` で背景
 
 ### IME 制御
 
-- `ime_composing: bool` — IME変換中フラグ（Enter誤起動防止 / Tab抑制）
-- `ime_committed_this_frame: bool` — 確定フレームのみ検索トリガー
-- `OfficeGrepApp::ime_text_filter: ImeTextFilter` — 変換中に二重に届く `Text` を捨てるための状態（下記）。`AppState::ime_composing` とは独立で、`raw_input_hook` だけが触る
+- `AppState::ime.composing: bool` — IME変換中フラグ（Enter誤起動防止 / Tab抑制）
+- `AppState::ime.committed_this_frame: bool` — 確定フレームのみ検索トリガー
+- `OfficeGrepApp::ime_text_filter: ImeTextFilter` — 変換中に二重に届く `Text` を捨てるための状態（下記）。`AppState::ime` とは独立で、`raw_input_hook` だけが触る
 
 **変換中に二重に届く `Text` の除去**: 変換を始めたキーの直後に次のキーをすばやく打つと、そのキーが IME の Preedit に入ると同時に `Event::Text` としても届くことがある（非力なノートPCの実機ログで確認。1 つの RawInput に `Ime(Preedit "ｑ")`・`Key(W down)`・`Text("w")` が並び、IME 側の Preedit はその後 `"くぇ"` になる）。egui-winit 0.37 は IME が処理したキーを `VK_PROCESSKEY`（winit の `NamedKey::Process`）で見分けて除くが、このキーには印が付かずすり抜ける。TextEdit は `Text` を受けると変換中の範囲を消してから挿入するので、表示が「wくぇｒｔｙ」のように崩れる。対策として `eframe::App::raw_input_hook` で `drop_text_during_ime_composition`（`app.rs`）を通し、変換中（空でない Preedit から、`Commit`・空の Preedit・`WindowFocused(false)` まで。非推奨で egui-winit 0.37 は発行しない `Disabled` も防御のため終了扱い）に届いた `Text` だけを取り除く。日本語 IME は変換中の文字キーをすべて受けるので、変換中の `Text` は二重入力とみなせる。`Ime`・`Key` などほかのイベントは消さず、順序も変えない。変換中フラグが残ると以後の英字入力がすべて捨てられるため、バッチの先頭で直前フレームのフォーカス（`ctx.memory().focused()`）が変換開始時と違えば解除する。`raw_input_hook` を使うのは、ウィジェットの描画順と関係なく、フレームごとに 1 回、届いたイベントの並びのまま判定でき、状態も `AppState` の外に置けるため（TextEdit が読むのは `InputState.events` なので、TextEdit より前に `ctx.input_mut` で消しても効きはする。下の Tab 抑制で `ctx.input_mut` が効かないのは、フォーカス処理が Key を `begin_pass` で先に読むから）。修正版で同じ競合が起きたとき、`Text("w")` が捨てられて `Commit("くぇｒｔｙ")` だけが残り、IME オフの英字入力は全部届くことを実機ログで確かめた（2026-12-14）。
 
-**Tab抑制の仕組み**: TextEdit に `.lock_focus(ime_composing)` を設定。IME変換中は `EventFilter { tab: true }` が有効になり、egui の `Focus::begin_pass()` が Tab をフォーカス移動として処理しなくなる。`ctx.input_mut` による InputState 操作は RawInput に届かないため無効（2026-04-08 根本修正済み）。
+**Tab抑制の仕組み**: TextEdit に `.lock_focus(ime.composing)` を設定。IME変換中は `EventFilter { tab: true }` が有効になり、egui の `Focus::begin_pass()` が Tab をフォーカス移動として処理しなくなる。`ctx.input_mut` による InputState 操作は RawInput に届かないため無効（2026-04-08 根本修正済み）。
 
 **確定直後のフォーカス引き戻しと、クリックで離れたときの例外**: `handle_input_field_enter`（`app.rs`）は、確定と同じフレームに欄がフォーカスを失ったら `request_focus()` で引き戻す（lock_focus 漏れへのフォールバック）。ただし欄の外をクリックして離れたときは引き戻さない。クリック先で、フォーカスが外れるフレームが違う。
 - **空白・ボタンなど（フォーカスを奪わない所）**: egui 0.36 の既定（`SurrenderFocusOn::Clicks`）では、押下ではなく**クリック成立（解放）のフレーム**で外れる。`lost_focus()` は失った**次のフレームまで**真のまま（`id_two_frames_ago` の窓）。そこで、`lost_focus()` が真のフレームに押下かクリックがあったらその欄の `Id` を `field_left_by_click_this_frame` に記録し、フレーム先頭で `field_left_by_click_last_frame` へ送って 2 フレーム分見る。記録は欄ごとで、「直近のクリックの有無」では判定しない。そうすると、欄の中や別の欄をクリックした次のフレームに Enter で失った `lost_focus()` を「マウスで離れた」と取り違え、確定と同時の Enter で検索が起動する。また、クリックで離れた欄は引き戻さないだけで、確定のフレームの Enter では検索しない。離れた欄も次のフレームまで `lost_focus()` が真なので、移った先の欄で確定と Enter が同時に届くと、離れた欄の側が検索を起動してしまうため。
-- **別のテキスト欄**: TextEdit は押下のフレームでフォーカスを奪う（`text_cursor_state.rs` の `pointer_interaction`）。移った先が離れる欄より**先に描かれる**なら、離れる欄はそのフレームで `lost_focus()` が真になり、押下があったので上の記録に載る。移った先が `ime_text_field` なら、その `gained_focus()` も `ime_committed_this_frame` を false に戻す（`widgets.rs`）が、`text_field`（日付・サイズ・タイムアウト）は戻さないので、押下の記録が要る。
+- **別のテキスト欄**: TextEdit は押下のフレームでフォーカスを奪う（`text_cursor_state.rs` の `pointer_interaction`）。移った先が離れる欄より**先に描かれる**なら、離れる欄はそのフレームで `lost_focus()` が真になり、押下があったので上の記録に載る。移った先が `ime_text_field` なら、その `gained_focus()` も `ime.committed_this_frame` を false に戻す（`widgets.rs`）が、`text_field`（日付・サイズ・タイムアウト）は戻さないので、押下の記録が要る。
 - **守っていない並び**: 移った先が離れる欄より**後に描かれ**、確定が押下の**次のフレーム**に届き、解放がそれより後になる場合。離れる欄は押下のフレームではまだフォーカスを持っていて `lost_focus()` が立たず、記録されない（解放が次のフレームに届けば、そこでクリックとして記録される）。次のフレームの確定で引き戻される（解放のフレームで移った先がフォーカスを取り直すので一時的と見込むが、未確認）。2026-10-13 より前の押下での判定でも同じだった。
 - **守っていない並び（入力エラー）**: 欄を離れた**次のフレーム**に、移った先の欄で Enter が届いて入力エラーになる場合。離れた欄もまだ `lost_focus()` が真なので、Shift+Tab で前の欄へ移ったときや、後に描かれる欄を押したときは、離れた欄へフォーカスが戻る。1 フレーム差の操作でしか起きない。
 
@@ -1648,20 +1657,22 @@ UI 再設計（2026-10）で、旧 `Ext`（拡張子）・`Sheet`・`Kind`（種
 
 #### DP-SORT-5: **フィルタ/ソートキャッシュは二段に分ける**（計算は `app_logic.rs`、キャッシュ管理は `app.rs::AppState::refresh_view_order`）
 
-**結論**: ソート順序は絞り込み文字列に依存しないため、`cached_sort_key` と `cached_filter_key` を**別に持つ**。検索中は並べ替えを保留する。
+**結論**: ソート順序は絞り込み文字列に依存しないため、`view_cache.sort_key` と `view_cache.filter_key` を**別に持つ**。検索中は並べ替えを保留する。
 **壊れ方**: 同居させると絞り込みボックスの**打鍵ごとに全件ソート**が走る。検索中に並べ替えると全体で O(n² log n) になる。
 **回帰テスト**: `filtering_a_sorted_list_equals_sorting_the_filtered_list` / `refresh_view_order_updates_cache_without_drawing`
 **関連**: 第2段の不変条件は DP-SORT-7、再計算タイミングは DP-SORT-8、純粋関数の置き場は DP-SORT-9、ファイル別表示の第3段は DP-SORT-10（本項の「二段」は並べ替えと絞り込みの 2 段。ファイル別表示も、Folder・昇順の全件ソートを件数が変わるまで使い回すので打鍵では再ソートしない。仕組みは DP-SORT-10）。
 
-ソート順序は絞り込み文字列に依存しないため、`cached_sort_key`（`SortOrderKey`: 結果件数・実効ソート列・昇順）と `cached_filter_key`（`FilterOrderKey`: + 絞り込み文字列）を別に持つ。同居させると絞り込みボックスの**打鍵ごとに全件ソートが走る**。第2段はソート済み順序を走査して絞り込むだけで、全順序であれば「ソートしてから絞り込む」＝「絞り込んでからソートする」が成り立つ（回帰テスト: `tests/integration/app_logic.rs::filtering_a_sorted_list_equals_sorting_the_filtered_list`）。**検索中（`search.is_running()`）は並べ替えを保留する**: `results` は検索中ほぼ毎フレーム増えて件数キーが変わり続けるため、ソートすると全体で O(n² log n) になる。検索中の並びはどのみち毎フレーム変わって読めないので、完了後に一度だけ並べ替える。実測値と採らなかった選択肢は `docs/PERFORMANCE.md`「結果テーブルのソート」参照。
+ソート順序は絞り込み文字列に依存しないため、`view_cache.sort_key`（`SortOrderKey`: 結果件数・実効ソート列・昇順）と `view_cache.filter_key`（`FilterOrderKey`: + 絞り込み文字列）を別に持つ。同居させると絞り込みボックスの**打鍵ごとに全件ソートが走る**。第2段はソート済み順序を走査して絞り込むだけで、全順序であれば「ソートしてから絞り込む」＝「絞り込んでからソートする」が成り立つ（回帰テスト: `tests/integration/app_logic.rs::filtering_a_sorted_list_equals_sorting_the_filtered_list`）。**検索中（`search.is_running()`）は並べ替えを保留する**: `results` は検索中ほぼ毎フレーム増えて件数キーが変わり続けるため、ソートすると全体で O(n² log n) になる。検索中の並びはどのみち毎フレーム変わって読めないので、完了後に一度だけ並べ替える。実測値と採らなかった選択肢は `docs/PERFORMANCE.md`「結果テーブルのソート」参照。
 
-#### DP-SORT-6: **`cached_drilldown_files` / `cached_filter_key` / `cached_filtered_indices` はランタイム専用**
+#### DP-SORT-6: **`ViewCache` の `drilldown_files` / `filter_key` / `filtered_indices` はランタイム専用**
 
-キャッシュ再計算はフィルタ/ソートキーの変化で検知。`cached_drilldown_files` は結果ツールバーの「この N ファイルで再検索」の件数表示と実行に使用。直接 `results` から毎フレーム計算すると O(n) スキャンが走るため、キャッシュ更新タイミングに一元化。
+キャッシュ再計算はフィルタ/ソートキーの変化で検知。`view_cache.drilldown_files` は結果ツールバーの「この N ファイルで再検索」の件数表示と実行に使用。直接 `results` から毎フレーム計算すると O(n) スキャンが走るため、キャッシュ更新タイミングに一元化。
+
+検索結果から作るキャッシュを足すときは `ViewCache` に入れる（スキップ一覧のキャッシュは、`skipped_cache` が別に持つ）。`AppState` に直接置くと、`start_search` での初期化を忘れてもコンパイルが通り、新しい検索に前回の値が使われる（件数をキーにしたものは、前回と件数が同じだと作り直されない）。
 
 #### DP-SORT-7: **第2段のキーが第1段のキーの上位集合であるという不変条件は型で保つ**
 
-`FilterOrderKey` が `SortOrderKey` を**フィールドとして入れ子に持つ**。以前は両者が独立したタプル（`(usize, Option<usize>, bool)` と `(usize, String, Option<usize>, bool)`）で、要素が揃っていることを人間が目視で保つしかなかった。崩すと `cached_sorted_order` が更新されたのに絞り込み結果が古いまま残る（検索完了フレームでまさに起きる）。入れ子にしてあれば第1段にフィールドを足しても第2段に自動で入る。
+`FilterOrderKey` が `SortOrderKey` を**フィールドとして入れ子に持つ**。以前は両者が独立したタプル（`(usize, Option<usize>, bool)` と `(usize, String, Option<usize>, bool)`）で、要素が揃っていることを人間が目視で保つしかなかった。崩すと `view_cache.sorted_order` が更新されたのに絞り込み結果が古いまま残る（検索完了フレームでまさに起きる）。入れ子にしてあれば第1段にフィールドを足しても第2段に自動で入る。
 
 #### DP-SORT-8: **再計算は描画より前に呼ぶ（`draw_app` の先頭と、`results_view::show` の描画直前）**
 
@@ -1675,7 +1686,7 @@ egui に依存しないので core 側の高速テストに載る。**テスト�
 
 #### DP-SORT-10: **ファイル別表示は第3段の行モデルで、検索中は一覧で描く。切り替え点は `effective_view` の 1 か所**（`app_logic.rs::compute_folder_order` / `bundle_grouped_rows` / `results_view.rs::effective_view` / `app.rs::refresh_view_order`）
 
-**結論**: ファイル別表示（既定）の行（見出し行 `FileHeader`・ヒット行 `Hit`）は、並べ終えたインデックスから `bundle_grouped_rows` が作って `cached_rows` に持つ（第3段）。実際に描く表示は `effective_view()` が決める: 検索中は `view_mode` に関わらず一覧（到着順）、完了後は `view_mode` に従う。
+**結論**: ファイル別表示（既定）の行（見出し行 `FileHeader`・ヒット行 `Hit`）は、並べ終えたインデックスから `bundle_grouped_rows` が作って `view_cache.rows` に持つ（第3段）。実際に描く表示は `effective_view()` が決める: 検索中は `view_mode` に関わらず一覧（到着順）、完了後は `view_mode` に従う。
 **壊れ方**: 検索中にグループ化すると、並列検索で複数ファイルの結果が交互に届くため、先にあるグループへヒットが挿入されて下の行が跳ねる。DP-SORT-1・DP-SORT-5 の「検索中は並べ替えを保留し、完了時に一度だけ適用する」とも食い違う。
 **トレードオフ**: ファイル別表示の第3段は、打鍵や折りたたみのたびに束ね直す（O(n)、ソートなし。下記「コスト」）。並べ替えの結果を 2 組（一覧用の第1・2段と、ファイル別用の Folder・昇順の順序とその絞り込み）持つぶんメモリを使う。
 **回帰テスト**: `grouped_view_sorts_only_when_results_change`（打鍵・▼/▶ で全件ソートが走らず、件数が変わったときと検索完了時に 1 回だけ走る。ソート回数は `app_logic::folder_sort_runs()` で数える）/ `cached_folder_order_rows_equal_the_reference_for_every_filter_and_collapse`（キャッシュ経由の行が、その場で全件ソートして束ねる参照実装と一致する）/ `done_search_shows_grouped_view_and_running_search_shows_list` / `grouped_rows_are_cached_only_for_the_grouped_view` / `collapsing_rebuilds_rows_and_selection_survives_being_hidden` / `view_toggle_takes_effect_in_the_same_frame`（いずれも `results_view.rs`）
@@ -1688,11 +1699,11 @@ egui に依存しないので core 側の高速テストに載る。**テスト�
 **別案への切り替え点**: 別案は「検索中も到着順でグループ表示（既存のグループへは行を差し込む）」。`effective_view` の `(true, _) => Effective::List` の腕を `Effective::Grouped(GroupOrder::Arrival)` に替えるだけで、描画・`refresh_view_order` の第3段（どちらも `effective_view` で分岐する）が追従する。ただし第3段は検索中も毎フレーム（結果が増えるたび）走ることになり、コストは未計測。
 
 **第3段と順序のキャッシュ**: ファイル別（`Sorted`）の並びは並べ替え列に依存せず Folder・昇順に固定なので、一覧用の第1・2段とは別に持つ。
-- `cached_folder_order`（キー: 結果の件数）: 全結果を Folder・昇順に並べた順序（`compute_folder_order`）。**全件ソートはここだけ**で、件数が変わったとき（検索完了時を含む。検索中は一覧で描くので走らない）に 1 回だけ走る。
-- `cached_folder_filtered`（キー: 件数 + 絞り込み文字列）: 上の順序を `filter_sorted_order` で絞り込む。走査だけなので並びは保たれ、「ソートしてから絞り込む」＝「絞り込んでからソートする」（DP-SORT-5）。
-- `cached_rows`（キー `GroupCacheKey { result_len, filter, sort, collapsed_rev, order }`）: 上の順序を `bundle_grouped_rows` で束ねる（O(n)、ソートなし）。`sort`（一覧の並べ替え列）は `Arrival` のときだけキーに入れる。`Sorted` では結果が変わらないので入れない。一覧で描くときは `cached_rows` を空に戻す。新しい検索の開始で、これらはすべて破棄する。
+- `view_cache.folder_order`（キー: 結果の件数）: 全結果を Folder・昇順に並べた順序（`compute_folder_order`）。**全件ソートはここだけ**で、件数が変わったとき（検索完了時を含む。検索中は一覧で描くので走らない）に 1 回だけ走る。
+- `view_cache.folder_filtered`（キー: 件数 + 絞り込み文字列）: 上の順序を `filter_sorted_order` で絞り込む。走査だけなので並びは保たれ、「ソートしてから絞り込む」＝「絞り込んでからソートする」（DP-SORT-5）。
+- `view_cache.rows`（キー `GroupCacheKey { result_len, filter, sort, collapsed_rev, order }`）: 上の順序を `bundle_grouped_rows` で束ねる（O(n)、ソートなし）。`sort`（一覧の並べ替え列）は `Arrival` のときだけキーに入れる。`Sorted` では結果が変わらないので入れない。一覧で描くときは `view_cache.rows` を空に戻す。新しい検索の開始で、これらはすべて破棄する。
 
-**コスト（10 万件・release の実測）**: かつては `build_grouped_rows(Sorted)` が、打鍵・▼/▶ のたびに可視行すべての `sort_keys` を作り直してソートしていた（1 回 約 155〜170 ms）。ソートをやめた後（`drilldown_files` の改善前に測定）は、打鍵が約 42〜51 ms、▼/▶ は束ね直しだけで約 10〜14 ms、検索完了後の初回構築は全件ソート 1 回を含めて約 195〜218 ms。打鍵に残る時間はソートではなく、2 回の絞り込みの走査（第2段と `cached_folder_filtered`）、第2段のドリルダウン対象の集計（`drilldown_files`）、束ね直しの 4 つにおおむね分かれる（どれか 1 つが大半を占めるわけではない）。`drilldown_files` は重複の判定を借用の `&Path` で行い、`PathBuf` は初めて出たファイルにだけ作る（ヒットごとに作ると件数ぶんのアロケーションになる）。数値の表・内訳と測り方は `docs/PERFORMANCE.md`。
+**コスト（10 万件・release の実測）**: かつては `build_grouped_rows(Sorted)` が、打鍵・▼/▶ のたびに可視行すべての `sort_keys` を作り直してソートしていた（1 回 約 155〜170 ms）。ソートをやめた後（`drilldown_files` の改善前に測定）は、打鍵が約 42〜51 ms、▼/▶ は束ね直しだけで約 10〜14 ms、検索完了後の初回構築は全件ソート 1 回を含めて約 195〜218 ms。打鍵に残る時間はソートではなく、2 回の絞り込みの走査（第2段と `view_cache.folder_filtered`）、第2段のドリルダウン対象の集計（`drilldown_files`）、束ね直しの 4 つにおおむね分かれる（どれか 1 つが大半を占めるわけではない）。`drilldown_files` は重複の判定を借用の `&Path` で行い、`PathBuf` は初めて出たファイルにだけ作る（ヒットごとに作ると件数ぶんのアロケーションになる）。数値の表・内訳と測り方は `docs/PERFORMANCE.md`。
 
 ### UI 描画
 
@@ -1788,7 +1799,7 @@ egui_table は固定列（sticky）の領域でも `row_ui` / `header_cell_ui` �
 **回帰テスト**: 純粋関数は `navigate_down_and_up_skip_headers` / `navigate_stops_at_both_ends` / `navigate_home_and_end` / `navigate_page_down_snaps_forward_from_a_header` / `navigate_page_up_snaps_backward_from_a_header` / `navigate_page_up_snaps_forward_when_nothing_is_above` / `navigate_page_down_clamps_at_the_end` / `navigate_page_down_with_a_huge_page_does_not_overflow` / `navigate_page_up_lands_on_a_hit_row_directly` / `navigate_page_size_zero_moves_at_least_one_row` / `navigate_page_up_size_zero_moves_at_least_one_row` / `navigate_without_a_visible_selection_starts_at_the_first_hit` / `navigate_with_no_hit_rows_returns_none`（`app_logic.rs`）。キー操作は `keyboard_arrows_home_end_move_over_hit_rows` / `keyboard_arrow_after_tab_moves_the_selection_not_the_focus` / `keyboard_keys_are_left_to_the_focused_text_field` / `keyboard_keys_are_left_to_an_open_popover` / `keyboard_end_scrolls_the_last_row_into_view` / `keyboard_arrow_down_scrolls_to_the_row_below_the_view` / `keyboard_page_down_moves_about_one_page_and_scrolls` / `keyboard_enter_opens_the_selected_row` / `keyboard_enter_after_a_click_on_the_blank_opens_the_row` / `keyboard_enter_on_a_focused_cell_opens_that_cell_only` / `keyboard_enter_in_the_pattern_field_does_not_open_the_selected_row` / `keyboard_ctrl_e_opens_the_folder_of_the_selected_row` / `keyboard_copy_event_copies_the_location_of_the_selected_row` / `keyboard_copy_event_is_left_to_a_label_text_selection` / `keyboard_move_clears_the_label_selection_left_by_a_click` / `keyboard_action_keys_do_nothing_without_a_selection`（`results_view.rs`）。
 **関連**: 操作の一覧は DP-UI-5、選択の保持は DP-UI-6、隠れた選択に作用する理由は DP-UI-7。
 
-**移動と作用の規則**: 選択の移動とスクロールを同じフレームで行うため、`scroll_to_row` の行は表の組み立て前に決める。次の行の決定は純粋関数 `navigate_selection(rows, current, mv)`（`rows` は行番号ごとの「ヒットなら `results` のインデックス、見出し行なら `None`」。DP-SORT-9 と同じ置き方）。移動の対象は画面に出ているヒット行だけ（一覧は `cached_filtered_indices`、ファイル別は `ResultRow::Hit`。折りたたんだグループは自然に飛ばされる）。PageUp/PageDown は「表示行数（見出し行も 1 行）」で数え、1 ページ = `floor((available_height - HEADER_HEIGHT) / ROW_HEIGHT)`（最低 1、前フレームの値に頼らない）。着いた行が見出し行なら進む方向の最寄りのヒット行へ、無ければ逆方向へ寄せる。選択が無い・見えていないとき、↑↓・PageUp/PageDown・Home は最初のヒット行、End は最後のヒット行を選ぶ。Enter・Ctrl+C・Ctrl+E は `selected` が残っていれば隠れていてもその行に作用し（DP-UI-7 の詳細ペインとそろえる）、`None` なら何もしない。スクロールはキーで動かしたフレームだけ `scroll_to_row(row, None)`（マウスでの選択では動かさない。`clicking_a_half_visible_row_does_not_scroll_the_table`）。
+**移動と作用の規則**: 選択の移動とスクロールを同じフレームで行うため、`scroll_to_row` の行は表の組み立て前に決める。次の行の決定は純粋関数 `navigate_selection(rows, current, mv)`（`rows` は行番号ごとの「ヒットなら `results` のインデックス、見出し行なら `None`」。DP-SORT-9 と同じ置き方）。移動の対象は画面に出ているヒット行だけ（一覧は `view_cache.filtered_indices`、ファイル別は `ResultRow::Hit`。折りたたんだグループは自然に飛ばされる）。PageUp/PageDown は「表示行数（見出し行も 1 行）」で数え、1 ページ = `floor((available_height - HEADER_HEIGHT) / ROW_HEIGHT)`（最低 1、前フレームの値に頼らない）。着いた行が見出し行なら進む方向の最寄りのヒット行へ、無ければ逆方向へ寄せる。選択が無い・見えていないとき、↑↓・PageUp/PageDown・Home は最初のヒット行、End は最後のヒット行を選ぶ。Enter・Ctrl+C・Ctrl+E は `selected` が残っていれば隠れていてもその行に作用し（DP-UI-7 の詳細ペインとそろえる）、`None` なら何もしない。スクロールはキーで動かしたフレームだけ `scroll_to_row(row, None)`（マウスでの選択では動かさない。`clicking_a_half_visible_row_does_not_scroll_the_table`）。
 **基本の条件**: 「文字入力欄にフォーカスがなく、ポップアップが開いていない」。判定は `ctx.text_edit_focused()` と `egui::Popup::is_any_open(ctx)`（`memory.any_popup_open()`。入力部のポップオーバーは `Popup::from_toggle_button_response` で開き、開閉を egui の memory に持つので拾える）。`Context::egui_wants_keyboard_input()` は**どのウィジェットにフォーカスがあっても true** を返す（`memory.focused().is_some()`）ので、文字入力欄だけの判定には使えない。`Context::any_popup_open()` はそのフレームのレイヤーを見る別の判定で、表の組み立て前にはまだ立っていない可能性があるので使わない。ツールチップは `memory.popups` を使わずエリアの表示状態で管理される（`tooltip.rs`）ため `Popup::is_any_open` は偽のまま、つまりマウスがセルの上で止まっていても移動キーは効く。
 **キーごとの競合と規則**（egui 0.36.2 のソースで確認）:
 - **↑↓**: `Memory::begin_pass` が、修飾キーなしの矢印キーを `FocusDirection::Up/Down` に変換し、フォーカス中のウィジェットから空間的に隣のウィジェットへフォーカスを移す。方向は**入力を受け取った時点で決まる**ので、こちらでキーを消費しても止まらない。ポップオーバー内のスライダーも矢印キーに反応する。そこで、選択を動かしたフレームでは `surrender_focus` でウィジェットのフォーカスを外す。移動先はフレームの終わりに `find_widget_in_direction` が決め、フォーカスが空なら何もしない（`self.focused_widget?`）ので、選択とフォーカスが同時に動く二重動作を防げる。副作用として、キーで動かした後の Tab は、フォーカスが無い状態からの Tab と同じく画面で最初にフォーカスを受け付ける部品から（Shift+Tab は最後の部品から）入り直す（egui `Focus::interested_in_focus`）。直前に寄せていたセルからは続かない。

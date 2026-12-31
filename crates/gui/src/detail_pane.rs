@@ -86,17 +86,18 @@ pub(crate) fn show(ui: &mut Ui, state: &mut AppState) {
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
     if state
-        .cached_full_text
+        .view_cache
+        .full_text
         .as_ref()
         .is_none_or(|c| c.index != index)
     {
-        state.cached_full_text = Some(FullTextCache {
+        state.view_cache.full_text = Some(FullTextCache {
             index,
             text: full_text_source(&state.search, r).into(),
             cut: cut_full_text(&r.full_value).1,
         });
     }
-    let (full_text, cut) = match &state.cached_full_text {
+    let (full_text, cut) = match &state.view_cache.full_text {
         Some(c) => (c.text.clone(), c.cut),
         None => return,
     };
@@ -424,7 +425,7 @@ mod tests {
                 cut,
                 "{len} 文字"
             );
-            let text = &h.state().cached_full_text.as_ref().unwrap().text;
+            let text = &h.state().view_cache.full_text.as_ref().unwrap().text;
             assert_eq!(text.chars().filter(|&c| c > '\x02').count(), 20_000);
             assert_eq!(text.contains('\x01'), !cut, "{len} 文字");
         }
@@ -437,7 +438,7 @@ mod tests {
         let mut h = app_harness(default_window(), state);
         h.run();
         let cached = |h: &egui_kittest::Harness<'static, AppState>| {
-            let c = h.state().cached_full_text.as_ref().unwrap();
+            let c = h.state().view_cache.full_text.as_ref().unwrap();
             (c.index, c.text.clone())
         };
         let first = cached(&h);
@@ -457,8 +458,8 @@ mod tests {
         h.state_mut().form.folder_path = dir.path().to_string_lossy().into_owned();
         h.state_mut().form.search_pattern = "語".into();
         assert!(h.state_mut().start_search());
-        assert!(h.state().cached_full_text.is_none());
-        assert!(h.state().cached_summary.is_none());
+        assert!(h.state().view_cache.full_text.is_none());
+        assert!(h.state().view_cache.summary.is_none());
     }
 
     #[test]
