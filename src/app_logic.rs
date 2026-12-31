@@ -1617,48 +1617,345 @@ mod tests {
     // ── parse_naive_date ──────────────────────────────
 
     #[test]
-    fn test_parse_naive_date_valid() {
-        let result = parse_naive_date("2024-01-15");
-        assert_eq!(
-            result,
-            Some(chrono::NaiveDate::from_ymd_opt(2024, 1, 15).unwrap())
-        );
-    }
-
-    #[test]
-    fn test_parse_naive_date_empty() {
-        assert_eq!(parse_naive_date(""), None);
-    }
-
-    #[test]
-    fn test_parse_naive_date_whitespace_only() {
-        assert_eq!(parse_naive_date("   "), None);
-    }
-
-    #[test]
-    fn test_parse_naive_date_invalid_format() {
-        assert_eq!(parse_naive_date("2024/01/15"), None);
-        assert_eq!(parse_naive_date("not-a-date"), None);
+    fn parse_naive_date_accepts_only_real_iso_dates() {
+        let ymd = chrono::NaiveDate::from_ymd_opt;
+        for (input, want) in [
+            ("2024-01-15", ymd(2024, 1, 15)),
+            // うるう年の 2/29 は有効
+            ("2024-02-29", ymd(2024, 2, 29)),
+            // 前後の空白はトリムする
+            ("  2024-06-01  ", ymd(2024, 6, 1)),
+            ("", None),
+            ("   ", None),
+            ("2024/01/15", None),
+            ("not-a-date", None),
+            // 存在しない日付
+            ("2024-13-01", None),
+            ("2023-02-29", None),
+        ] {
+            assert_eq!(parse_naive_date(input), want, "入力 {input:?}");
+        }
     }
 
     // ── shorten_path ────────────────────────────────
 
+    /// `max_chars` 以内はそのまま、超えたら "..." + 末尾 `max_chars` 文字。
+    /// `max_chars` が 0 のときは "..." + パス全体になる。
     #[test]
-    fn test_shorten_path_short_unchanged() {
-        assert_eq!(shorten_path("short", 10), "short");
+    fn shorten_path_keeps_the_tail() {
+        for (path, max_chars, want) in [
+            ("short", 10, "short"),
+            ("1234567890", 10, "1234567890"),
+            ("very/long/path/here", 10, ".../path/here"),
+            ("aaa/bbb/ccc/ddd/target.xlsx", 12, ".../target.xlsx"),
+            (
+                r"C:\Users\username\Documents\very_long_folder\file.xlsx",
+                20,
+                r"...ong_folder\file.xlsx",
+            ),
+            ("some/path", 0, "...some/path"),
+        ] {
+            assert_eq!(
+                shorten_path(path, max_chars),
+                want,
+                "{path} max_chars={max_chars}"
+            );
+        }
+    }
+
+    // ── location_copy_text / location_label / is_body_item / format_badge ──
+
+    /// `file_name`（表示中の相対パス）まで指定して結果行を作る。
+    fn result_with(
+        file_path: &str,
+        file_name: &str,
+        sheet: &str,
+        location: &str,
+        item_type: ItemType,
+    ) -> MatchResult {
+        MatchResult {
+            file_name: file_name.to_string(),
+            item_type,
+            ..make_result(file_path, sheet, location)
+        }
+    }
+
+    /// Excel（xlsx/xlsm/xls）のセル番地・範囲は従来どおり "シート名!場所"（`$` 付き・範囲・
+    /// 大文字拡張子も同様）。
+    #[test]
+    fn location_copy_text_excel_cell_or_range_is_sheet_bang_location() {
+        for (path, sheet, loc, want) in [
+            ("C:/test.xlsx", "Sheet1", "A1", "Sheet1!A1"),
+            ("D:/data.xlsm", "集計", "Z100", "集計!Z100"),
+            ("C:/old.xls", "Sheet2", "B5", "Sheet2!B5"),
+            ("C:/TEST.XLSX", "Sheet1", "$B$5", "Sheet1!$B$5"),
+            ("C:/test.xlsx", "Sheet1", "A1:A10", "Sheet1!A1:A10"),
+            ("C:/test.xlsx", "Sheet1", "$A$1:$C$3", "Sheet1!$A$1:$C$3"),
+        ] {
+            let r = make_result(path, sheet, loc);
+            assert_eq!(location_copy_text(&r), want, "{path} {sheet} {loc}");
+        }
+    }
+
+    /// Excel のセル行の形にならないものは、ファイル名・区分・場所のうち空と `-` を除いて
+    /// スペースでつなぐ。
+    #[test]
+    fn location_copy_text_joins_file_section_and_location() {
+        use ItemType::{Cell, Paragraph, TableCell};
+        for (case, path, file_name, sheet, loc, item_type, want) in [
+            (
+                "Excel の図形行（場所 `図形`）はセル番地ではないので `Sheet1!図形` にならない",
+                "C:/r/book.xlsx",
+                "book.xlsx",
+                "Sheet1",
+                "図形",
+                Cell,
+                "book.xlsx Sheet1 図形",
+            ),
+            (
+                "名前付き範囲（場所 `Data!$B$2`）が `Data!Data!$B$2` に壊れない",
+                "C:/r/book.xlsx",
+                "book.xlsx",
+                "Data",
+                "Data!$B$2",
+                Cell,
+                "book.xlsx Data Data!$B$2",
+            ),
+            (
+                "Excel でもシート名が空ならセル番地形式にしない",
+                "C:/r/book.xlsx",
+                "book.xlsx",
+                "",
+                "A1",
+                Cell,
+                "book.xlsx A1",
+            ),
+            (
+                "docx は「ファイル名 区分 場所」",
+                "C:/r/基本設計.docx",
+                "基本設計.docx",
+                "脚注",
+                "表1[行1列1]",
+                TableCell,
+                "基本設計.docx 脚注 表1[行1列1]",
+            ),
+            (
+                "場所が空（PDF・PPT 本文など）は空欄を除く",
+                "C:/r/手順書.pdf",
+                "手順書.pdf",
+                "ページ3",
+                "",
+                Paragraph,
+                "手順書.pdf ページ3",
+            ),
+            (
+                "区分が `-`（テキストファイル）は除く",
+                "C:/r/README.txt",
+                "README.txt",
+                "-",
+                "12行",
+                Paragraph,
+                "README.txt 12行",
+            ),
+            (
+                "ods はセル番地でも Excel 形式（`!`）にしない",
+                "C:/r/calc.ods",
+                "calc.ods",
+                "Sheet1",
+                "B5",
+                Cell,
+                "calc.ods Sheet1 B5",
+            ),
+            (
+                "pptx はスライド番号が区分で、場所が空",
+                "C:/r/deck.pptx",
+                "deck.pptx",
+                "スライド2",
+                "",
+                Paragraph,
+                "deck.pptx スライド2",
+            ),
+            (
+                "拡張子なしのファイルはセル番地形式にしない",
+                "C:/r/noext",
+                "noext",
+                "Sheet1",
+                "A1",
+                Cell,
+                "noext Sheet1 A1",
+            ),
+            (
+                "Excel でも場所が空なら `!` 形式にしない",
+                "C:/r/book.xlsx",
+                "book.xlsx",
+                "Sheet1",
+                "",
+                Cell,
+                "book.xlsx Sheet1",
+            ),
+        ] {
+            let r = result_with(path, file_name, sheet, loc, item_type);
+            assert_eq!(location_copy_text(&r), want, "{case}");
+        }
+    }
+
+    /// セル番地・範囲ではない場所文字列（表形式）は `!` 形式にならない。
+    #[test]
+    fn location_copy_text_excel_non_cell_locations_are_space_joined() {
+        for loc in [
+            "(シート名)",
+            "ヘッダー",
+            "A1:",
+            ":A1",
+            "A1:A10 C1:C10",
+            "A1,B2",
+            "1A",
+            "ABCD1",
+            "A",
+            "Sheet1!A1",
+            "Data!$B$2",
+            "図形",
+        ] {
+            let r = result_with("C:/r/book.xlsx", "book.xlsx", "Sheet1", loc, ItemType::Cell);
+            assert_eq!(
+                location_copy_text(&r),
+                format!("book.xlsx Sheet1 {loc}"),
+                "場所 {loc:?}"
+            );
+        }
+    }
+
+    /// 場所にセル参照 / sqref を入れる種別（セル・数式・条件付き書式・入力規則・コメント。
+    /// `src/excel/xlsx.rs` / `xls.rs` が cell_ref / sqref を location に渡す）は `!` 形式。
+    #[test]
+    fn location_copy_text_excel_cell_bound_item_types_use_bang_form() {
+        for t in [
+            ItemType::Cell,
+            ItemType::Formula,
+            ItemType::ConditionalFormat,
+            ItemType::DataValidation,
+            ItemType::Comment,
+        ] {
+            let r = result_with("C:/r/book.xlsx", "book.xlsx", "Sheet1", "B2:C3", t.clone());
+            assert_eq!(location_copy_text(&r), "Sheet1!B2:C3", "{t:?}");
+        }
+    }
+
+    /// 場所がラベルや名前の種別は、たまたまセル番地の形（`Rev1` `ID2` `A1`）でも `!` 形式に
+    /// しない（ユーザー定義プロパティ名 `Rev1` が `ドキュメントプロパティ!Rev1` になる不具合の回帰）。
+    #[test]
+    fn location_copy_text_excel_non_cell_item_types_are_space_joined_even_if_cell_shaped() {
+        for t in [
+            ItemType::Property,
+            ItemType::SheetName,
+            ItemType::NamedRange,
+            ItemType::ShapeName,
+            ItemType::Chart,
+            ItemType::HeaderFooter,
+            ItemType::TableName,
+            ItemType::Slicer,
+            ItemType::DrawingTextBox,
+            ItemType::AltText,
+        ] {
+            let r = result_with(
+                "C:/r/book.xlsx",
+                "book.xlsx",
+                "ドキュメントプロパティ",
+                "Rev1",
+                t.clone(),
+            );
+            assert_eq!(
+                location_copy_text(&r),
+                "book.xlsx ドキュメントプロパティ Rev1",
+                "{t:?}"
+            );
+        }
+    }
+
+    /// `location_label` 用に、ファイル名をパスと同じにして結果行を作る。
+    fn hit(path: &str, sheet: &str, loc: &str, t: ItemType) -> MatchResult {
+        result_with(path, path, sheet, loc, t)
     }
 
     #[test]
-    fn test_shorten_path_exact_length_unchanged() {
-        assert_eq!(shorten_path("1234567890", 10), "1234567890");
+    fn location_label_excel_cell_is_sheet_bang_cell() {
+        let r = hit("C:/a/book.xlsx", "DMD", "C14", ItemType::Cell);
+        assert_eq!(location_label(&r), "DMD!C14");
     }
 
     #[test]
-    fn test_shorten_path_long_gets_prefix() {
-        let result = shorten_path("very/long/path/here", 10);
-        assert!(result.starts_with("..."));
-        // "..." (3文字) + 末尾10文字
-        assert_eq!(result.chars().count(), 13);
+    fn location_label_excel_non_cell_row_is_space_joined_without_file_name() {
+        let r = hit("C:/a/book.xlsx", "Sheet1", "図形", ItemType::ShapeName);
+        assert_eq!(location_label(&r), "Sheet1 図形");
+    }
+
+    #[test]
+    fn location_label_joins_section_and_location_and_drops_empty_and_dash() {
+        let pdf = hit("C:/a/手順書.pdf", "ページ1", "行8", ItemType::PdfContent);
+        assert_eq!(location_label(&pdf), "ページ1 行8");
+        let ppt = hit("C:/a/deck.pptx", "スライド12", "", ItemType::Text);
+        assert_eq!(location_label(&ppt), "スライド12");
+        let txt = hit("C:/a/README.txt", "-", "65行", ItemType::TextLine);
+        assert_eq!(location_label(&txt), "65行");
+        let none = hit("C:/a/x.txt", "", "", ItemType::TextLine);
+        assert_eq!(location_label(&none), "");
+    }
+
+    #[test]
+    fn is_body_item_accepts_exactly_the_six_body_types() {
+        use ItemType::*;
+        let body = [Paragraph, Text, Cell, TableCell, TextLine, PdfContent];
+        let non_body = [
+            Property,
+            TextBox,
+            DrawingTextBox,
+            HeaderFooter,
+            Comment,
+            Footnote,
+            Endnote,
+            RevisionDeleted,
+            Note,
+            Chart,
+            Header,
+            Footer,
+            SheetName,
+            Formula,
+            ConditionalFormat,
+            Diagram,
+            NamedRange,
+            DataValidation,
+            FieldCode,
+            TableName,
+            Slicer,
+            AltText,
+            SectionName,
+            BuildingBlock,
+            ShapeName,
+        ];
+        for t in &body {
+            assert!(is_body_item(t), "{t:?}");
+        }
+        for t in &non_body {
+            assert!(!is_body_item(t), "{t:?}");
+        }
+        assert_eq!(body.len() + non_body.len(), 31, "ItemType のバリアント数");
+    }
+
+    #[test]
+    fn format_badge_follows_parser_registry_classification() {
+        for (path, want) in [
+            ("a.xlsx", "XLS"),
+            ("a.ods", "XLS"),
+            ("a.docx", "DOC"),
+            ("a.odt", "DOC"),
+            ("a.pptx", "PPT"),
+            ("a.odp", "PPT"),
+            ("a.pdf", "PDF"),
+            ("a.md", "TXT"),
+            ("Makefile", "TXT"),
+        ] {
+            assert_eq!(format_badge(path), want, "{path}");
+        }
     }
 
     // ── cancel_message ──────────────────────────────
@@ -1807,6 +2104,39 @@ mod tests {
             sort_keys(&r, ResultColumn::MatchedTerms)[0],
             "apple; banana"
         );
+    }
+
+    /// 選択列のキー（先頭）は小文字。Folder は親パス全体、Format は形式バッジ、
+    /// Location はシートと場所を `\0` でつないで `natural_key` を通した値。
+    /// 該当箇所列（ソート対象外）は空文字。
+    #[test]
+    fn sort_keys_head_is_the_lowercase_value_of_the_selected_column() {
+        use ResultColumn::{FileName, Folder, Format, Location, Match};
+        for (path, sheet, loc, col, want) in [
+            ("Parent\\Child.xlsx", "Sheet1", "A1", Folder, "parent"),
+            ("a\\b\\c\\file.xlsx", "Sheet1", "A1", Folder, "a\\b\\c"),
+            (
+                "Parent\\Report.XLSX",
+                "Sheet1",
+                "A1",
+                FileName,
+                "report.xlsx",
+            ),
+            // 拡張子の大小や種類が違っても、同じ形式なら同じキー
+            ("dir\\file.DOCX", "Section1", "p.1", Format, "doc"),
+            ("dir\\book.xlsm", "Sheet1", "A1", Format, "xls"),
+            (
+                "test.xlsx",
+                "DataSheet",
+                "B5",
+                Location,
+                "datasheet\u{0}b0000000005",
+            ),
+            ("test.xlsx", "Sheet1", "A1", Match, ""),
+        ] {
+            let r = make_result(path, sheet, loc);
+            assert_eq!(sort_keys(&r, col)[0], want, "{path} {sheet} {loc} {col:?}");
+        }
     }
 
     /// 旧 `test_sort_keys_does_not_repeat_primary_column` の書き直し。
@@ -2113,59 +2443,184 @@ mod tests {
 
     #[test]
     fn test_build_criteria_invalid_date_becomes_none() {
-        let form = FormState {
-            modified_after_str: "not-a-date".to_string(),
-            ..FormState::default()
-        };
-        let criteria = build_criteria(&form, String::new(), String::new(), vec![]);
-        assert_eq!(criteria.modified_after, None);
+        for (after, before) in [("not-a-date", ""), ("invalid", "also-bad")] {
+            let form = FormState {
+                modified_after_str: after.to_string(),
+                modified_before_str: before.to_string(),
+                ..FormState::default()
+            };
+            let criteria = build_criteria(&form, String::new(), String::new(), vec![]);
+            assert_eq!(criteria.modified_after, None, "after={after:?}");
+            assert_eq!(criteria.modified_before, None, "before={before:?}");
+        }
     }
 
     #[test]
-    fn test_build_criteria_invalid_size_becomes_default() {
+    fn build_criteria_trims_text_fields() {
         let form = FormState {
-            max_file_size_mb_str: "abc".to_string(),
-            ..FormState::default()
-        };
-        let criteria = build_criteria(&form, String::new(), String::new(), vec![]);
-        assert_eq!(criteria.max_file_size_mb, 50);
-    }
-
-    #[test]
-    fn test_build_criteria_huge_size_clamped() {
-        let form = FormState {
-            max_file_size_mb_str: "99999999999999".to_string(),
-            ..FormState::default()
-        };
-        let criteria = build_criteria(&form, String::new(), String::new(), vec![]);
-        assert_eq!(criteria.max_file_size_mb, 10_240);
-    }
-
-    #[test]
-    fn test_build_criteria_invalid_timeout_becomes_default() {
-        let form = FormState {
-            search_timeout_str: "x".to_string(),
-            ..FormState::default()
-        };
-        let criteria = build_criteria(&form, String::new(), String::new(), vec![]);
-        assert_eq!(criteria.search_timeout_secs, 60);
-    }
-
-    #[test]
-    fn test_build_criteria_file_not_contains_wiring() {
-        let form = FormState {
+            folder_path: "  C:/work  ".to_string(),
+            filename_filter: "  *.xlsx  ".to_string(),
+            exclude_filter: "  ~$*  ".to_string(),
+            exclude_folder_pattern: "  .git;backup  ".to_string(),
             file_not_contains: "  sensitive  ".to_string(),
             ..FormState::default()
         };
-        let criteria = build_criteria(&form, String::new(), String::new(), vec![]);
-        assert_eq!(criteria.file_not_contains, "sensitive");
+        let c = build_criteria(&form, String::new(), String::new(), vec![]);
+        assert_eq!(c.folder_path, std::path::PathBuf::from("C:/work"));
+        assert_eq!(c.filename_filter, "*.xlsx");
+        assert_eq!(c.exclude_filter, "~$*");
+        assert_eq!(c.exclude_folder_pattern, ".git;backup");
+        assert_eq!(c.file_not_contains, "sensitive");
+
+        let c = build_criteria(&FormState::default(), String::new(), String::new(), vec![]);
+        assert_eq!(c.file_not_contains, "", "未指定なら空のまま");
     }
 
+    /// 引数の検索パターン・除外パターン・対象ファイルは、そのまま渡る。
     #[test]
-    fn test_build_criteria_file_not_contains_empty() {
-        let form = FormState::default();
-        let criteria = build_criteria(&form, String::new(), String::new(), vec![]);
-        assert_eq!(criteria.file_not_contains, "");
+    fn build_criteria_passes_arguments_through() {
+        let files = vec![
+            std::path::PathBuf::from("C:/a.xlsx"),
+            std::path::PathBuf::from("C:/b.docx"),
+        ];
+        let c = build_criteria(
+            &FormState::default(),
+            "search_pattern".to_string(),
+            "exclude_pattern".to_string(),
+            files.clone(),
+        );
+        assert_eq!(c.search_pattern, "search_pattern");
+        assert_eq!(c.exclude_pattern, "exclude_pattern");
+        assert_eq!(c.restrict_to_files, files);
+    }
+
+    /// 真偽値の項目を 1 つずつ反転し、全項目がフォームの同じ名前の項目と同じ値になることを確かめる
+    /// （コピー元の取り違えと、値が逆になる不具合を検知する）。
+    #[test]
+    fn build_criteria_copies_each_flag_from_its_own_field() {
+        type InForm = fn(&mut FormState) -> &mut bool;
+        type InCriteria = fn(&crate::criteria::SearchCriteria) -> bool;
+        let flags: [(&str, InForm, InCriteria); 13] = [
+            ("use_regex", |f| &mut f.use_regex, |c| c.use_regex),
+            (
+                "case_sensitive",
+                |f| &mut f.case_sensitive,
+                |c| c.case_sensitive,
+            ),
+            (
+                "distinguish_width",
+                |f| &mut f.distinguish_width,
+                |c| c.distinguish_width,
+            ),
+            (
+                "skip_strikethrough",
+                |f| &mut f.skip_strikethrough,
+                |c| c.skip_strikethrough,
+            ),
+            (
+                "include_formulas",
+                |f| &mut f.include_formulas,
+                |c| c.include_formulas,
+            ),
+            (
+                "pdf_fuzzy_whitespace",
+                |f| &mut f.pdf_fuzzy_whitespace,
+                |c| c.pdf_fuzzy_whitespace,
+            ),
+            (
+                "include_subfolders",
+                |f| &mut f.include_subfolders,
+                |c| c.include_subfolders,
+            ),
+            (
+                "exclude_hidden",
+                |f| &mut f.exclude_hidden,
+                |c| c.exclude_hidden,
+            ),
+            ("target_excel", |f| &mut f.target_excel, |c| c.target_excel),
+            ("target_word", |f| &mut f.target_word, |c| c.target_word),
+            (
+                "target_powerpoint",
+                |f| &mut f.target_powerpoint,
+                |c| c.target_powerpoint,
+            ),
+            ("target_pdf", |f| &mut f.target_pdf, |c| c.target_pdf),
+            ("target_text", |f| &mut f.target_text, |c| c.target_text),
+        ];
+        for (flipped, in_form, _) in flags {
+            let mut form = FormState::default();
+            let value = in_form(&mut form);
+            *value = !*value;
+            let c = build_criteria(&form, String::new(), String::new(), vec![]);
+            for (name, in_form, in_criteria) in flags {
+                assert_eq!(
+                    in_criteria(&c),
+                    *in_form(&mut form),
+                    "フォームの {flipped} を反転したときの {name}"
+                );
+            }
+        }
+    }
+
+    /// S-11（docs/SECURITY.md）の回帰テスト。数値として読めないときは既定値にし、
+    /// 大きすぎる値は上限に丸める。
+    #[test]
+    fn build_criteria_size_and_timeout_fall_back_and_clamp() {
+        let u64_max = u64::MAX.to_string();
+        for (input, want) in [
+            ("100", 100),
+            (" 100 ", 100),
+            // 0 は無制限
+            ("0", 0),
+            ("", 50),
+            ("abc", 50),
+            ("10240", 10240),
+            ("10241", 10240),
+            ("99999999", 10240),
+            ("99999999999999", 10240),
+            (u64_max.as_str(), 10240),
+            // u64 に入らない値は読めない扱い
+            ("99999999999999999999", 50),
+        ] {
+            let form = FormState {
+                max_file_size_mb_str: input.to_string(),
+                ..FormState::default()
+            };
+            let c = build_criteria(&form, String::new(), String::new(), vec![]);
+            assert_eq!(c.max_file_size_mb, want, "サイズの入力 {input:?}");
+        }
+        for (input, want) in [
+            ("120", 120),
+            (" 120 ", 120),
+            ("0", 0),
+            ("", 60),
+            ("x", 60),
+            ("not_a_number", 60),
+            ("86400", 86400),
+            ("86401", 86400),
+            ("99999999", 86400),
+            ("9999999999", 86400),
+        ] {
+            let form = FormState {
+                search_timeout_str: input.to_string(),
+                ..FormState::default()
+            };
+            let c = build_criteria(&form, String::new(), String::new(), vec![]);
+            assert_eq!(c.search_timeout_secs, want, "タイムアウトの入力 {input:?}");
+        }
+    }
+
+    // build_criteria は max_search_threads をクランプしない（apply_session の責務）
+    #[test]
+    fn build_criteria_does_not_clamp_max_search_threads() {
+        for threads in [4, 9999] {
+            let form = FormState {
+                max_search_threads: threads,
+                ..FormState::default()
+            };
+            let c = build_criteria(&form, String::new(), String::new(), vec![]);
+            assert_eq!(c.max_search_threads, threads, "指定 {threads}");
+        }
     }
 
     // ── ResultColumn ────────────────────────────────────
@@ -2332,6 +2787,138 @@ mod tests {
             ascending: true,
         };
         assert_eq!(compute_sorted_order(&results, &key), vec![1, 0]);
+    }
+
+    /// 本番の並べ替えパイプライン（`app_logic::compute_sorted_order`）をそのまま呼ぶ。
+    ///
+    /// **手書きで再現してはいけない。** 以前はここに `app.rs` の構築部と同じ処理を
+    /// コピーしていたため、本番側のキャッシュ再計算が壊れてもこのテスト群は緑のまま通った。
+    /// 引数の形を揃えるためだけの薄いラッパーに留めること。
+    fn sort_indices(results: &[MatchResult], col: ResultColumn, ascending: bool) -> Vec<usize> {
+        compute_sorted_order(
+            results,
+            &SortOrderKey {
+                result_len: results.len(),
+                sort_column: Some(col),
+                ascending,
+            },
+        )
+    }
+
+    /// 並べ替え結果を比較可能な形（表示される値の列）に落とす。
+    fn rendered(results: &[MatchResult], order: &[usize]) -> Vec<String> {
+        order
+            .iter()
+            .map(|&i| {
+                let r = &results[i];
+                format!(
+                    "{}|{}|{}|{}|{}",
+                    r.file_name,
+                    r.sheet_or_section,
+                    r.location,
+                    r.item_type.as_str(),
+                    r.highlighted
+                )
+            })
+            .collect()
+    }
+
+    /// pptx のスライド本文マッチを模したデータ（location が空文字）。
+    fn pptx_paragraph(slide: &str, text: &str) -> MatchResult {
+        MatchResult {
+            file_path: "deck.pptx".to_string(),
+            file_name: "deck.pptx".to_string(),
+            sheet_or_section: slide.to_string(),
+            location: String::new(),
+            item_type: ItemType::Text,
+            highlighted: text.to_string(),
+            full_value: text.to_string(),
+            matched_terms: Vec::new(),
+        }
+    }
+
+    /// 検索結果は rayon ワーカーから mpsc で送られるため到着順が非決定的。
+    /// 入力順を入れ替えても並べ替え後の見え方が変わらないことを固定する。
+    #[test]
+    fn sort_is_independent_of_arrival_order() {
+        let a = pptx_paragraph("スライド2", "案A");
+        let b = pptx_paragraph("スライド10", "案B");
+        let c = pptx_paragraph("スライド2", "案C");
+        let d = pptx_paragraph("スライド1", "案D");
+
+        let forward = vec![a.clone(), b.clone(), c.clone(), d.clone()];
+        let reversed = vec![d, c, b, a];
+
+        for col in [
+            ResultColumn::Format,
+            ResultColumn::Folder,
+            ResultColumn::FileName,
+            ResultColumn::MatchedTerms,
+            ResultColumn::Location,
+        ] {
+            for asc in [true, false] {
+                let x = rendered(&forward, &sort_indices(&forward, col, asc));
+                let y = rendered(&reversed, &sort_indices(&reversed, col, asc));
+                assert_eq!(
+                    x, y,
+                    "col={col:?} ascending={asc}: 到着順で並びが変わってはいけない"
+                );
+            }
+        }
+    }
+
+    /// 二段キャッシュ（ソート順序を絞り込みと分離）が依存する不変条件。
+    ///
+    /// 「全件をソートしてから絞り込む」結果は「絞り込んでからソートする」結果と一致する。
+    /// 全順序である限り成り立つが、`compare_sort_keys` が全順序を成すことの確認も兼ねる。
+    #[test]
+    fn filtering_a_sorted_list_equals_sorting_the_filtered_list() {
+        let results: Vec<MatchResult> = (0..40)
+            .map(|i| {
+                let mut r = make_result(
+                    &format!("dir{}/report{}.xlsx", i % 4, i % 7),
+                    &format!("Sheet{}", i % 5),
+                    &format!("B{}", (i * 13) % 30),
+                );
+                r.highlighted = format!("...\u{1}語{i}\u{2}...");
+                r
+            })
+            .collect();
+
+        let keep =
+            |r: &MatchResult| r.file_name.contains("report3") || r.file_name.contains("dir1");
+
+        for col in [
+            ResultColumn::Format,
+            ResultColumn::Folder,
+            ResultColumn::FileName,
+            ResultColumn::MatchedTerms,
+            ResultColumn::Location,
+        ] {
+            for asc in [true, false] {
+                // ソートしてから絞り込む
+                let sorted_then_filtered: Vec<usize> = sort_indices(&results, col, asc)
+                    .into_iter()
+                    .filter(|&i| keep(&results[i]))
+                    .collect();
+
+                // 絞り込んでからソートする（変更前の順序）
+                let subset: Vec<usize> =
+                    (0..results.len()).filter(|&i| keep(&results[i])).collect();
+                let mut keyed: Vec<(Vec<String>, usize)> = subset
+                    .iter()
+                    .map(|&i| (sort_keys(&results[i], col), i))
+                    .collect();
+                keyed.sort_unstable_by(|a, b| compare_sort_keys(&a.0, &b.0, asc));
+                let filtered_then_sorted: Vec<usize> = keyed.into_iter().map(|(_, i)| i).collect();
+
+                assert_eq!(
+                    rendered(&results, &sorted_then_filtered),
+                    rendered(&results, &filtered_then_sorted),
+                    "col={col:?} ascending={asc}"
+                );
+            }
+        }
     }
 
     // ── file_path の最終タイブレーク ────────────────────

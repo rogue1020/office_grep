@@ -3,7 +3,7 @@
 /// - S-2: ZIP エントリ展開サイズ上限（ヘッダー宣言値の偽装への二重防御）
 /// - S-9: UNCパス拒否（SMB NTLM漏洩防止）
 /// - S-10: max_search_threads をCPU数でクランプ（crates/gui/src/app.rs #[cfg(test)] に移動済み）
-/// - S-11: build_criteria のフェイルセーフデフォルト値・上限クランプ
+/// - S-11: build_criteria のフェイルセーフデフォルト値・上限クランプ（src/app_logic.rs #[cfg(test)] に移動済み）
 /// - S-12: exclude_folder_pattern の長さ上限チェック
 /// - S-13: 未知拡張子バイナリ判定を先頭512バイト読みに変更
 use office_grep::criteria::SearchCriteria;
@@ -162,90 +162,10 @@ fn s9_local_paths_are_not_unc() {
 // ──────────────────────────────────────────────────────────────────────────
 // S-11: build_criteria のフェイルセーフデフォルト値・上限クランプ
 // ──────────────────────────────────────────────────────────────────────────
-
-use office_grep::app_logic::build_criteria;
-use office_grep::session::FormState;
-
-/// S-11-1: max_file_size_mb_str に空文字を渡したときデフォルト値 50 MB になること。
-#[test]
-fn s11_empty_max_file_size_becomes_default_50() {
-    let form = FormState {
-        max_file_size_mb_str: String::new(),
-        ..FormState::default()
-    };
-    let criteria = build_criteria(&form, String::new(), String::new(), vec![]);
-    assert_eq!(
-        criteria.max_file_size_mb, 50,
-        "空文字列はデフォルト 50 MB になること"
-    );
-}
-
-/// S-11-2: max_file_size_mb_str に "0" を渡したとき 0（無制限）がそのまま通ること。
-#[test]
-fn s11_zero_max_file_size_is_unlimited() {
-    let form = FormState {
-        max_file_size_mb_str: "0".to_string(),
-        ..FormState::default()
-    };
-    let criteria = build_criteria(&form, String::new(), String::new(), vec![]);
-    assert_eq!(criteria.max_file_size_mb, 0, "0 は無制限として通ること");
-}
-
-/// S-11-3: max_file_size_mb_str に巨大な値を渡したとき 10240 MB でクランプされること。
-#[test]
-fn s11_huge_max_file_size_clamped_to_10240() {
-    let form = FormState {
-        max_file_size_mb_str: u64::MAX.to_string(),
-        ..FormState::default()
-    };
-    let criteria = build_criteria(&form, String::new(), String::new(), vec![]);
-    assert_eq!(
-        criteria.max_file_size_mb, 10_240,
-        "巨大値は 10240 MB にクランプされること"
-    );
-}
-
-/// S-11-4: search_timeout_str に空文字を渡したときデフォルト値 60 秒になること。
-#[test]
-fn s11_empty_timeout_becomes_default_60() {
-    let form = FormState {
-        search_timeout_str: String::new(),
-        ..FormState::default()
-    };
-    let criteria = build_criteria(&form, String::new(), String::new(), vec![]);
-    assert_eq!(
-        criteria.search_timeout_secs, 60,
-        "空文字列はデフォルト 60 秒になること"
-    );
-}
-
-/// S-11-5: search_timeout_str に非数値を渡したときデフォルト値 60 秒になること。
-#[test]
-fn s11_invalid_timeout_becomes_default_60() {
-    let form = FormState {
-        search_timeout_str: "not_a_number".to_string(),
-        ..FormState::default()
-    };
-    let criteria = build_criteria(&form, String::new(), String::new(), vec![]);
-    assert_eq!(
-        criteria.search_timeout_secs, 60,
-        "非数値はデフォルト 60 秒になること"
-    );
-}
-
-/// S-11-6: search_timeout_str に86400を超える値を渡したとき 86400 秒でクランプされること。
-#[test]
-fn s11_huge_timeout_clamped_to_86400() {
-    let form = FormState {
-        search_timeout_str: "9999999999".to_string(),
-        ..FormState::default()
-    };
-    let criteria = build_criteria(&form, String::new(), String::new(), vec![]);
-    assert_eq!(
-        criteria.search_timeout_secs, 86_400,
-        "巨大値は 86400 秒（1日）にクランプされること"
-    );
-}
+//
+// S-11 のテストは `src/app_logic.rs` の `#[cfg(test)]` モジュールに移動済み。
+// テスト名:
+//   - build_criteria_size_and_timeout_fall_back_and_clamp
 
 // ──────────────────────────────────────────────────────────────────────────
 // S-12: exclude_folder_pattern の長さ上限チェック

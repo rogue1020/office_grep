@@ -950,7 +950,7 @@ impl AppState {
 
         // 第2段: 結果のファイル名絞り込みフィルタ（dirty flag キャッシュ）
         // ソート済み順序を走査するだけなので、全順序が保たれる
-        // （回帰テスト: tests/integration/app_logic.rs の
+        // （回帰テスト: src/app_logic.rs の
         //   filtering_a_sorted_list_equals_sorting_the_filtered_list）
         let filter_key = FilterOrderKey {
             sort: sort_key,

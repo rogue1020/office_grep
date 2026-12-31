@@ -35,10 +35,9 @@ tests/
     ├── pdf_table_duplicate.rs   # PDF 表の二重出力回帰テスト
     ├── text_encoding.rs         # UTF-8 BOM/SJIS/UTF-16LE エンコーディング判定
     ├── width_normalize.rs       # 全角半角正規化テスト
-    ├── security.rs              # セキュリティ制約 S-9/S-11/S-12/S-13 の回帰テスト
+    ├── security.rs              # セキュリティ制約 S-9/S-12/S-13 の回帰テスト
     ├── csv_output.rs            # CSV 出力・マーカー変換・インジェクション対策
     ├── search_controller.rs     # SearchController ライフサイクルテスト
-    ├── app_logic.rs             # app_logic.rs 純粋関数群の公開API統合テスト（下記「二層テスト」参照）
     ├── session_migration.rs     # セッション保存・読み込みテスト
     └── gif_realworld.rs         # 実ファイルスモークテスト（ignored、要手動配置）
 ```
@@ -51,9 +50,9 @@ tests/
 
 **`tests/` はここまで。** これとは別に `src/` 内の 22 ファイルに `#[cfg(test)]` インライン単体テストが数百件存在する（例: `src/matcher.rs` の ReDoS 対策境界値、`src/xml_util.rs` の run フィルタリング、`src/odf/odt.rs` の隠しテキスト等）。正確な件数は `cargo test` の実行結果を参照（ここに固定数値は書かない — 追加のたびにズレるため）。パーサー内部の非公開ヘルパーを直接検証したい場合はまず対象ファイルの `#[cfg(test)] mod tests` を確認する。
 
-### 二層テスト（内部単体テスト + 公開API統合テスト）
+### `app_logic.rs` のテストは `src/` の中だけに置く
 
-`app_logic.rs` は `src/app_logic.rs` 内の `#[cfg(test)]`（30件）と `tests/integration/app_logic.rs`（47件）の両方にテストが存在し、関数名が対応するペアが多い。**これは意図的な設計であり重複ではない。** `tests/integration/app_logic.rs` 冒頭のコメントの通り、`src/` 側は内部不変条件のホワイトボックス検証、`tests/` 側はクレート外部から見える公開API契約のブラックボックス検証を担う。新規に関数を追加する際、既存のペアと同じ命名の対応テストが両方に増えても統合しないこと。
+`app_logic.rs` の純粋関数のテストは `src/app_logic.rs` の `#[cfg(test)]` に置き、`tests/integration/` に同じ関数のテストを作らない。変異検査（cargo-mutants）は `--lib` のテストだけで判定するので、統合側に置いたテストは検査に使われないためである。GUI が使う関数を外から呼べることは、`crates/gui` のコンパイルで確かめられる。例外は S-9 の `is_unc_path` で、入力を網羅したテストは `security.rs` の `s9_*` に、変異検査用のテストは `src/` にある（`s9_*` を重複とみなして消さないこと）。以前は両方に置いていた経緯は `CHANGELOG.md`（2026-12-31）を参照。
 
 ---
 
@@ -536,9 +535,10 @@ curl -fsSL -o "$DEST/libreoffice/sc_TableEmptyHeaders.xlsx" "$LO_BASE/sc/qa/unit
   | S-4 | `matcher.rs`（`src/`内） |
   | S-5 | `extraction_coverage.rs` |
   | S-6 / S-7 / S-14 | `search_conditions.rs` |
-  | S-2 / S-11 / S-12 / S-13 | `security.rs` |
+  | S-2 / S-12 / S-13 | `security.rs` |
   | S-9 | `security.rs`、`app_logic.rs`（ミューテーション検査用の lib テスト） |
   | S-10 | `app.rs`（`crates/gui/src/`内） |
+  | S-11 | `app_logic.rs`（`src/`内） |
   | S-15 | `app_logic.rs`（判定）、`shell_open.rs`（`src/`内。PIDL と開く前の検査）、`results_view.rs`（`crates/gui/src/`内。開き方） |
   | S-16 | `odf/mod.rs`・`odt.rs`・`ods.rs`・`odp.rs`（`src/`内） |
   | S-17 | `hits.rs`、`parser_registry.rs` と各形式のパーサー（`src/`内の `hit_limit_tests` ほか） |

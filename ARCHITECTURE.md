@@ -1662,7 +1662,7 @@ UI 再設計（2026-10）で、旧 `Ext`（拡張子）・`Sheet`・`Kind`（種
 **回帰テスト**: `filtering_a_sorted_list_equals_sorting_the_filtered_list` / `refresh_view_order_updates_cache_without_drawing`
 **関連**: 第2段の不変条件は DP-SORT-7、再計算タイミングは DP-SORT-8、純粋関数の置き場は DP-SORT-9、ファイル別表示の第3段は DP-SORT-10（本項の「二段」は並べ替えと絞り込みの 2 段。ファイル別表示も、Folder・昇順の全件ソートを件数が変わるまで使い回すので打鍵では再ソートしない。仕組みは DP-SORT-10）。
 
-ソート順序は絞り込み文字列に依存しないため、`view_cache.sort_key`（`SortOrderKey`: 結果件数・実効ソート列・昇順）と `view_cache.filter_key`（`FilterOrderKey`: + 絞り込み文字列）を別に持つ。同居させると絞り込みボックスの**打鍵ごとに全件ソートが走る**。第2段はソート済み順序を走査して絞り込むだけで、全順序であれば「ソートしてから絞り込む」＝「絞り込んでからソートする」が成り立つ（回帰テスト: `tests/integration/app_logic.rs::filtering_a_sorted_list_equals_sorting_the_filtered_list`）。**検索中（`search.is_running()`）は並べ替えを保留する**: `results` は検索中ほぼ毎フレーム増えて件数キーが変わり続けるため、ソートすると全体で O(n² log n) になる。検索中の並びはどのみち毎フレーム変わって読めないので、完了後に一度だけ並べ替える。実測値と採らなかった選択肢は `docs/PERFORMANCE.md`「結果テーブルのソート」参照。
+ソート順序は絞り込み文字列に依存しないため、`view_cache.sort_key`（`SortOrderKey`: 結果件数・実効ソート列・昇順）と `view_cache.filter_key`（`FilterOrderKey`: + 絞り込み文字列）を別に持つ。同居させると絞り込みボックスの**打鍵ごとに全件ソートが走る**。第2段はソート済み順序を走査して絞り込むだけで、全順序であれば「ソートしてから絞り込む」＝「絞り込んでからソートする」が成り立つ（回帰テスト: `src/app_logic.rs::filtering_a_sorted_list_equals_sorting_the_filtered_list`）。**検索中（`search.is_running()`）は並べ替えを保留する**: `results` は検索中ほぼ毎フレーム増えて件数キーが変わり続けるため、ソートすると全体で O(n² log n) になる。検索中の並びはどのみち毎フレーム変わって読めないので、完了後に一度だけ並べ替える。実測値と採らなかった選択肢は `docs/PERFORMANCE.md`「結果テーブルのソート」参照。
 
 #### DP-SORT-6: **`ViewCache` の `drilldown_files` / `filter_key` / `filtered_indices` はランタイム専用**
 

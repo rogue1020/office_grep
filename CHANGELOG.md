@@ -2,6 +2,21 @@
 
 ---
 
+## 2026-12-31 `app_logic.rs` のテストを `src/` の中に一本化した
+
+**背景:** `src/app_logic.rs` の関数のテストが、`src/app_logic.rs` の中と `tests/integration/app_logic.rs` の両方にあった。`docs/TESTING.md` は、内部の検証と公開 API の検証で役割が違うとして統合しない方針にしていたが、実際には同じ公開関数に同じ種類の入力を渡すテストが多かった。変異検査（cargo-mutants）は `--lib` のテストだけで判定するので、統合側にしかテストの無い関数は、壊しても検知されなかった。
+
+**変更:**
+
+- 統合側にしかなかった検証（`location_copy_text`・`location_label`・`format_badge`・`is_body_item`、並べ替えの到着順など）を `src/app_logic.rs` のテストへ移し、近い入力は表にまとめた。`src/` 側に同じ検証があるものは消し、`tests/integration/app_logic.rs` を削除した。
+- `tests/integration/security.rs` の S-11 のテスト 6 件も、入力を残したまま `build_criteria_size_and_timeout_fall_back_and_clamp` にまとめた。
+- `build_criteria` の真偽値の 13 項目は、1 つずつ反転して、全項目がフォームの同じ名前の項目と同じ値になることを確かめるようにした（以前のテストでは、コピー元の取り違えを見逃す場合があった）。
+- `docs/TESTING.md` の「二層テスト」の方針を、「`app_logic.rs` のテストは `src/` の中だけに置く」に変えた（S-9 の `is_unc_path` は例外として両方に残す）。
+
+**確認:** `src/app_logic.rs` の関係する関数の変異検査 54 件で、見逃しが 21 件から 0 件になった。本番のコードは変えていない。
+
+---
+
 ## 2026-12-31 空の図形名のテスト 3 件が、不具合を検知できていなかったのを直した
 
 **背景:** 名前が空の図形をヒットさせないことを確かめるテスト（pptx・docx・xlsx の `*_empty_shape_name_is_not_searchable`）は、検索語が空文字列に一致しない語だったので、空の名前を除く処理を外しても通っていた。
