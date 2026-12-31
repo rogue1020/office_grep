@@ -744,7 +744,8 @@ impl Scopes {
         self.declared_at.push((depth, self.bindings.len()));
         let mut attributes = e.attributes();
         attributes.with_checks(false);
-        // 解決器と同じく、壊れた属性があれば、その後ろの宣言は読まない
+        // 壊れた属性があれば、その後ろの宣言は読まない。quick-xml 0.42 の解決器もそこで止まるので、
+        // 読み進めると、束縛の数の上限が効かない（0.43 の解決器は、後ろの宣言も数える）
         for a in attributes.map_while(Result::ok) {
             if let Some(declaration) = a.key.as_namespace_binding() {
                 let prefix = match declaration {
@@ -1635,6 +1636,15 @@ mod tests {
             [
                 "+a", "+b", "+x:c", "+x:d", "+e", "-e", "+x:f", "-x:d", "+x:g", "-a"
             ]
+        );
+    }
+
+    /// 壊れた属性より後ろの宣言は使わない（宣言のない接頭辞として扱い、要素を通す）
+    #[test]
+    fn declaration_after_a_broken_attribute_is_ignored() {
+        assert_eq!(
+            names(r#"<a><x:b xmlns:x="urn:x" y=1/><x:c y=1 xmlns:x="urn:x"/></a>"#),
+            ["+a", "+x:c", "-a"]
         );
     }
 

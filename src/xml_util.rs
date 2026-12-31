@@ -1233,10 +1233,13 @@ const MAX_SYNTAX_ERROR_CHARS: usize = 200;
 
 impl XmlTruncated {
     /// quick-xml のエラーから作る。文言は `MAX_SYNTAX_ERROR_CHARS` 文字までにする。
+    /// タグの名前などの詳細は、内側のエラーから取る（0.43 の `Error` の `Display` は種類しか書かない）。
     pub(crate) fn malformed(pos: u64, err: &quick_xml::Error) -> Self {
+        let detail =
+            std::error::Error::source(err).map_or_else(|| err.to_string(), |e| e.to_string());
         XmlTruncated::Malformed {
             pos,
-            message: crate::zip_util::shorten_middle(err.to_string(), MAX_SYNTAX_ERROR_CHARS),
+            message: crate::zip_util::shorten_middle(detail, MAX_SYNTAX_ERROR_CHARS),
         }
     }
 }
@@ -2263,6 +2266,18 @@ mod truncation_tests {
         assert_eq!(message.chars().count(), 200, "{message}");
         assert_eq!(message[..10], short[..10]);
         assert!(message.ends_with(&short[short.len() - 3..]), "{message}");
+    }
+
+    /// quick-xml 0.43 の `Error` の `Display` は、種類だけの定型文になる（食い違ったタグの名前が消える）
+    #[test]
+    fn malformed_message_is_the_detail_without_the_kind() {
+        let mut handler = Recorder::default();
+        let Err(XmlTruncated::Malformed { message, .. }) =
+            run_xml_loop("<r><a>x</b></r>", &mut handler)
+        else {
+            panic!("構文エラーになるはず");
+        };
+        assert_eq!(message, "expected `</a>`, but `</b>` was found");
     }
 
     #[test]
