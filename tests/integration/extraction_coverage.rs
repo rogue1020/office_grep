@@ -8,7 +8,7 @@ use office_grep::criteria::SearchCriteria;
 use office_grep::excel::xlsx::search_xlsx_file;
 use office_grep::matcher::build_pattern;
 use office_grep::powerpoint::pptx::search_pptx_file;
-use office_grep::result::ItemType;
+use office_grep::result::{ItemType, MatchResult};
 use office_grep::searcher::{SearchMsg, start_search};
 use office_grep::word::docx::search_docx_file;
 
@@ -1543,6 +1543,15 @@ fn pptx_note_not_excluded_when_notes_file_number_coincidentally_matches_hidden_s
 
 // ─── 図形名（ShapeName）─────────────────────────────────────────
 
+/// 図形名としてヒットした結果の全文
+fn shape_names(results: &[MatchResult]) -> Vec<&str> {
+    results
+        .iter()
+        .filter(|r| r.item_type == ItemType::ShapeName)
+        .map(|r| r.full_value.as_str())
+        .collect()
+}
+
 const PPTX_SLIDE_WITH_SHAPE_NAME: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
        xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
@@ -1581,6 +1590,9 @@ const PPTX_SLIDE_WITH_EMPTY_SHAPE_NAME: &str = r#"<?xml version="1.0" encoding="
       <p:sp>
         <p:nvSpPr><p:cNvPr id="2" name=""/></p:nvSpPr>
       </p:sp>
+      <p:sp>
+        <p:nvSpPr><p:cNvPr id="3" name="判断 5"/></p:nvSpPr>
+      </p:sp>
     </p:spTree>
   </p:cSld>
 </p:sld>"#;
@@ -1593,12 +1605,13 @@ fn build_pptx_with_empty_shape_name() -> Vec<u8> {
 fn pptx_empty_shape_name_is_not_searchable() {
     let (dir, path) = write_tempfile(build_pptx_with_empty_shape_name(), "pptx");
     let criteria = base_criteria();
-    let pattern = build_pattern("フローチャート", true, false, true).unwrap();
+    // `.*` は空文字列にも一致するので、空の名前が残っていれば結果に出る
+    let pattern = build_pattern(".*", true, false, true).unwrap();
     let results = search_pptx_file(&path, &criteria, &pattern).unwrap();
-    assert!(
-        results.iter().all(|r| r.item_type != ItemType::ShapeName),
-        "空の name 属性は ShapeName としてヒットしないはず: {:?}",
-        results
+    assert_eq!(
+        shape_names(&results),
+        ["判断 5"],
+        "空の name 属性は ShapeName としてヒットしないはず: {results:?}"
     );
     drop(dir);
 }
@@ -1655,6 +1668,9 @@ const DOCX_DOCUMENT_XML_WITH_EMPTY_SHAPE_NAME: &str = r#"<?xml version="1.0" enc
       <wp:inline>
         <wp:docPr id="1" name=""/>
       </wp:inline>
+      <wp:inline>
+        <wp:docPr id="2" name="長方形 3"/>
+      </wp:inline>
     </w:drawing></w:r></w:p>
   </w:body>
 </w:document>"#;
@@ -1667,12 +1683,14 @@ fn build_docx_with_empty_shape_name() -> Vec<u8> {
 fn docx_empty_shape_name_is_not_searchable() {
     let (dir, path) = write_tempfile(build_docx_with_empty_shape_name(), "docx");
     let criteria = base_criteria();
-    let pattern = build_pattern("正方形", true, false, true).unwrap();
+    // `.*` は空文字列にも一致するので、空の名前が残っていれば結果に出る
+    // （docx は、属性値を集めるときと結果に加えるときの両方で空の値を除く。片方が残っていれば出ない）
+    let pattern = build_pattern(".*", true, false, true).unwrap();
     let results = search_docx_file(&path, &criteria, &pattern).unwrap();
-    assert!(
-        results.iter().all(|r| r.item_type != ItemType::ShapeName),
-        "空の name 属性は ShapeName としてヒットしないはず: {:?}",
-        results
+    assert_eq!(
+        shape_names(&results),
+        ["長方形 3"],
+        "空の name 属性は ShapeName としてヒットしないはず: {results:?}"
     );
     drop(dir);
 }
@@ -1746,6 +1764,13 @@ fn build_xlsx_with_empty_shape_name() -> Vec<u8> {
       </xdr:nvSpPr>
     </xdr:sp>
   </xdr:twoCellAnchor>
+  <xdr:twoCellAnchor>
+    <xdr:sp>
+      <xdr:nvSpPr>
+        <xdr:cNvPr id="3" name="図 9"/>
+      </xdr:nvSpPr>
+    </xdr:sp>
+  </xdr:twoCellAnchor>
 </xdr:wsDr>"#;
     build_zip(&[
         ("xl/workbook.xml", WORKBOOK_NORMAL),
@@ -1763,12 +1788,13 @@ fn build_xlsx_with_empty_shape_name() -> Vec<u8> {
 fn xlsx_empty_shape_name_is_not_searchable() {
     let (dir, path) = write_tempfile(build_xlsx_with_empty_shape_name(), "xlsx");
     let criteria = base_criteria();
-    let pattern = build_pattern("図", true, false, true).unwrap();
+    // `.*` は空文字列にも一致するので、空の名前が残っていれば結果に出る
+    let pattern = build_pattern(".*", true, false, true).unwrap();
     let results = search_xlsx_file(&path, &criteria, &pattern).unwrap();
-    assert!(
-        results.iter().all(|r| r.item_type != ItemType::ShapeName),
-        "空の name 属性は ShapeName としてヒットしないはず: {:?}",
-        results
+    assert_eq!(
+        shape_names(&results),
+        ["図 9"],
+        "空の name 属性は ShapeName としてヒットしないはず: {results:?}"
     );
     drop(dir);
 }
