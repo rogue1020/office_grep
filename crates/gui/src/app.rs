@@ -604,20 +604,24 @@ impl AppState {
 
     /// バックグラウンドチャネルを受信して状態を更新する（update() の冒頭で呼ぶ）
     fn poll_receiver(&mut self, ui: &egui::Ui) {
-        // 検索メッセージ処理を SearchController に委譲
-        self.search.poll();
+        // 検索メッセージ処理を SearchController に委譲。
+        // キャンセルした検索の Done は後から届くので、完了の処理はしない
+        let completed = self.search.poll() && !self.search.was_cancelled();
 
-        // Done 後のステータスメッセージ組み立て
-        if self.search.search_done && self.search.status_message.starts_with("検索中") {
+        // Done 後の経過秒の確定と、ステータスメッセージの組み立て
+        if completed {
+            self.search_elapsed_secs = self
+                .search
+                .search_start_time
+                .map(|t: std::time::Instant| t.elapsed().as_secs_f64());
+        }
+        // エラーのときは、エラーの文言を残して完了を知らせない
+        if completed && !self.search.search_had_error {
             let skip_note = if self.search.skipped_files.is_empty() {
                 String::new()
             } else {
                 format!("（エラー {} 件）", self.search.skipped_files.len())
             };
-            self.search_elapsed_secs = self
-                .search
-                .search_start_time
-                .map(|t: std::time::Instant| t.elapsed().as_secs_f64());
             let elapsed = self
                 .search_elapsed_secs
                 .map(|secs| format!("（{secs:.1} 秒）"))
@@ -1977,6 +1981,7 @@ mod tests {
     use super::*;
     use crate::input_panel::{CHIP_ADVANCED, FOLDER_FIELD_LABEL, PATTERN_FIELD_LABEL};
     use egui_kittest::kittest::Queryable;
+    use office_grep::searcher::SearchMsg;
     use office_grep::session::FormState;
 
     use crate::test_support::{
@@ -2844,12 +2849,73 @@ mod tests {
         assert_eq!(h.state().input_error, Some(InputErrorField::Pattern));
     }
 
+    /// 検索中の状態にして Done を送る。次のフレームの `poll` が完了を処理する。
+    fn send_done(state: &mut AppState) {
+        state
+            .search
+            .open_channel_for_test()
+            .send(SearchMsg::Done)
+            .unwrap();
+    }
+
+    /// 検索中に文言が変わっても、完了したら経過秒と完了の文言を確定する。
+    #[test]
+    fn done_after_the_status_changed_during_the_search_still_completes() {
+        let mut state = state_with_one_excel_hit();
+        let tx = state.search.open_channel_for_test();
+        state.search.status_message = "条件を保存しました".into();
+        state.search.search_start_time = Some(std::time::Instant::now());
+        tx.send(SearchMsg::Done).unwrap();
+        let mut h = app_harness(default_window(), state);
+        h.step();
+
+        let secs = h
+            .state()
+            .search_elapsed_secs
+            .expect("経過秒数が確定している");
+        assert_eq!(
+            h.state().search.status_message,
+            format!("検索完了 — 処理 0 / 0 ファイル（{secs:.1} 秒）")
+        );
+    }
+
+    #[test]
+    fn done_after_a_search_error_keeps_the_error_and_fixes_the_elapsed_time() {
+        let mut state = state_with_one_excel_hit();
+        let tx = state.search.open_channel_for_test();
+        state.search.search_start_time = Some(std::time::Instant::now());
+        tx.send(SearchMsg::Error("対象なし".into())).unwrap();
+        tx.send(SearchMsg::Done).unwrap();
+        let mut h = app_harness(default_window(), state);
+        h.step();
+
+        assert_eq!(h.state().search.status_message, "エラー: 対象なし");
+        assert!(h.state().search_elapsed_secs.is_some());
+        assert!(h.state().toasts.is_empty(), "完了の通知は出さない");
+    }
+
+    #[test]
+    fn done_after_cancel_keeps_the_cancel_message() {
+        let mut state = state_with_one_excel_hit();
+        let tx = state.search.open_channel_for_test();
+        state.search.search_start_time = Some(std::time::Instant::now());
+        state.cancel_search();
+        let message = state.search.status_message.clone();
+        let elapsed = state.search_elapsed_secs;
+        tx.send(SearchMsg::Done).unwrap();
+        let mut h = app_harness(default_window(), state);
+        h.step();
+
+        assert!(h.state().search.search_done, "Done は処理されている");
+        assert_eq!(h.state().search.status_message, message);
+        assert_eq!(h.state().search_elapsed_secs, elapsed);
+        assert!(h.state().toasts.is_empty(), "完了の通知は出さない");
+    }
+
     #[test]
     fn done_status_message_has_no_hit_count() {
         let mut state = state_with_one_excel_hit();
-        // poll_receiver の完了分岐に入る条件（search_done && status が「検索中」で始まる）
-        state.search.status_message = "検索中...".into();
-        state.search.search_done = true;
+        send_done(&mut state);
         state.search.progress_done = 3;
         state.search.progress_total = 3;
         state.search.search_start_time = Some(std::time::Instant::now());
@@ -4081,7 +4147,7 @@ b: 0 件"
         ] {
             let mut state = crate::test_support::state_with_hits(&[("a.docx", 3)]);
             state.selected = Some(0);
-            state.search.status_message = "検索中...".into();
+            send_done(&mut state);
             state.search.search_start_time = Some(std::time::Instant::now());
             state
                 .search

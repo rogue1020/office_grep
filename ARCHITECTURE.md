@@ -279,7 +279,8 @@ egui に非依存の検索ライフサイクル管理層。単体テスト可能
 | `is_running()` | バックグラウンド検索実行中かどうか |
 | `start(criteria)` | バックグラウンド検索を開始（新 cancel_flag 生成・チャネル作成・スレッド起動） |
 | `cancel()` | cancel_flag を true に + is_searching = false（status_message は AppState 側でセット） |
-| `poll()` | try_recv() でメッセージ回収・内部状態更新（results に蓄積） |
+| `poll()` | try_recv() でメッセージ回収・内部状態更新（results に蓄積）。この呼び出しで `Done` を処理したら `true` |
+| `search_had_error` | 今回の検索で `SearchMsg::Error` を受けたか。`reset()` と `start()` で false に戻る |
 | `reset()` | 次の検索に備えて結果・進捗をクリア（is_searching/cancel_flag は start() が管理） |
 | `search_folder()` | 直近の `start()` の検索フォルダ。フォーム欄は検索後に変えられるので、結果の保存ではこの値を使う（`reset()` で空になる） |
 | `current_file` | 処理中ファイルの生パス（shorten_path は UI 側で呼ぶ） |
@@ -638,7 +639,7 @@ normalize_zip_path(rels_path, target) -> String   ← ZIP 内パス文字列を�
 eframe::App::update() 毎フレーム
   └─ AppState::poll_receiver()
        ├─ SearchController::poll() に委譲（SearchMsg 処理・results 蓄積）
-       ├─ search_done 後に完了ステータスメッセージを組み立て
+       ├─ poll() が true なら経過秒を確定し、エラーが無ければ完了ステータスとトーストを出す（キャンセルした検索は除く）
        └─ csv_inbox.read(ui) で CSV 保存通知を回収 → toasts でトースト表示
 
 結果操作
@@ -1592,8 +1593,8 @@ sharedStrings が `</si>` で run を連結するのと粒度を揃えないと�
 **壊れ方**: 以前は、スライド本文のほかは `a:t` 1 つずつを照合していた。Office は 1 つの語を複数の run に分けて書くことがあり、境目をまたぐ語が通知なしに検索から漏れた（`tests/fixtures/` の pptx の SmartArt は、文字のある 29 段落のうち 19 段落が 2 つ以上の run に分かれている）。`a:fld` は、直前の run の取り消し線を引き継いで除外され、自分の取り消し線は無視されていた。
 **連結しないもの**: グラフの `c:v` と従来形式のコメントの `p:text` は run に分かれないので、`collect_tag_texts` で読む。
 **残る限界**: (1) 「取り消し線を除く」は、グラフ、SmartArt、モダンコメントには効かない。(2) `a:p` の外にある `a:t` は読まない（DrawingML のスキーマでは現れない）。
-**マスターとレイアウト**: フッター・ヘッダーとそれ以外を分けるため、別のハンドラー（`HfPlaceholderHandler`・`NonHfParagraphHandler`）で読む。
-**回帰テスト**: `*_join_runs_by_paragraph`・`*_joins_runs_by_paragraph`・`*_unclosed_paragraph_on_truncation`・`footer_placeholder_keeps_unclosed_shape_on_truncation`・`dml_fld_*`（`xml_util.rs`・`xlsx_xml.rs`・`pptx.rs`）、`tests/integration/office_integration.rs` の `*_words_split_into_runs_are_found`。
+**マスターとレイアウト**: フッター・ヘッダーとそれ以外を分けるため、別のハンドラー（`HfPlaceholderHandler`・`NonHfParagraphHandler`）で読む。どちらも `a:br` を改行にする。フッター・ヘッダーは図形ごとに 1 件の結果にするので、段落の終わりも改行にする。
+**回帰テスト**: `*_join_runs_by_paragraph`・`*_joins_runs_by_paragraph`・`*_unclosed_paragraph_on_truncation`・`footer_placeholder_keeps_unclosed_shape_on_truncation`・`*_around_a_line_break`・`footer_placeholder_separates_paragraphs_in_one_result`・`dml_fld_*`（`xml_util.rs`・`xlsx_xml.rs`・`pptx.rs`）、`tests/integration/office_integration.rs` の `*_words_split_into_runs_are_found`。
 
 #### DP-XML-17: **1 つのパートから複数の種類の内容を集めるときは、解析を 1 回で済ませる**（`xml_util.rs::Tee`）
 

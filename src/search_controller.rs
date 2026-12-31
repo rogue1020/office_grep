@@ -50,6 +50,8 @@ pub struct SearchController {
     // ─── 結果 ───
     pub results: SharedResults,
     pub search_done: bool,
+    /// 今回の検索で `SearchMsg::Error` を受けたか
+    pub search_had_error: bool,
     pub search_start_time: Option<Instant>,
 
     // ─── 処理状況 ───
@@ -61,7 +63,6 @@ pub struct SearchController {
 }
 
 /// 検索開始から総数が届くまでのステータス。
-/// 下と合わせて「検索中」で始める（GUI 側は、この書き出しのときだけ完了の文言に置き換える）。
 const STATUS_ENUMERATING: &str = "検索中... ファイルを列挙しています";
 /// 総数が届いた後のステータス。件数と処理中のファイルは結果ツールバーに出る。
 const STATUS_SEARCHING: &str = "検索中...";
@@ -79,6 +80,7 @@ impl SearchController {
             progress_total: 0,
             results: SharedResults::default(),
             search_done: false,
+            search_had_error: false,
             search_start_time: None,
             current_file: String::new(),
             skipped_files: Vec::new(),
@@ -108,6 +110,18 @@ impl SearchController {
     #[doc(hidden)]
     pub fn set_searching_for_test(&mut self, searching: bool) {
         self.is_searching = searching;
+    }
+
+    /// テスト専用: 検索スレッドを起動せずに検索中の状態を作り、メッセージの送信側を返す。
+    /// `set_searching_for_test` と同じ理由で `#[doc(hidden)] pub`。
+    #[doc(hidden)]
+    pub fn open_channel_for_test(&mut self) -> mpsc::Sender<SearchMsg> {
+        let (tx, rx) = mpsc::channel();
+        self.cancel_flag = Arc::new(AtomicBool::new(false));
+        self.receiver = Some(rx);
+        self.is_searching = true;
+        self.search_done = false;
+        tx
     }
 
     /// テスト専用: 語一覧を直接差し込む（`start()` は実スレッドを起動するため）。
@@ -229,6 +243,7 @@ impl SearchController {
         self.search_folder = criteria.folder_path.clone();
         self.is_searching = true;
         self.search_start_time = Some(Instant::now());
+        self.search_had_error = false;
         self.status_message = STATUS_ENUMERATING.to_string();
 
         let (tx, rx) = mpsc::channel();
@@ -249,7 +264,10 @@ impl SearchController {
     }
 
     /// receiver からメッセージを回収し、内部状態を更新する。
-    pub fn poll(&mut self) {
+    ///
+    /// この呼び出しで `SearchMsg::Done` を処理したら（検索スレッドの異常終了で補った Done を
+    /// 含む）`true` を返す。receiver が無いときは `false`。
+    pub fn poll(&mut self) -> bool {
         // receiver がない場合はスキップ
         let msgs: Vec<SearchMsg> = match &self.receiver {
             Some(rx) => {
@@ -268,9 +286,10 @@ impl SearchController {
                 }
                 buf
             }
-            None => return,
+            None => return false,
         };
 
+        let mut done = false;
         for msg in msgs {
             match msg {
                 SearchMsg::Result(r) => {
@@ -295,17 +314,20 @@ impl SearchController {
                     self.not_target_files.push((path, reason));
                 }
                 SearchMsg::Error(e) => {
+                    self.search_had_error = true;
                     self.status_message = format!("エラー: {}", e);
                 }
                 SearchMsg::Done => {
                     self.is_searching = false;
                     self.search_done = true;
+                    done = true;
                     self.receiver = None;
                     self.current_file.clear();
                     // status_message のセット（完了件数・時間）は AppState 側の poll_receiver() が行う
                 }
             }
         }
+        done
     }
 
     /// 次の検索に備えて結果・状態をクリアする
@@ -313,6 +335,7 @@ impl SearchController {
         // `clear()` だと、保存中の複製があるときに全件を複製してから消すことになる
         self.results = SharedResults::default();
         self.search_done = false;
+        self.search_had_error = false;
         self.progress_done = 0;
         self.progress_total = 0;
         self.current_file.clear();
@@ -363,8 +386,7 @@ mod tests {
         );
     }
 
-    /// Done の後の切断は正常な終了で、エラーにしない
-    /// （ステータスの「検索中」を GUI 側が完了の文言に置き換える）。
+    /// Done の後の切断は正常な終了で、エラーにしない（完了の文言は GUI 側が出す）。
     #[test]
     fn poll_does_not_report_error_when_done_arrived_before_sender_dropped() {
         let (tx, rx) = mpsc::channel();
@@ -379,7 +401,6 @@ mod tests {
     }
 
     /// 総数が届いたら列挙は終わっているので、「列挙しています」を消す。
-    /// 「検索中」で始まる文言は残す（GUI 側が完了の文言に置き換える条件）。
     #[test]
     fn poll_stops_saying_enumerating_once_total_arrives() {
         let (tx, rx) = mpsc::channel();
@@ -409,6 +430,56 @@ mod tests {
         c.poll();
 
         assert_eq!(c.status_message, "エラー: 対象なし");
+    }
+
+    /// 完了を処理した呼び出しだけが true を返す。
+    #[test]
+    fn poll_returns_true_only_for_the_call_that_handled_done() {
+        let (tx, rx) = mpsc::channel();
+        let mut c = searching_with(rx);
+
+        assert!(!c.poll());
+        tx.send(SearchMsg::Progress(1, 1)).unwrap();
+        assert!(!c.poll());
+        tx.send(SearchMsg::Done).unwrap();
+        assert!(c.poll());
+        assert!(!c.poll());
+    }
+
+    #[test]
+    fn poll_returns_false_without_a_receiver() {
+        assert!(!SearchController::new().poll());
+    }
+
+    #[test]
+    fn poll_returns_true_when_done_is_supplied_for_a_dead_search_thread() {
+        let (tx, rx) = mpsc::channel();
+        let mut c = searching_with(rx);
+        drop(tx);
+
+        assert!(c.poll());
+        assert!(c.search_had_error);
+    }
+
+    #[test]
+    fn error_is_remembered_until_the_next_search() {
+        let (tx, rx) = mpsc::channel();
+        let mut c = searching_with(rx);
+        assert!(!c.search_had_error);
+        tx.send(SearchMsg::Error("対象なし".to_string())).unwrap();
+        c.poll();
+        assert!(c.search_had_error);
+
+        c.reset();
+        assert!(!c.search_had_error, "reset");
+
+        c.search_had_error = true;
+        c.start(SearchCriteria {
+            search_pattern: "語".into(),
+            folder_path: PathBuf::from("Z:\\存在しないフォルダ"),
+            ..Default::default()
+        });
+        assert!(!c.search_had_error, "start");
     }
 
     /// 送信側が生きていてメッセージが無いだけなら、検索は続いている。

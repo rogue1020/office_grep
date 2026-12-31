@@ -59,7 +59,9 @@ pub fn extract_paragraphs(
 //                  type="hdr" → hf_label=Header
 //                  それ以外   → hf_label=None
 //   <a:r>/<a:t>  → DmlRunState が管理
+//   <a:br>       → sp_buf に "\n" を追加
 //   text          → run.in_t のとき DmlRunState に蓄積
+//   </a:p>       → sp_buf に "\n" を追加（段落の区切り。前後の改行は take() が除く）
 // </p:sp>        → hf_label が Some のとき results に push
 struct HfPlaceholderHandler {
     skip_strikethrough: bool,
@@ -108,6 +110,9 @@ impl XmlParseHandler for HfPlaceholderHandler {
                     _ => None,
                 };
             }
+            "br" if self.in_sp => {
+                self.sp_buf.push("\n");
+            }
             _ => {
                 self.run.on_start(e, self.in_sp);
             }
@@ -121,6 +126,7 @@ impl XmlParseHandler for HfPlaceholderHandler {
     fn on_end(&mut self, e: &BytesEnd<'_>) {
         match e.local_name().as_ref() {
             "sp" => self.end_shape(),
+            "p" if self.in_sp => self.sp_buf.push("\n"),
             _ => {
                 if let Some(t) = self.run.on_end(e, self.skip_strikethrough) {
                     self.sp_buf.push(&t);
@@ -150,6 +156,7 @@ pub fn extract_hf_placeholders(
 //   <a:p>（is_hf=false のとき）
 //                → in_para=true, para_buf.clear()
 //   <a:r>/<a:t>  → DmlRunState が管理
+//   <a:br>       → in_para のとき para_buf に "\n" を追加
 //   text          → run.in_t のとき DmlRunState に蓄積
 //   </a:p>       → in_para=false, para_buf を results に push
 // </p:sp>        → in_sp=false
@@ -200,6 +207,9 @@ impl XmlParseHandler for NonHfParagraphHandler {
             "p" if self.in_sp && !self.is_hf => {
                 self.in_para = true;
                 self.para_buf.clear();
+            }
+            "br" if self.in_para => {
+                self.para_buf.push("\n");
             }
             _ => {
                 self.run.on_start(e, self.in_para);
@@ -1072,9 +1082,60 @@ mod tests {
     #[test]
     fn footer_placeholder_keeps_unclosed_shape_on_truncation() {
         let t = extract_hf_placeholders(&master_xml(r#"<p:ph type="ftr"/>"#), false).unwrap_err();
-        assert_eq!(t.partial, [(ItemType::Footer, "doneABCDpart".to_string())]);
+        assert_eq!(
+            t.partial,
+            [(ItemType::Footer, "done\nABCDpart".to_string())]
+        );
         let t = extract_hf_placeholders(&master_xml(""), false).unwrap_err();
         assert!(t.partial.is_empty());
+    }
+
+    fn master_shape(ph: &str, body: &str) -> String {
+        format!(
+            r#"<p:sldMaster xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:sp>{ph}<p:txBody>{body}</p:txBody></p:sp></p:sldMaster>"#
+        )
+    }
+
+    const BREAK_PARAGRAPH: &str =
+        "<a:p><a:r><a:t>上段</a:t></a:r><a:br/><a:r><a:t>下段</a:t></a:r></a:p>";
+
+    #[test]
+    fn master_paragraphs_separate_text_around_a_line_break() {
+        let xml = master_shape("", BREAK_PARAGRAPH);
+        assert_eq!(
+            extract_non_hf_paragraphs(&xml, false).unwrap(),
+            ["上段\n下段"]
+        );
+    }
+
+    #[test]
+    fn footer_placeholder_separates_text_around_a_line_break() {
+        let xml = master_shape(r#"<p:ph type="ftr"/>"#, BREAK_PARAGRAPH);
+        assert_eq!(
+            extract_hf_placeholders(&xml, false).unwrap(),
+            [(ItemType::Footer, "上段\n下段".to_string())]
+        );
+    }
+
+    #[test]
+    fn footer_placeholder_separates_paragraphs_in_one_result() {
+        let xml = master_shape(
+            r#"<p:ph type="ftr"/>"#,
+            "<a:p><a:r><a:t>一</a:t></a:r></a:p><a:p><a:r><a:t>二</a:t></a:r></a:p>",
+        );
+        assert_eq!(
+            extract_hf_placeholders(&xml, false).unwrap(),
+            [(ItemType::Footer, "一\n二".to_string())]
+        );
+    }
+
+    #[test]
+    fn line_breaks_and_empty_paragraphs_alone_give_no_result() {
+        let body = "<a:p><a:br/></a:p><a:p/><a:br/>";
+        let xml = master_shape("", body);
+        assert!(extract_non_hf_paragraphs(&xml, false).unwrap().is_empty());
+        let xml = master_shape(r#"<p:ph type="ftr"/>"#, body);
+        assert!(extract_hf_placeholders(&xml, false).unwrap().is_empty());
     }
 
     fn modern_comment_xml(body: &str) -> String {
@@ -1709,6 +1770,6 @@ mod single_pass_tests {
         assert_eq!(parts.names.unwrap(), ["本文", "非表示"]);
         let master = parse_master_part(SLIDE, false);
         assert_eq!(master.placeholders.unwrap().len(), 2);
-        assert_eq!(master.paragraphs.unwrap(), ["A&B消<d>"]);
+        assert_eq!(master.paragraphs.unwrap(), ["A&B消\n<d>"]);
     }
 }
