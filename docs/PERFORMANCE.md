@@ -111,12 +111,12 @@ egui は毎フレーム再描画するため、仮想化なしのコストは「
 
 ```
 検索結果（results: SharedResults）
-  ↓ ソート（検索中は sort_column = None）  ← 第1段: cached_sort_key = SortOrderKey
-  → cached_sorted_order: Vec<usize>              { result_len, sort_column, ascending }
-  ↓ フィルタ（result_filename_filter）      ← 第2段: cached_filter_key = FilterOrderKey
-  → cached_filtered_indices: Vec<usize>          { sort: SortOrderKey, filter: String }
-  ↓ （ファイル別表示のときだけ）cached_folder_order → cached_folder_filtered → 第3段: cached_group_key → cached_rows
-    （DP-SORT-10。実測値は下の「ファイル別表示の実測値」）
+  ↓ ソート（検索中は sort_column = None）  ← 第1段: sort_key = SortOrderKey
+  → sorted_order: Vec<usize>                     { result_len, sort_column, ascending }
+  ↓ フィルタ（result_filename_filter）      ← 第2段: filter_key = FilterOrderKey
+  → filtered_indices: Vec<usize>                 { sort: SortOrderKey, filter: String }
+  ↓ （ファイル別表示のときだけ）folder_order → folder_filtered → 第3段: group_key → rows
+    （DP-SORT-10。実測値は下の「ファイル別表示の実測値」。キーと順序は `AppState::view_cache` が持つ）
   → egui_table が表示範囲の行だけを描画（全件連続・ページ送りなし）
 ```
 

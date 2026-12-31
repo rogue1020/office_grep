@@ -68,59 +68,30 @@ pub fn build_row_highlight_job(text: &str, visuals: &egui::Visuals) -> LayoutJob
     build_highlight_job(&one_line, visuals)
 }
 
+/// 日本語入力（IME）の状態。変換中や確定と同じフレームの Enter で、検索が起動しないようにする。
+/// IME イベントからの更新は `draw_app` が行う。
+#[derive(Default)]
+pub struct ImeState {
+    /// 変換中か
+    pub composing: bool,
+    /// このフレームで確定したか（`draw_app` がフレームの先頭で `false` に戻す）
+    pub committed_this_frame: bool,
+}
+
 /// IME 対応テキスト入力フィールド。lock_focus + gained_focus リセットを集約。
 /// lock_focus(true) は「このウィジェットがフォーカスを手放さない」という egui の機能で、
 /// 変換中に Tab を押しても次ウィジェットにフォーカスが移らないことを動作確認済み。
 /// handle_input_field_enter は借用制約（value と state の同時 &mut 不可）のため呼び出し側で行う。
-pub fn ime_text_field(
-    ui: &mut Ui,
-    value: &mut String,
-    ime_composing: &mut bool,
-    ime_committed_this_frame: &mut bool,
-    width: f32,
-    hint: &str,
-) -> egui::Response {
-    ime_text_field_inner(
-        ui,
-        None,
-        value,
-        ime_composing,
-        ime_committed_this_frame,
-        width,
-        hint,
-    )
-}
-
-/// `ime_text_field` の id 固定版。同じ親 UI で、欄より前に条件付きで出入りする部品（「×」など）が
-/// あるときに使う。自動 id は「その UI に何個の部品を置いたか」で決まるため、前の部品が
+///
+/// `id` は、同じ親 UI で、欄より前に条件付きで出入りする部品（「×」など）があるときに渡す。
+/// `None` のときの自動 id は「その UI に何個の部品を置いたか」で決まるため、前の部品が
 /// 増減すると欄の id がずれ、egui が別の部品と見なしてフォーカスが外れる（1 文字打つたびに外れる）。
-/// id は UI の階層に依らない絶対 id（`Id::unique("…")`）を渡す。
-pub fn ime_text_field_with_id(
-    ui: &mut Ui,
-    id: egui::Id,
-    value: &mut String,
-    ime_composing: &mut bool,
-    ime_committed_this_frame: &mut bool,
-    width: f32,
-    hint: &str,
-) -> egui::Response {
-    ime_text_field_inner(
-        ui,
-        Some(id),
-        value,
-        ime_composing,
-        ime_committed_this_frame,
-        width,
-        hint,
-    )
-}
-
-fn ime_text_field_inner(
+/// 渡す id は UI の階層に依らない絶対 id（`Id::unique("…")`）にする。
+pub fn ime_text_field(
     ui: &mut Ui,
     id: Option<egui::Id>,
     value: &mut String,
-    ime_composing: &mut bool,
-    ime_committed_this_frame: &mut bool,
+    ime: &mut ImeState,
     width: f32,
     hint: &str,
 ) -> egui::Response {
@@ -128,15 +99,15 @@ fn ime_text_field_inner(
         .margin(TEXT_EDIT_MARGIN)
         .desired_width(width)
         .hint_text(hint)
-        .lock_focus(*ime_composing);
+        .lock_focus(ime.composing);
     if let Some(id) = id {
         edit = edit.id(id);
     }
     let resp = ui.add(edit);
     // サードパーティ IME が Disabled を発行しないケースへの防御
     if resp.gained_focus() {
-        *ime_composing = false;
-        *ime_committed_this_frame = false;
+        ime.composing = false;
+        ime.committed_this_frame = false;
     }
     resp
 }

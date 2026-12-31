@@ -85,9 +85,9 @@ fn folder_row(ui: &mut Ui, state: &mut AppState) {
         let text_width = (ui.available_width() - FOLDER_ROW_RESERVE).max(120.0);
         let folder_resp = ime_text_field(
             ui,
+            None,
             &mut state.form.folder_path,
-            &mut state.ime_composing,
-            &mut state.ime_committed_this_frame,
+            &mut state.ime,
             text_width,
             "C:\\Documents\\...",
         )
@@ -126,7 +126,7 @@ fn menu(ui: &mut Ui, state: &mut AppState) {
         } else {
             format!(
                 "結果を保存（CSV＋条件、{} 件）…",
-                state.cached_filtered_indices.len()
+                state.view_cache.filtered_indices.len()
             )
         };
         if ui
@@ -163,9 +163,9 @@ fn pattern_row(ui: &mut Ui, state: &mut AppState) {
         let text_width = (ui.available_width() - PATTERN_ROW_RESERVE).max(120.0);
         let pat_resp = ime_text_field(
             ui,
+            None,
             &mut state.form.search_pattern,
-            &mut state.ime_composing,
-            &mut state.ime_committed_this_frame,
+            &mut state.ime,
             text_width,
             "キーワードまたは正規表現（通常は ; で複数指定・OR検索）",
         )
@@ -366,9 +366,9 @@ fn labelled_text_field(
         .inner;
     let resp = ime_text_field(
         ui,
+        None,
         pick(&mut state.form),
-        &mut state.ime_composing,
-        &mut state.ime_committed_this_frame,
+        &mut state.ime,
         POPOVER_MIN_WIDTH - 20.0,
         hint,
     )
@@ -553,15 +553,8 @@ fn advanced_text_row(
     default: &str,
 ) {
     let label_resp = ui.label(label);
-    let resp = ime_text_field(
-        ui,
-        pick(&mut state.form),
-        &mut state.ime_composing,
-        &mut state.ime_committed_this_frame,
-        width,
-        hint,
-    )
-    .labelled_by(label_resp.id);
+    let resp = ime_text_field(ui, None, pick(&mut state.form), &mut state.ime, width, hint)
+        .labelled_by(label_resp.id);
     handle_input_field_enter(ui, &resp, state);
     let value = pick(&mut state.form).clone();
     text_default_note(ui, &value, default);
@@ -1298,7 +1291,7 @@ mod tests {
     }
 
     /// 変換中（Preedit が非空）の Tab ではフォーカスが検索語欄から移らない。
-    /// `ime_text_field_inner` の `.lock_focus(*ime_composing)` を守る。
+    /// `ime_text_field` の `.lock_focus(ime.composing)` を守る。
     /// 変換中 Tab 保護の後継（当時の `ctx.input_mut` 方式は 2026-04-08 に lock_focus 方式へ置換）。
     #[test]
     fn tab_while_ime_composing_keeps_focus_in_the_pattern_field() {
@@ -1309,8 +1302,8 @@ mod tests {
         h.event(ime_preedit("にほん"));
         h.run();
         assert!(
-            h.state().ime_composing,
-            "前提: Preedit が kittest 経由で ime_composing に届いている"
+            h.state().ime.composing,
+            "前提: Preedit が kittest 経由で ime.composing に届いている"
         );
         assert!(h.get_by_label(PATTERN_FIELD_LABEL).is_focused());
         h.key_press(egui::Key::Tab);
@@ -1322,7 +1315,7 @@ mod tests {
     }
 
     /// 確定（Commit）と同じフレームの Enter では検索を起動せず、フォーカスも欄に残す。
-    /// `handle_input_field_enter` の `ime_committed_this_frame` 分岐を守る（当初から存在）。
+    /// `handle_input_field_enter` の `ime.committed_this_frame` 分岐を守る（当初から存在）。
     /// 対照（IME なしの Enter で起動する）は app.rs の `enter_in_pattern_field_starts_search_when_idle`。
     /// 同じ分岐の `left_by_click`（旧実装の後継）は、下の「クリックと確定が近いフレームで重なる」8 件が守る。
     #[test]
@@ -1488,7 +1481,7 @@ mod tests {
     /// 変換中にフォルダ欄を **押下** したフレームに確定が届いても、検索語欄へフォーカスを戻さない。
     /// クリック先がテキスト欄だと、フォーカスは解放を待たず押下のフレームで移るので、
     /// `field_left_by_click_*` には記録されない。それでも戻らないのは、先に描かれるフォルダ欄の
-    /// `gained_focus()` が `ime_committed_this_frame` を false に戻すから（`widgets.rs` の `ime_text_field_inner`）。
+    /// `gained_focus()` が `ime.committed_this_frame` を false に戻すから（`widgets.rs` の `ime_text_field`）。
     #[test]
     fn pressing_another_field_in_the_same_frame_as_ime_commit_does_not_restore_focus() {
         let (mut h, _) = composing_in_pattern_field_with_pointer_outside();
@@ -1561,7 +1554,7 @@ mod tests {
         );
     }
 
-    /// Commit も Disabled も来ない IME でも、別の欄へフォーカスが移れば `ime_composing` の残留は解け、
+    /// Commit も Disabled も来ない IME でも、別の欄へフォーカスが移れば `ime.composing` の残留は解け、
     /// その欄で Tab が効く（次の部品へ進める）。`gained_focus()` での解除を守る。
     #[test]
     fn stale_ime_composing_is_cleared_when_another_field_gains_focus() {
@@ -1572,7 +1565,7 @@ mod tests {
         h.event(ime_preedit("にほん"));
         h.run();
         assert!(
-            h.state().ime_composing,
+            h.state().ime.composing,
             "前提: 変換中のまま Commit / Disabled が来ない"
         );
         h.get_by_label(FOLDER_FIELD_LABEL).focus();
@@ -1582,7 +1575,7 @@ mod tests {
         h.run();
         assert!(
             !h.get_by_label(FOLDER_FIELD_LABEL).is_focused(),
-            "ime_composing が残留し、フォルダ欄で Tab が効かない"
+            "ime.composing が残留し、フォルダ欄で Tab が効かない"
         );
     }
 
@@ -1606,7 +1599,7 @@ mod tests {
     }
 
     /// 確定したフレームの次のフレーム以降の Enter では、検索が起動する。
-    /// フレーム先頭の `ime_committed_this_frame = false` のリセットを守る（当初から存在）。
+    /// フレーム先頭の `ime.committed_this_frame = false` のリセットを守る（当初から存在）。
     /// 消すと、一度確定した後は Enter のたびにフォーカスを戻す分岐に入り、検索が二度と起動しない。
     #[test]
     fn enter_in_a_later_frame_than_ime_commit_starts_a_search() {
