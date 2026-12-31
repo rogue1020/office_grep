@@ -874,14 +874,6 @@ mod tests {
 
 // ─── XML パース共通ユーティリティ ───────────────────────────────────────
 
-/// XMLパーサーの標準初期化（trim_text = false）。
-/// 各パーサーで繰り返される2行の初期化を一元化する。
-pub(crate) fn make_xml_reader(xml: &str) -> quick_xml::Reader<&[u8]> {
-    let mut r = quick_xml::Reader::from_str(xml);
-    r.config_mut().trim_text(false);
-    r
-}
-
 /// XMLテキストノードの収集・トリム・クリアを一元管理するバッファ。
 #[derive(Default)]
 pub(crate) struct TextBuffer(String);
@@ -1338,7 +1330,7 @@ pub(crate) fn concat_partial<T>(
 ///
 /// `on_general_ref` は `zip_util::resolve_ref()` でデコードした文字列として渡す
 /// （解決できない参照は原文のまま）。`Event::CData` は `on_text` へ渡す。
-/// `trim_text(false)` で初期化するため、テキストノードの先頭/末尾空白は保持される。
+/// テキストノードの先頭・末尾の空白は落とさない（quick-xml の既定）。
 /// 扱わない名前空間の要素と属性は、ハンドラーに渡さない（`xml_ns`、DP-XML-14）。
 ///
 /// 打ち切りは `Err` で返す（[`XmlTruncated`]）。それまでのイベントは通常どおり
@@ -1347,22 +1339,8 @@ pub(crate) fn run_xml_loop(
     xml: &str,
     handler: &mut impl XmlParseHandler,
 ) -> Result<(), XmlTruncated> {
-    run_xml_loop_with(xml, handler, false)
-}
-
-/// `run_xml_loop` の `trim_text` を指定できる版。
-///
-/// `trim_text = true` は各 `Text` イベントの前後の空白を個別に落とす。実体参照（`GeneralRef`）で
-/// 分割されたテキストは、参照の前後で空白が落ちる（`A &amp; B` は `A` と `B`）。
-/// 手書きループから移行した関数が従来の `trim_text(true)` の出力を保つために使う。
-pub(crate) fn run_xml_loop_with(
-    xml: &str,
-    handler: &mut impl XmlParseHandler,
-    trim_text: bool,
-) -> Result<(), XmlTruncated> {
     use quick_xml::events::Event;
-    let mut reader = make_xml_reader(xml);
-    reader.config_mut().trim_text(trim_text);
+    let reader = quick_xml::Reader::from_str(xml);
     let mut reader = crate::xml_ns::FilteringReader::new(reader);
     // 開いている要素の深さ。`Empty` は Start/End の対にならないので変えない
     let mut depth: usize = 0;
@@ -1535,19 +1513,10 @@ mod text_buffer_tests {
     }
 
     #[test]
-    fn make_xml_reader_sets_trim_text_false() {
-        let xml = "<r> hello </r>";
-        let mut reader = make_xml_reader(xml);
-        use quick_xml::events::Event;
-        // <r> をスキップ
-        let _ = reader.read_event();
-        // テキストノードは trim されないはず
-        match reader.read_event() {
-            Ok(Event::Text(e)) => {
-                assert_eq!(e.as_ref(), " hello ");
-            }
-            other => panic!("Text イベントのはずが {:?}", other),
-        }
+    fn run_xml_loop_keeps_surrounding_whitespace() {
+        let mut h = EventCollector { events: Vec::new() };
+        run_xml_loop("<r> hello </r>", &mut h).unwrap();
+        assert_eq!(h.events, vec!["start:r", "text: hello ", "end:r"]);
     }
 
     // ─── run_xml_loop ─────────────────────────────────────────────────
@@ -1596,7 +1565,7 @@ mod text_buffer_tests {
     /// `contains` ではなく完全一致で固定するのは、`end:br` が**来ないこと**まで
     /// 主張するため。終了を呼ぶかどうかはハンドラーの `on_empty`（既定実装は開始と終了を
     /// 呼ぶ）が決めるので、ループ側が `on_end` を呼ぶと終了が二重になる。
-    /// `make_xml_reader` が `expand_empty_elements` を有効にすると RED になる。
+    /// `run_xml_loop` のリーダーが `expand_empty_elements` を有効にすると RED になる。
     #[test]
     fn run_xml_loop_fires_empty_element_without_end() {
         let xml = "<root><br/></root>";
@@ -1990,19 +1959,19 @@ mod truncation_tests {
         Malformed,
     }
 
-    fn check(name: &str, xml: &str, trim: bool, expect: &Expect) {
+    fn check(name: &str, xml: &str, expect: &Expect) {
         let mut h = Recorder::default();
-        let got = run_xml_loop_with(xml, &mut h, trim);
+        let got = run_xml_loop(xml, &mut h);
         match (expect, got) {
             (Expect::Ok, Ok(())) => {}
             (Expect::Eof(n), Err(XmlTruncated::UnexpectedEof { open })) => {
-                assert_eq!(open, *n, "{name} (trim={trim}): 未閉の深さ");
+                assert_eq!(open, *n, "{name}: 未閉の深さ");
             }
             (Expect::Malformed, Err(XmlTruncated::Malformed { pos, message })) => {
                 assert!(pos <= xml.len() as u64, "{name}: pos={pos}");
                 assert!(!message.is_empty(), "{name}: message が空");
             }
-            (_, got) => panic!("{name} (trim={trim}): 想定外の結果 {got:?}"),
+            (_, got) => panic!("{name}: 想定外の結果 {got:?}"),
         }
     }
 
@@ -2056,8 +2025,7 @@ mod truncation_tests {
             ("対の無い End", "<r></r></r>", Expect::Malformed),
         ];
         for (name, xml, expect) in &cases {
-            check(name, xml, false, expect);
-            check(name, xml, true, expect);
+            check(name, xml, expect);
         }
     }
 
@@ -2156,11 +2124,9 @@ mod truncation_tests {
             ("最後まで読めた XML", "<r><a>x</a></r>", &["a", "r"]),
         ];
         for (name, xml, expected) in cases {
-            for trim in [false, true] {
-                let mut h = EndRecorder::default();
-                let _ = run_xml_loop_with(xml, &mut h, trim);
-                assert_eq!(h.0, expected, "{name} (trim={trim})");
-            }
+            let mut h = EndRecorder::default();
+            let _ = run_xml_loop(xml, &mut h);
+            assert_eq!(h.0, expected, "{name}");
         }
     }
 

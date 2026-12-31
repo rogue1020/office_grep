@@ -3,7 +3,7 @@ use quick_xml::events::{BytesEnd, BytesRef, BytesStart};
 use std::io::Read;
 
 use crate::opc::{Kind, Package, ROOT_RELS, kind};
-use crate::xml_util::{Truncated, XmlParseHandler, finish, run_xml_loop, run_xml_loop_with};
+use crate::xml_util::{Truncated, XmlParseHandler, finish, run_xml_loop};
 
 /// quick-xml 0.39 では `&entity;` / `&#NN;` が `Event::GeneralRef` として分離される。
 /// 本文に戻す文字列を返す。解決できない参照は黙って捨てず原文のまま返す
@@ -661,7 +661,7 @@ pub(crate) fn read_package_doc_props(
 /// 打ち切りは `Err(Truncated)` で返し、`partial` に打ち切りまでに読めた分を持つ。
 pub fn parse_rels(xml: &str) -> Result<Rels, Truncated<Rels>> {
     let mut handler = RelsHandler::default();
-    let r = run_xml_loop_with(xml, &mut handler, true);
+    let r = run_xml_loop(xml, &mut handler);
     finish(r, handler.rels)
 }
 
@@ -1166,7 +1166,7 @@ mod tests {
     }
 }
 
-/// 手書きの XML ループから `run_xml_loop_with` への移行（振る舞い保存）の特性テスト。
+/// 手書きの XML ループから `run_xml_loop` への移行（振る舞い保存）の特性テスト。
 /// 移行前の実装で緑にしてから、移行後も同じ出力であることを確かめる。
 /// C2 で足した、実体参照とトリムの新しい振る舞いのテストも含む。
 #[cfg(test)]

@@ -151,11 +151,8 @@ fn sanitize_csv(s: &str) -> String {
     }
 }
 
-/// 検索結果を CSV に保存する（UTF-8 BOM 付き、8列純粋CSV）
-fn write_results_csv<'a>(
-    path: &Path,
-    results: impl IntoIterator<Item = &'a MatchResult>,
-) -> std::io::Result<()> {
+/// UTF-8 BOM で始まる CSV を作り、見出し行を書く
+fn create_csv(path: &Path, header: &[&str]) -> std::io::Result<csv::Writer<std::fs::File>> {
     use std::io::Write;
     let mut file = std::fs::File::create(path)?;
     file.write_all(b"\xEF\xBB\xBF")?;
@@ -163,18 +160,28 @@ fn write_results_csv<'a>(
     let mut wtr = csv::WriterBuilder::new()
         .has_headers(false)
         .from_writer(file);
+    wtr.write_record(header)?;
+    Ok(wtr)
+}
 
-    wtr.write_record([
-        "ファイルパス",
-        "ファイル名",
-        "シート/セクション",
-        "場所",
-        "種別",
-        "ヒットした語",
-        "該当箇所",
-        "完全な値",
-    ])
-    .map_err(|e| std::io::Error::other(e.to_string()))?;
+/// 検索結果を CSV に保存する（UTF-8 BOM 付き、8列純粋CSV）
+fn write_results_csv<'a>(
+    path: &Path,
+    results: impl IntoIterator<Item = &'a MatchResult>,
+) -> std::io::Result<()> {
+    let mut wtr = create_csv(
+        path,
+        &[
+            "ファイルパス",
+            "ファイル名",
+            "シート/セクション",
+            "場所",
+            "種別",
+            "ヒットした語",
+            "該当箇所",
+            "完全な値",
+        ],
+    )?;
 
     for r in results {
         wtr.write_record([
@@ -186,13 +193,10 @@ fn write_results_csv<'a>(
             &sanitize_csv(&r.matched_terms_label()),
             &sanitize_csv(&r.highlighted),
             &sanitize_csv(&r.full_value),
-        ])
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
+        ])?;
     }
 
     wtr.flush()
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
-    Ok(())
 }
 
 /// スキップ一覧を CSV に保存する（UTF-8 BOM 付き、2列純粋CSV）
@@ -204,16 +208,7 @@ fn write_skipped_csv(
     skipped: &[(String, String)],
     search_folder: &Path,
 ) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut file = std::fs::File::create(path)?;
-    file.write_all(b"\xEF\xBB\xBF")?;
-
-    let mut wtr = csv::WriterBuilder::new()
-        .has_headers(false)
-        .from_writer(file);
-
-    wtr.write_record(["ファイルパス", "理由"])
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let mut wtr = create_csv(path, &["ファイルパス", "理由"])?;
 
     for (path_str, reason) in skipped {
         let full = if Path::new(path_str).is_absolute() {
@@ -221,13 +216,10 @@ fn write_skipped_csv(
         } else {
             search_folder.join(path_str).to_string_lossy().into_owned()
         };
-        wtr.write_record([sanitize_csv(&full), sanitize_csv(reason)])
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        wtr.write_record([sanitize_csv(&full), sanitize_csv(reason)])?;
     }
 
     wtr.flush()
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
-    Ok(())
 }
 
 /// 保存画面で選んだパスから決まる、書き出し先の 3 ファイル。
@@ -262,13 +254,21 @@ pub fn save_targets(selected: &Path) -> SaveTargets {
     }
 }
 
-/// 上書き・削除の前にアプリで確認するファイル（既にあるものだけ）。
-/// 選んだパスそのものの上書きは OS の保存画面が確認するので含めない。
-pub fn existing_conflicts(selected: &Path, targets: &SaveTargets) -> Vec<PathBuf> {
+/// 利用者が選んでいない書き出し先（`.csv` を足した CSV、スキップ一覧、条件 JSON の順）
+fn unselected_targets<'a>(
+    selected: &Path,
+    targets: &'a SaveTargets,
+) -> impl Iterator<Item = &'a PathBuf> {
     let appended_csv = (targets.results_csv != selected).then_some(&targets.results_csv);
     appended_csv
         .into_iter()
         .chain([&targets.skipped_csv, &targets.criteria_json])
+}
+
+/// 上書き・削除の前にアプリで確認するファイル（既にあるものだけ）。
+/// 選んだパスそのものの上書きは OS の保存画面が確認するので含めない。
+pub fn existing_conflicts(selected: &Path, targets: &SaveTargets) -> Vec<PathBuf> {
+    unselected_targets(selected, targets)
         // 有無を確かめられないときは、あるものとして確認する
         .filter(|p| p.try_exists().unwrap_or(true))
         .cloned()
@@ -277,12 +277,7 @@ pub fn existing_conflicts(selected: &Path, targets: &SaveTargets) -> Vec<PathBuf
 
 /// 利用者が選んでいない書き出し先が、リンクか、リンクかどうかを確認できないなら失敗にする（確認ダイアログより前に呼ぶ）。
 pub fn reject_link_targets(selected: &Path, targets: &SaveTargets) -> std::io::Result<()> {
-    let appended_csv = (targets.results_csv != selected).then_some(&targets.results_csv);
-    reject_links(
-        appended_csv
-            .into_iter()
-            .chain([&targets.skipped_csv, &targets.criteria_json]),
-    )
+    reject_links(unselected_targets(selected, targets))
 }
 
 /// `paths` のどれかがリンクか、調べられなければ失敗にする。行き先がないリンクは `try_exists` が `false` になり、

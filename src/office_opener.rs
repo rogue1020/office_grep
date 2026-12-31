@@ -3,16 +3,25 @@ use std::process::Command;
 
 use crate::shell_open::open_path;
 
+/// ファイルを開く Office のアプリ
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OfficeApp {
+    Excel,
+    PowerPoint,
+}
+
+/// 拡張子から、ファイルを開く Office のアプリを返す。どちらでもなければ `None`
+pub(crate) fn office_app(path: &Path) -> Option<OfficeApp> {
+    match crate::parser_registry::ext_key(path).as_str() {
+        "xlsx" | "xlsm" | "xls" => Some(OfficeApp::Excel),
+        "pptx" | "ppsx" | "pptm" => Some(OfficeApp::PowerPoint),
+        _ => None,
+    }
+}
+
 /// 指定パスが Excel または PowerPoint ファイルかどうかを判定する
 pub fn is_office_file(path: &Path) -> bool {
-    matches!(
-        path.extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_lowercase()
-            .as_str(),
-        "xlsx" | "xlsm" | "xls" | "pptx" | "ppsx" | "pptm"
-    )
+    office_app(path).is_some()
 }
 
 /// Office 実行ファイルのパスをキャッシュし、ファイルを適切に開くヘルパー
@@ -35,17 +44,12 @@ impl OfficeOpener {
     /// read_only=true: 読み取り専用、false: 編集可能
     /// `Err` は利用者に見せる理由。戻らないことがあるので、UI スレッドからは呼ばない。
     pub fn open(&self, path: &Path, read_only: bool) -> Result<(), String> {
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-        match ext.as_str() {
-            "xlsx" | "xlsm" | "xls" => self.open_with_args(path, &self.excel_path, true, read_only),
-            "pptx" | "ppsx" | "pptm" => {
+        match office_app(path) {
+            Some(OfficeApp::Excel) => self.open_with_args(path, &self.excel_path, true, read_only),
+            Some(OfficeApp::PowerPoint) => {
                 self.open_with_args(path, &self.powerpnt_path, false, read_only)
             }
-            _ => open_path(path),
+            None => open_path(path),
         }
     }
 
@@ -185,6 +189,22 @@ mod tests {
             .open(&dir.path().join("book.xlsx"), true)
             .unwrap_err();
         assert!(message.contains("book.xlsx"), "{message}");
+    }
+
+    #[test]
+    fn excel_files_are_opened_with_excel() {
+        let dir = tempfile::tempdir().unwrap();
+        let opener = OfficeOpener {
+            excel_path: Some(dir.path().join("missing-excel.exe")),
+            powerpnt_path: None,
+        };
+        let message = opener
+            .open(&dir.path().join("book.xlsx"), true)
+            .unwrap_err();
+        assert!(
+            message.contains("Office を起動できませんでした"),
+            "{message}"
+        );
     }
 
     #[test]

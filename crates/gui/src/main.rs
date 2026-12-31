@@ -30,7 +30,6 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             started = true;
-            egui_extras::install_image_loaders(&cc.egui_ctx);
             Ok(Box::new(OfficeGrepApp::new(cc)))
         }),
     );

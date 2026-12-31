@@ -8,7 +8,7 @@ use super::xls::col_num_to_letter;
 use crate::xml_ns::FilteringReader;
 use crate::xml_util::{
     Partial, RunFilter, Tee, TextBuffer, Truncated, WmlRunState, XmlParseHandler, XmlTruncated,
-    extract_dml_paragraphs, finish, map_partial, run_xml_loop, run_xml_loop_with, wml_is_on,
+    extract_dml_paragraphs, finish, map_partial, run_xml_loop, wml_is_on,
 };
 use crate::zip_util::{shorten_middle, shorten_name};
 
@@ -245,7 +245,7 @@ impl XmlParseHandler for DateXfHandler {
 /// `numFmt` で書式文字列が明示された番号は、組み込みの意味より明示を優先する。
 pub(crate) fn parse_date_xf_indices(xml: &str) -> Result<HashSet<u32>, Truncated<HashSet<u32>>> {
     let mut handler = DateXfHandler::default();
-    let r = run_xml_loop_with(xml, &mut handler, true);
+    let r = run_xml_loop(xml, &mut handler);
     let DateXfHandler {
         explicit,
         xf_formats,
@@ -481,7 +481,7 @@ pub(crate) fn parse_workbook_sheets(
 ) -> Result<Vec<(String, String, String)>, Truncated<Vec<(String, String, String)>>> {
     // returns vec of (sheet_name, r:id, state)
     let mut handler = WorkbookSheetsHandler { sheets: Vec::new() };
-    let r = run_xml_loop_with(xml, &mut handler, true);
+    let r = run_xml_loop(xml, &mut handler);
     finish(r, handler.sheets)
 }
 
@@ -1344,7 +1344,7 @@ pub(crate) fn extract_drawing_texts(
 /// セルの `s` 属性値をこの集合と照合することでセルスタイル strikethrough を判定できる
 pub(crate) fn parse_strike_xf_indices(xml: &str) -> Result<HashSet<u32>, Truncated<HashSet<u32>>> {
     let mut handler = StrikeXfHandler::default();
-    let r = run_xml_loop_with(xml, &mut handler, true);
+    let r = run_xml_loop(xml, &mut handler);
     finish(r, handler.strike_xfs)
 }
 
@@ -2963,7 +2963,7 @@ mod tests {
     }
 }
 
-/// 手書きの XML ループから `run_xml_loop_with` への移行（振る舞い保存）の特性テスト。
+/// 手書きの XML ループから `run_xml_loop` への移行（振る舞い保存）の特性テスト。
 /// 移行前の実装で緑にしてから、移行後も同じ出力であることを確かめる。
 #[cfg(test)]
 mod xml_loop_migration_characterization {

@@ -1,8 +1,7 @@
-use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// 検索条件
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default)]
 pub struct SearchCriteria {
     // ── 共通: 基本検索条件 ────────────────────────────────────
     pub folder_path: PathBuf,
@@ -35,11 +34,8 @@ pub struct SearchCriteria {
 
     // ── 共通: 更新日時フィルタ ────────────────────────────────
     /// 更新日時フィルタ（下限・包含）。この日付以降に更新されたファイルのみ対象。
-    /// `#[serde(skip)]` → JSON 保存なし（FormState の文字列フィールドで管理）
-    #[serde(skip, default)]
     pub modified_after: Option<chrono::NaiveDate>,
     /// 更新日時フィルタ（上限・包含）。この日付以前に更新されたファイルのみ対象。
-    #[serde(skip, default)]
     pub modified_before: Option<chrono::NaiveDate>,
 
     // ── Office 共通: テキスト処理 ─────────────────────────────
@@ -67,7 +63,6 @@ pub struct SearchCriteria {
 
     // ── 共通: ドリルダウン ────────────────────────────────────
     /// ドリルダウン: このファイルリストのみを検索対象にする（空=制限なし）
-    #[serde(skip, default)]
     pub restrict_to_files: Vec<PathBuf>,
 }
 

@@ -113,11 +113,7 @@ mod imp {
     fn checked_path(path: &Path) -> Result<PathBuf, String> {
         // Windows は名前の末尾の `.` と空白を無視して別の名前に読み替える。
         // `absolute` が末尾の `.` を落とすので、その前に調べる。
-        let renamed = path.components().any(|c| {
-            matches!(c, Component::Normal(name)
-                if matches!(name.as_encoded_bytes().last(), Some(b'.' | b' ')))
-        });
-        if renamed {
+        if crate::folder_check::has_dot_or_space_suffix(path) {
             return Err(format!(
                 "末尾が「.」か空白の名前は開けません: {}",
                 path.display()

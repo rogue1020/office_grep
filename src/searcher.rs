@@ -318,6 +318,32 @@ fn walk_folder<E>(
     }
 }
 
+/// `;` 区切りのグロブを解釈する。大文字小文字を区別しないように、小文字にして組み立てる。
+///
+/// 無効なパターンは黙って捨てず、`label` を付けてまとめて通知し、有効なものだけを返す。
+fn parse_globs(raw: &str, label: &str, sender: &mpsc::Sender<SearchMsg>) -> Vec<glob::Pattern> {
+    let mut invalid: Vec<&str> = Vec::new();
+    let patterns = raw
+        .split(';')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .filter_map(|p| match glob::Pattern::new(&p.to_lowercase()) {
+            Ok(pat) => Some(pat),
+            Err(_) => {
+                invalid.push(p);
+                None
+            }
+        })
+        .collect();
+    if !invalid.is_empty() {
+        let _ = sender.send(SearchMsg::Error(format!(
+            "{label}に無効なパターンがあります: {}",
+            invalid.join(", ")
+        )));
+    }
+    patterns
+}
+
 /// 検索対象のファイル一覧を作る。
 ///
 /// ドリルダウン指定があればそのリストを、なければ [`walk_folder`] でフォルダを走査する。
@@ -364,27 +390,8 @@ fn enumerate_target_files(
     } else {
         // 通常検索: フォルダを走査
         // フォルダ除外パターンをビルド（exclude_filter と同じグロブ構文・大文字小文字同一視）
-        // 無効なパターンは黙って捨てず通知し、有効なパターンで続ける（`exclude_filter` と同じ）
-        let mut invalid_excl_folders: Vec<String> = Vec::new();
-        let excl_folder_pats: Vec<glob::Pattern> = criteria
-            .exclude_folder_pattern
-            .split(';')
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .filter_map(|p| match glob::Pattern::new(&p.to_lowercase()) {
-                Ok(pat) => Some(pat),
-                Err(_) => {
-                    invalid_excl_folders.push(p.to_string());
-                    None
-                }
-            })
-            .collect();
-        if !invalid_excl_folders.is_empty() {
-            let _ = sender.send(SearchMsg::Error(format!(
-                "フォルダ除外に無効なパターンがあります: {}",
-                invalid_excl_folders.join(", ")
-            )));
-        }
+        let excl_folder_pats =
+            parse_globs(&criteria.exclude_folder_pattern, "フォルダ除外", sender);
 
         let mut found: Vec<PathBuf> = Vec::new();
         walk_folder(
@@ -497,27 +504,7 @@ fn enumerate_target_files(
         }
     };
     // 除外フィルタ: セミコロン区切りで複数パターン対応
-    let invalid_excl: Vec<String> = criteria
-        .exclude_filter
-        .split(';')
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .filter(|p| glob::Pattern::new(&p.to_lowercase()).is_err())
-        .map(|s| s.to_string())
-        .collect();
-    if !invalid_excl.is_empty() {
-        let _ = sender.send(SearchMsg::Error(format!(
-            "除外フィルタに無効なパターンがあります: {}",
-            invalid_excl.join(", ")
-        )));
-    }
-    let exclude_pats: Vec<glob::Pattern> = criteria
-        .exclude_filter
-        .split(';')
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .filter_map(|p| glob::Pattern::new(&p.to_lowercase()).ok())
-        .collect();
+    let exclude_pats = parse_globs(&criteria.exclude_filter, "除外フィルタ", sender);
     if include_pat.is_some() || !exclude_pats.is_empty() {
         files.retain(|path| {
             let name = path

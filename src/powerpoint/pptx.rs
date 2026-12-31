@@ -325,8 +325,7 @@ fn slide_number(entry_name: &str) -> usize {
 /// `Eof` は、要素を 1 つも読まずに深さ 0 で終わる形（空・宣言だけ）にしかならず `Ok(false)`。
 fn is_slide_hidden(xml: &str) -> Result<bool, Truncated<bool>> {
     use quick_xml::events::Event;
-    let mut reader = quick_xml::Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
+    let reader = quick_xml::Reader::from_str(xml);
     let mut reader = crate::xml_ns::FilteringReader::new(reader);
     loop {
         match reader.read_event() {

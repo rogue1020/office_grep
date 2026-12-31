@@ -27,7 +27,6 @@ office_grep = { path = "../.." }
 
 egui        = { workspace = true }
 eframe      = { workspace = true }
-egui_extras = { workspace = true }
 egui-notify = { workspace = true }
 egui_inbox  = { workspace = true }
 egui_table  = { workspace = true }

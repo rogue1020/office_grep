@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use rayon::prelude::*;
 
 use crate::criteria::SearchCriteria;
+use crate::office_opener::{OfficeApp, office_app};
 use crate::result::{ItemType, MatchResult};
 use crate::session::FormState;
 
@@ -532,12 +533,7 @@ pub fn location_copy_text(r: &MatchResult) -> String {
 
 /// Excel のセル行か（`シート!セル` 形式で表せる行）。`location_copy_text` と `location_label` で共有する。
 fn is_excel_cell_row(r: &MatchResult) -> bool {
-    let ext = std::path::Path::new(&r.file_path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-    matches!(ext.as_str(), "xlsx" | "xlsm" | "xls")
+    office_app(std::path::Path::new(&r.file_path)) == Some(OfficeApp::Excel)
         && !r.sheet_or_section.is_empty()
         && is_cell_bound(&r.item_type)
         && is_cell_or_range(&r.location)

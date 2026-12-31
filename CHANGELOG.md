@@ -2,6 +2,26 @@
 
 ---
 
+## 2026-12-31 動作を変えずにコードを整理し、egui_extras への依存を外した
+
+**背景:** 同じ処理の重複と、使われていない引数・derive・依存が残っていた。検索結果、通知の文言と出る時点、保存するファイルの内容は変えていない。
+
+**変更:**
+
+- docx の段落と表のセルを結果に加えるループ（本文、ヘッダー/フッター、脚注などの 3 か所）を `word/docx.rs::add_story` にまとめた。
+- `run_xml_loop_with` の `trim_text` 引数と `make_xml_reader` を削除した。`true` を渡していたハンドラーは文字のイベントを使わない。`pptx.rs::is_slide_hidden` の `trim_text(true)` も同じ理由で削除した。
+- 結果 CSV とスキップ一覧の作成の準備を `result.rs::create_csv` に、利用者が選んでいない書き出し先の一覧を `unselected_targets` にまとめた。
+- `;` 区切りのグロブの解釈（フォルダ除外、除外フィルタ）を `searcher.rs::parse_globs` にまとめた。
+- 使われていなかった `egui_extras`（画像ローダーの登録だけに使っていた）を依存から外した。`Cargo.lock` からは `egui_extras`・`enum-map`・`enum-map-derive`・`mime`・`mime_guess2`・`unicase` と、`phf` 系 0.11・`rand` 0.8・`rand_core` 0.6 が消えた。
+- `SearchCriteria` の使われていない `Serialize`・`Deserialize` を外した。保存は `session.rs` の `FormState` が担う。
+- 拡張子から Excel か PowerPoint かを決める処理を `office_opener.rs::office_app` に、末尾が「.」か空白の名前の判定を `folder_check::has_dot_or_space_suffix` にまとめた。
+
+**テスト:** `office_opener.rs` に、Excel のファイルを Excel で開くことを確かめるテストを 1 件足した。`make_xml_reader` のテストは、`run_xml_loop` が前後の空白を残すことを確かめるテストに置き換えた。
+
+**未確認:** 実機での確認（GUI の起動）。
+
+---
+
 ## 2026-12-31 odt・ods・odp の改行で語がつながる不具合を直した
 
 **背景:** ODF の段落内の改行（`text:line-break`）を読んでいなかったので、「上段（改行）下段」が「上段下段」でヒットしていた。本文・セル・図形・ノート・コメント・odp のマスターのどれでも起きた。空白（`text:s`）とタブ（`text:tab`）は読んでいた。

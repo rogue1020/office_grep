@@ -137,16 +137,16 @@ main.rs
        │         ├─ zip_util.rs [PartFailures, read_zip_entry_result(), zip_names(), read_doc_props(), parse_rels(), make_rels_path(), normalize_zip_path()]
        │         ├─ opc.rs [Package, kind]（rels の種類からパートを探す。DP-PARSER-18）← xlsx.rs・docx.rs・pptx.rs・zip_util.rs が使う
        │         ├─ xml_ns.rs [FilteringReader]                 ← xml_util.rs・xlsx_xml.rs・pptx.rs が XML を読むのに使う（DP-XML-14）
-       │         ├─ xml_util.rs [wml_is_on, dml_is_strike, RunFilter, WmlRunState, DmlRunState, make_xml_reader, TextBuffer, XmlParseHandler, Truncated, XmlTruncated, run_xml_loop, run_xml_loop_with, collect_tag_texts, extract_dml_paragraphs, extract_chart_texts, extract_diagram_texts]
+       │         ├─ xml_util.rs [wml_is_on, dml_is_strike, RunFilter, WmlRunState, DmlRunState, TextBuffer, XmlParseHandler, Truncated, XmlTruncated, run_xml_loop, collect_tag_texts, extract_dml_paragraphs, extract_chart_texts, extract_diagram_texts]
        │         ├─ parser_registry.rs [FileSearcher trait, all_parsers(), dispatch_with_warnings(), dispatch()]
        │         ├─ excel/ [xlsx.rs → xlsx_xml.rs, xls.rs, date_text.rs（xlsx.rs・xls.rs 共通。DP-PARSER-14）]
        │         ├─ word/ [docx.rs, doc.rs(stub)]
        │         ├─ powerpoint/ [pptx.rs, ppt.rs(stub)]
        │         ├─ pdf.rs
        │         └─ text.rs
-       ├─ office_opener.rs [OfficeOpener → shell_open.rs]
+       ├─ office_opener.rs [OfficeOpener → shell_open.rs, office_app()（拡張子の取り出しは parser_registry.rs の ext_key()）← app_logic.rs も使う]
        ├─ shell_open.rs [open_path]
-       ├─ folder_check.rs [leads_to_network()（検索フォルダのリンクの行き先）]
+       ├─ folder_check.rs [leads_to_network()（検索フォルダのリンクの行き先）, has_dot_or_space_suffix()（末尾が「.」か空白の名前）← shell_open.rs も使う]
        └─ session.rs [FormState, save/load]
 ```
 
@@ -167,7 +167,7 @@ main.rs
 
 | クレート | 用途 |
 |---------|------|
-| egui / eframe / egui_extras | 即時モードGUIフレームワーク・ウィンドウランナー（`default-features=false`。有効化は `accesskit`・`clipboard`・`default_fonts`・`glow`・`persistence` と egui の `monochrome_emoji_fonts`。→ DP-UI-9・DP-UI-17）・画像ローダー登録 |
+| egui / eframe | 即時モードGUIフレームワーク・ウィンドウランナー（`default-features=false`。有効化は `accesskit`・`clipboard`・`default_fonts`・`glow`・`persistence` と egui の `monochrome_emoji_fonts`。→ DP-UI-9・DP-UI-17） |
 | egui_inbox | UI スレッドへの非同期通知チャネル（CSV 保存結果の安全な受渡）。実体は mpsc + repaint 要求のラッパーで自前実装コストは低いが、置き換え動機は egui マイナー版結合の解消のみで緊急性なし（2026-07-23 検討・現状維持） |
 | egui-notify | トースト通知ウィジェット（検索完了・保存成功・保存エラー・コピー）。自前実装はアニメーション/スタッキング実装コストが高く、外部クレートに委ねる方が合理的（2026-07-23 検討・現状維持） |
 | egui_table | 仮想スクロールテーブル（rerun-io 製。結果テーブル・全件連続表示）。仮想スクロールの自作は高コストで代替クレートも実質デファクトのため代替なし（2026-07-23 検討・現状維持） |
@@ -199,7 +199,7 @@ main.rs
 | `tempfile` | 3 | `office_grep` | 動的生成した一時ファイル・一時ディレクトリのテスト用（`docs/TESTING.md`「tempfile クレート」） |
 | `proptest` | 1 | `office_grep` | 性質テスト（`matcher::property_tests`）。`default-features = false, features = ["std"]` で、既定の `fork` / `timeout`（`rusty-fork`）は引き込まない。失敗した入力は `proptest-regressions/` に保存されるので git 管理に含める |
 
-上表（実行時依存）のうち GUI 層に属するのは egui / eframe / egui_extras / egui-notify /
+上表（実行時依存）のうち GUI 層に属するのは egui / eframe / egui-notify /
 egui_inbox / egui_table / rfd で、それ以外はすべてパーサー層。`windows-sys` と `chrono` は
 両方から参照される。バージョンはルート `Cargo.toml` の `[workspace.dependencies]` に集約。
 
@@ -294,7 +294,7 @@ egui に非依存の検索ライフサイクル管理層。単体テスト可能
 ### `SearchCriteria`（criteria.rs）
 
 検索実行時にバックグラウンドスレッドへクローンして渡す全条件。
-`restrict_to_files` のみ `#[serde(skip)]` — ドリルダウン専用、JSON 保存対象外。
+ドリルダウンの対象（`restrict_to_files`）は保存しない。JSON の保存は `session.rs` の `FormState` が担い、`FormState` にフィールドが無いため。
 
 **データ契約**: `search_pattern` / `exclude_pattern` / `file_not_contains` は常に**生の入力値**（エスケープなし）を格納する。エスケープ・正規化は `matcher::build_pattern`（`use_regex=false` 時に normalize → `regex::escape` → compile）が内部で担う。`app.rs` でエスケープしてから格納してはならない。
 
@@ -1070,9 +1070,9 @@ build_highlight_job()
 
 ### セッション・検索条件の永続化
 
-#### DP-SESSION-1: **`restrict_to_files` は `#[serde(skip)]`**
+#### DP-SESSION-1: **ドリルダウンの対象（`restrict_to_files`）は保存しない**
 
-ドリルダウンはセッション保存の対象外。フォルダパス変更時に自動クリアする。
+ドリルダウンはセッション保存の対象外。保存する `FormState`（`session.rs`）に `restrict_to_files` のフィールドが無い。フォルダパス変更時に自動クリアする。
 
 #### DP-SESSION-2: **`background_mode` は廃止した**（欠番ではなく廃止の記録。ID は再利用しない）
 
@@ -1393,7 +1393,7 @@ ods は `<text:p>` の表示文字列を読むため、この項目の対象外�
 **結論**: XML 処理の共通部品は `xml_util.rs` に集約する。**OOXML 共通のものを `excel/xlsx_xml.rs` に置かない**。
 **壊れ方**: OOXML 共通のヘルパーを `excel/xlsx_xml.rs` に置くと、`word/ → excel/` と `powerpoint/ → excel/` という依存グラフに無い辺が実装側にだけ生まれる（実際に発生していた）。
 
-ST_OnOff 属性判定（`wml_is_on()` — `<w:strike>` / `<w:vanish>` 共通の ON/OFF 判定）/ DrawingML 取り消し線判定（`dml_is_strike()`）/ run-level テキスト収集（`WmlRunState` / `DmlRunState`）/ XML 初期化共通化（`make_xml_reader()`: `trim_text=false` を設定）/ テキストバッファ抽象化（`TextBuffer`: push/take/clear）/ 属性値デコード（`attr_str(value: &str)`。参照の解決規則は DP-XML-10）/ イベントループ共通化（`XmlParseHandler` trait + `run_xml_loop()` / `run_xml_loop_with()`（`trim_text` を指定する版）。既定実装の扱いは DP-XML-6、打ち切りの検知と戻り値は DP-XML-9、名前空間による選り分けは DP-XML-14 参照）/ 属性値収集（`collect_attr_values(xml, tag_names: &[&str], attr_name: &str)`: 指定したローカルタグ名のいずれかを持つ要素から属性値を集める汎用ヘルパー。xlsx テーブル名・スライサー名、pptx セクション名の実装で共用）/ 図形メタデータの収集（`collect_shape_attr_values(xml, tag_names, attr_name, exclude_hidden)`: 図形の名前・代替テキスト（`cNvPr` / `docPr`）専用。`mc:Fallback` の中を読まず、`exclude_hidden` のとき `hidden` の図形を除く。DP-XML-11）/ タグテキスト収集（`collect_tag_texts(xml, local_name)`）/ DrawingML の段落の抽出（`extract_dml_paragraphs()`。DP-XML-16）/ グラフテキスト抽出（`extract_chart_texts()`: DrawingML の段落 + 数値以外の `c:v`）/ SmartArt テキスト抽出（`extract_diagram_texts()`）を定義。後者4つは OOXML 共通で、xlsx / docx / pptx が使う（**Excel 固有ではないので `excel/xlsx_xml.rs` には置かない**。以前ここにあったため `word/ → excel/` と `powerpoint/ → excel/` という、上の依存グラフに無い辺が実装側にだけ存在していた）。PowerPoint 専用の `extract_pptx_comment_texts()` は `powerpoint/pptx.rs` が持つ。全フォーマット（docx/pptx/xlsx/odf）が `run_xml_loop` 経由でイベントループを共通化。ODF 固有のスタイル収集は `odf/styles.rs` が担当する（DP-XML-15）。`trim_text(true)` に依存するパース（rels・`parse_workbook_sheets` / `parse_strike_xf_indices` / `parse_date_xf_indices`）は `run_xml_loop_with(xml, handler, true)` を使う。docProps の 2 ハンドラー（`LabeledPropsHandler`・`CustomPropsHandler`）は実体参照を扱うため `run_xml_loop` で読み、トリムをハンドラー側で行う（DP-XML-8）。例外: `parse_date1904`（xlsx_xml.rs）は最初の `workbookPr` で、`is_slide_hidden`（pptx.rs）は最初に現れる要素で、それぞれ判定して打ち切るため、直接ループを維持。
+ST_OnOff 属性判定（`wml_is_on()` — `<w:strike>` / `<w:vanish>` 共通の ON/OFF 判定）/ DrawingML 取り消し線判定（`dml_is_strike()`）/ run-level テキスト収集（`WmlRunState` / `DmlRunState`）/ テキストバッファ抽象化（`TextBuffer`: push/take/clear）/ 属性値デコード（`attr_str(value: &str)`。参照の解決規則は DP-XML-10）/ イベントループ共通化（`XmlParseHandler` trait + `run_xml_loop()`。テキストの空白は落とさない。既定実装の扱いは DP-XML-6、打ち切りの検知と戻り値は DP-XML-9、名前空間による選り分けは DP-XML-14 参照）/ 属性値収集（`collect_attr_values(xml, tag_names: &[&str], attr_name: &str)`: 指定したローカルタグ名のいずれかを持つ要素から属性値を集める汎用ヘルパー。xlsx テーブル名・スライサー名、pptx セクション名の実装で共用）/ 図形メタデータの収集（`collect_shape_attr_values(xml, tag_names, attr_name, exclude_hidden)`: 図形の名前・代替テキスト（`cNvPr` / `docPr`）専用。`mc:Fallback` の中を読まず、`exclude_hidden` のとき `hidden` の図形を除く。DP-XML-11）/ タグテキスト収集（`collect_tag_texts(xml, local_name)`）/ DrawingML の段落の抽出（`extract_dml_paragraphs()`。DP-XML-16）/ グラフテキスト抽出（`extract_chart_texts()`: DrawingML の段落 + 数値以外の `c:v`）/ SmartArt テキスト抽出（`extract_diagram_texts()`）を定義。後者4つは OOXML 共通で、xlsx / docx / pptx が使う（**Excel 固有ではないので `excel/xlsx_xml.rs` には置かない**。以前ここにあったため `word/ → excel/` と `powerpoint/ → excel/` という、上の依存グラフに無い辺が実装側にだけ存在していた）。PowerPoint 専用の `extract_pptx_comment_texts()` は `powerpoint/pptx.rs` が持つ。全フォーマット（docx/pptx/xlsx/odf）が `run_xml_loop` 経由でイベントループを共通化。ODF 固有のスタイル収集は `odf/styles.rs` が担当する（DP-XML-15）。docProps の 2 ハンドラー（`LabeledPropsHandler`・`CustomPropsHandler`）は実体参照を扱うため `run_xml_loop` で読み、トリムをハンドラー側で行う（DP-XML-8）。例外: `parse_date1904`（xlsx_xml.rs）は最初の `workbookPr` で、`is_slide_hidden`（pptx.rs）は最初に現れる要素で、それぞれ判定して打ち切るため、直接ループを維持。
 
 #### DP-XML-2: **`RunFilter`（xml_util.rs）は run 単位のテキスト除外条件を集約する構造体**
 
@@ -1423,7 +1423,7 @@ ODF 3パーサー共通の「trim → `HitList::highlight` → `HitList::push`�
 
 #### DP-XML-8: **docProps のハンドラーは、要素境界ごとのまとまりで両端をトリムする**
 
-**結論**: docProps（`core.xml`・`app.xml`・`custom.xml`）を読む `XmlParseHandler`（`zip_util.rs` の `LabeledPropsHandler`・`CustomPropsHandler`）は、`run_xml_loop`（`trim_text(false)`）で読み、直前の要素境界からのテキスト（`on_text` と実体参照の連なり）を `run` に溜める。`on_start` / `on_end` / `on_empty` のたびに、`run` の両端から ASCII の空白 4 文字（半角スペース・タブ・CR・LF）だけを落として `buf` に取り込む。これはリーダーの `trim_text(true)` が落とす範囲と同じで、全角空白（U+3000）や NBSP は境界では残る。最終値は `on_end` で、Unicode の空白も含めて端をトリムする。
+**結論**: docProps（`core.xml`・`app.xml`・`custom.xml`）を読む `XmlParseHandler`（`zip_util.rs` の `LabeledPropsHandler`・`CustomPropsHandler`）は、`run_xml_loop`（テキストの空白を落とさない）で読み、直前の要素境界からのテキスト（`on_text` と実体参照の連なり）を `run` に溜める。`on_start` / `on_end` / `on_empty` のたびに、`run` の両端から ASCII の空白 4 文字（半角スペース・タブ・CR・LF）だけを落として `buf` に取り込む。これはリーダーの `trim_text(true)` が落とす範囲と同じで、全角空白（U+3000）や NBSP は境界では残る。最終値は `on_end` で、Unicode の空白も含めて端をトリムする。
 
 **壊れ方**: `trim_text(true)` は、リーダーが `Text` ノードごとにトリムする。実体参照は `Event::GeneralRef` として `Text` を割る（`A &amp; B` は `A ` / `&amp;` / ` B` の 3 イベント）ので、リーダーのトリムのまま参照を拾うと `A&B` になり、空白が消える。まとまりごとにハンドラー側でトリムすると、参照・コメント・処理命令・CDATA を含まない入力の出力は従来と同じで、参照を含むまとまりは中の空白が保たれる。DP-XML-6 と組み合わせて使う（参照を `on_text` に流したうえで、トリムを境界に移す）。属性しか読まないハンドラーは、トリムの影響を受けない。
 
@@ -1431,7 +1431,7 @@ ODF 3パーサー共通の「trim → `HitList::highlight` → `HitList::push`�
 
 #### DP-XML-9: **XML の打ち切りは `Result<T, Truncated<T>>` で運び、パートの重要度で `absorb` と `require` を使い分ける**
 
-**結論**: `run_xml_loop()` / `run_xml_loop_with()` は `Result<(), XmlTruncated>` を返す。打ち切りは、quick-xml が `Err` を返した（`Malformed`）か、`Eof` の時点で要素の深さが 0 でない（`UnexpectedEof`）か、要素の深さが `MAX_XML_DEPTH` を超えた（`TooDeep`。DP-XML-13）こと。`Malformed` の文言は、`quick_xml::Error` の `Display` ではなく `source()`（内側のエラー）から作る。0.43 の `Display` は `ill-formed XML` のような種類だけの定型文で、食い違ったタグの名前が警告に出なくなるため。深さは `Start` で +1、`End` で −1、`Empty` は変えない。パース関数は `Result<T, Truncated<T>>` を返し、`Err` は打ち切りまでに読めた分（`partial`）と原因を運ぶ。受ける側は 2 つ。`PartFailures::absorb(part, r)` は部分結果を返し、理由を警告に記録する（DP-PARSER-16 の経路）。`require(part, r)` はファイル全体を `Err` にする。`require` を使うのは DP-PARSER-16「例外」と同じ重要パートで、xlsx の `sharedStrings.xml`・`styles.xml`・`workbook.xml`・`workbook.xml.rels`、ODF の `content.xml`、`skip_strikethrough` のときの `styles.xml`。docx・pptx の全パート、xlsx のシート・コメント・グラフなど、docProps、ODP のマスターは `absorb` で、部分結果の検索を続ける。
+**結論**: `run_xml_loop()` は `Result<(), XmlTruncated>` を返す。打ち切りは、quick-xml が `Err` を返した（`Malformed`）か、`Eof` の時点で要素の深さが 0 でない（`UnexpectedEof`）か、要素の深さが `MAX_XML_DEPTH` を超えた（`TooDeep`。DP-XML-13）こと。`Malformed` の文言は、`quick_xml::Error` の `Display` ではなく `source()`（内側のエラー）から作る。0.43 の `Display` は `ill-formed XML` のような種類だけの定型文で、食い違ったタグの名前が警告に出なくなるため。深さは `Start` で +1、`End` で −1、`Empty` は変えない。パース関数は `Result<T, Truncated<T>>` を返し、`Err` は打ち切りまでに読めた分（`partial`）と原因を運ぶ。受ける側は 2 つ。`PartFailures::absorb(part, r)` は部分結果を返し、理由を警告に記録する（DP-PARSER-16 の経路）。`require(part, r)` はファイル全体を `Err` にする。`require` を使うのは DP-PARSER-16「例外」と同じ重要パートで、xlsx の `sharedStrings.xml`・`styles.xml`・`workbook.xml`・`workbook.xml.rels`、ODF の `content.xml`、`skip_strikethrough` のときの `styles.xml`。docx・pptx の全パート、xlsx のシート・コメント・グラフなど、docProps、ODP のマスターは `absorb` で、部分結果の検索を続ける。
 **開いている要素**: ハンドラーの多くは、段落やセルの終了で結果を確定する。打ち切りのときは、`run_xml_loop()` が開いている要素の `on_end` を内側から順に呼ぶので、部分結果は、開いている要素を閉じた XML を読んだ結果と同じになる。途中で切れた文字列も、読めた分まで含める。その前に `on_truncated()` を呼ぶ。途中までの値を確定してはいけないハンドラーは、ここで状態を直す（xlsx のセルの `<v>12` は `123` の途中かもしれず、別の共有文字列や数値を指すので、値にしない）。新しいハンドラーに、打ち切りのための処理は要らない。
 **壊れ方**: 以前は `Eof | Err(_) => break` で打ち切りを黙って捨て、前半だけが「成功」として返った（ヒット 0 件・スキップ 0 件に見える）。quick-xml は、要素の途中で切れた入力や閉じタグの欠落を `Err` にせず `Eof` で返す（0.42.0 を実測）ので、`Err` だけを見ても検知できない。
 **トレードオフ**: 整形式かどうかを確かめる別のパースは足さず、既存のループの深さカウンタだけで検知する。整形式の入力では、処理時間が増えるのはカウンタの加減算だけ。代わりに、検知できるのは構文として壊れたものに限る。
@@ -1476,7 +1476,7 @@ ODF 3パーサー共通の「trim → `HitList::highlight` → `HitList::push`�
 - 属性: ローカル名がパーサーの読む属性（`is_read_attribute`）と重なり、かつ `xmlns:*` の宣言か、接頭辞の名前空間とローカル名の組が扱うものでないもの。扱う組は、WordprocessingML の `val`・`fldCharType`、relationships の `id`、ODF の属性（根が ODF か分からないパートに限る）。ODF の要素では、要素と同じ名前空間の属性だけを扱う。例外は `style:drawing-page-properties` の `presentation:visibility` と、`style:table-properties` の `table:display` の 2 つ（どちらも ODF 1.3 のスキーマが、要素と違う名前空間の属性を定めている）。参照の `draw:style-name` を読むので、drawing の名前空間も ODF の属性の名前空間に含める。正規のものが接頭辞を持つ属性は、接頭辞のないものも落とす（WordprocessingML の `strike`・`dstrike`・`vanish` の `val` と `fldChar` の `fldCharType`、SpreadsheetML の `sheet` の `id`、ODF の属性すべて）。落とすものがあるときだけ要素を作り直す。
 - 親子関係のおかしい要素: 開始から終了まで、中身ごと。
 
-宣言のない接頭辞の要素と属性は渡す。名前空間のない要素（既定の名前空間の宣言がないか、`xmlns=""` で取り消したもの）は、根の形式が決まるパートで、パーサーが読む名前のときだけ、扱わない名前空間の要素と同じように落とす。`run_xml_loop_with` のほか、直接ループを持つ `parse_date1904` と `is_slide_hidden` も同じ `FilteringReader` を使う。深さ（DP-XML-13）と名前空間の解決のエラーは、落とす範囲でも検出する。名前空間の解決の失敗（束縛が同時に 128 を超える、予約された接頭辞の宣言など）は、XML の構文エラーと同じ打ち切りにする（DP-XML-9）。落としたことは通知しない。
+宣言のない接頭辞の要素と属性は渡す。名前空間のない要素（既定の名前空間の宣言がないか、`xmlns=""` で取り消したもの）は、根の形式が決まるパートで、パーサーが読む名前のときだけ、扱わない名前空間の要素と同じように落とす。`run_xml_loop` のほか、直接ループを持つ `parse_date1904` と `is_slide_hidden` も同じ `FilteringReader` を使う。深さ（DP-XML-13）と名前空間の解決のエラーは、落とす範囲でも検出する。名前空間の解決の失敗（束縛が同時に 128 を超える、予約された接頭辞の宣言など）は、XML の構文エラーと同じ打ち切りにする（DP-XML-9）。落としたことは通知しない。
 **形式の決め方**: 名前空間の一覧は Word（WordprocessingML、wps、wpg、wordprocessingDrawing）、Excel（SpreadsheetML、x14、xm、threadedcomments）、PowerPoint（PresentationML、p14）、ODF、パッケージ（rels、content types、docProps、秘密度ラベル）、共通（その他）に分ける。パートの根の要素の名前空間で形式を決め、共通以外の名前空間は、根の形式と一致するときだけ扱う（属性も同じ）。根が共通の名前空間（図形・グラフなど）なら、どの形式の名前空間も扱わない。根が一覧にない名前空間のときは全部を扱う。
 **名前の規則**（表は `xml_ns.rs::vocabulary_of` が正）: パーサーが読む要素の名前（`is_read_element`）は、その名前空間が定義しているときだけ扱う。読まない名前の要素は、名前空間が扱うものなら今までどおり渡す。WordprocessingML と SpreadsheetML は `Fallback` のほかをすべて許し、パッケージの名前空間はすべて許す。根の形式による制限が 2 つある。
 - 根が Excel・パッケージ・ODF のパートでは、共通の名前空間のうち、読む名前を扱うのは `mc` だけ。ハンドラーが `a:t` や `a:p` を自分の形式の文字や段落として読むのを防ぐ。

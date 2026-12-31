@@ -634,6 +634,28 @@ fn parse_story(xml: &str, filter: RunFilter) -> StoryParts {
     }
 }
 
+/// 段落は `段落{番号}`、表のセルは `表{表}[行{行}列{列}]` の場所にして、`add` に渡す
+fn add_story(
+    add: &mut impl FnMut(&str, &str, ItemType, &str),
+    section: &str,
+    para_type: ItemType,
+    cell_type: ItemType,
+    paragraphs: Vec<String>,
+    cells: Vec<(usize, usize, usize, String)>,
+) {
+    for (i, para) in paragraphs.into_iter().enumerate() {
+        add(section, &format!("段落{}", i + 1), para_type.clone(), &para);
+    }
+    for (t_idx, r_idx, c_idx, text) in cells {
+        add(
+            section,
+            &format!("表{}[行{}列{}]", t_idx + 1, r_idx + 1, c_idx + 1),
+            cell_type.clone(),
+            &text,
+        );
+    }
+}
+
 /// .docx / .docm / .dotx / .dotm ファイルを検索する
 pub fn search_docx_file(
     file_path: &Path,
@@ -715,26 +737,16 @@ fn search_docx_with_limits(
     }
     if let Some(doc_xml) = failures.read(&mut zf, &body) {
         let parts = parse_body(&doc_xml, filter, criteria.exclude_hidden);
-        for (i, para) in failures
-            .absorb(&body, parts.paragraphs)
-            .into_iter()
-            .enumerate()
-        {
-            add(
-                "本文",
-                &format!("段落{}", i + 1),
-                ItemType::Paragraph,
-                &para,
-            );
-        }
-        for (t_idx, r_idx, c_idx, text) in failures.absorb(&body, parts.cells) {
-            add(
-                "本文",
-                &format!("表{}[行{}列{}]", t_idx + 1, r_idx + 1, c_idx + 1),
-                ItemType::TableCell,
-                &text,
-            );
-        }
+        let paragraphs = failures.absorb(&body, parts.paragraphs);
+        let cells = failures.absorb(&body, parts.cells);
+        add_story(
+            &mut add,
+            "本文",
+            ItemType::Paragraph,
+            ItemType::TableCell,
+            paragraphs,
+            cells,
+        );
         for text in failures.absorb(&body, parts.textboxes) {
             add("本文", "テキストボックス", ItemType::TextBox, &text);
         }
@@ -893,26 +905,16 @@ fn search_docx_with_limits(
     for (label, entry_name) in hf_entries {
         if let Some(xml) = failures.read(&mut zf, &entry_name) {
             let parts = parse_story(&xml, filter);
-            for (i, para) in failures
-                .absorb(&entry_name, parts.paragraphs)
-                .into_iter()
-                .enumerate()
-            {
-                add(
-                    label,
-                    &format!("段落{}", i + 1),
-                    ItemType::HeaderFooter,
-                    &para,
-                );
-            }
-            for (t_idx, r_idx, c_idx, text) in failures.absorb(&entry_name, parts.cells) {
-                add(
-                    label,
-                    &format!("表{}[行{}列{}]", t_idx + 1, r_idx + 1, c_idx + 1),
-                    ItemType::TableCell,
-                    &text,
-                );
-            }
+            let paragraphs = failures.absorb(&entry_name, parts.paragraphs);
+            let cells = failures.absorb(&entry_name, parts.cells);
+            add_story(
+                &mut add,
+                label,
+                ItemType::HeaderFooter,
+                ItemType::TableCell,
+                paragraphs,
+                cells,
+            );
         }
     }
 
@@ -946,21 +948,16 @@ fn search_docx_with_limits(
                 continue;
             };
             let parts = parse_story(&xml, filter);
-            for (i, para) in failures
-                .absorb(&entry, parts.paragraphs)
-                .into_iter()
-                .enumerate()
-            {
-                add(section, &format!("段落{}", i + 1), para_type.clone(), &para);
-            }
-            for (t_idx, r_idx, c_idx, text) in failures.absorb(&entry, parts.cells) {
-                add(
-                    section,
-                    &format!("表{}[行{}列{}]", t_idx + 1, r_idx + 1, c_idx + 1),
-                    cell_type.clone(),
-                    &text,
-                );
-            }
+            let paragraphs = failures.absorb(&entry, parts.paragraphs);
+            let cells = failures.absorb(&entry, parts.cells);
+            add_story(
+                &mut add,
+                section,
+                para_type.clone(),
+                cell_type.clone(),
+                paragraphs,
+                cells,
+            );
         }
     }
 
