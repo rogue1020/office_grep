@@ -1,6 +1,7 @@
-//! XML の数値文字参照（`&#12354;`）と CDATA が検索対象に入ることの結合テスト。
+//! XML の数値文字参照（`&#12354;`）と CDATA が検索対象に入ること、属性値の中の解決できない参照で
+//! 値全体が空にならないことの結合テスト。
 //!
-//! 手組みの docx を `start_search` に通し、パーサーから検索結果までの配線ごと見る。
+//! 手組みの docx と xlsx を `start_search` に通し、パーサーから検索結果までの配線ごと見る。
 //! 単体テストは `src/xml_util.rs` の `run_xml_loop_*`。
 //! 参照が黙って落ちると、その語を含む文書がヒットしない（検索漏れ）。
 
@@ -19,6 +20,7 @@ fn search_hits(file_name: &str, bytes: &[u8], pattern: &str) -> Vec<MatchResult>
         folder_path: dir.path().to_path_buf(),
         search_pattern: pattern.to_string(),
         target_word: true,
+        target_excel: true,
         search_timeout_secs: 60,
         ..Default::default()
     };
@@ -84,4 +86,100 @@ fn docx_shape_alt_text_with_undefined_reference_is_searchable() {
         "未定義の参照は原文のまま残り、値全体が消えないこと"
     );
     assert_eq!(hits[0].sheet_or_section, "本文");
+}
+
+/// シート 1 枚とカスタムプロパティ 1 件の xlsx。セルと値のどちらにも「検証用語」が入る。
+/// 引数は XML にそのまま埋め込む属性値（`target` は `xl/` からのシートの参照先）と、シートの ZIP 内の名前。
+fn xlsx_with_raw_attrs(sheet: &str, prop: &str, target: &str, sheet_part: &str) -> Vec<u8> {
+    let workbook = format!(
+        r#"<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="{sheet}" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+    );
+    let rels = format!(
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="{target}"/></Relationships>"#
+    );
+    let custom = format!(
+        r#"<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes"><property fmtid="x" pid="2" name="{prop}"><vt:lpwstr>検証用語の値</vt:lpwstr></property></Properties>"#
+    );
+    let worksheet = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>セルの検証用語</t></is></c></row></sheetData></worksheet>"#;
+    build_zip(&[
+        ("xl/workbook.xml", &workbook),
+        ("xl/_rels/workbook.xml.rels", &rels),
+        ("docProps/custom.xml", &custom),
+        (sheet_part, worksheet),
+    ])
+}
+
+/// シート名・カスタムプロパティの項目名・シートの参照先に、未定義の参照や閉じない `&` があっても、
+/// 値全体は空にならない（空になると、項目やシートごと検索から漏れる）
+#[test]
+fn xlsx_names_and_targets_with_unresolved_references_are_kept() {
+    const SHEET: &str = "worksheets/sheet1.xml";
+    const PART: &str = "xl/worksheets/sheet1.xml";
+    for (case, sheet, prop, target, part, want_sheet, want_prop) in [
+        (
+            "対照",
+            "売上&amp;原価",
+            "案件&amp;番号",
+            SHEET,
+            PART,
+            "売上&原価",
+            "案件&番号",
+        ),
+        (
+            "シート名 未定義",
+            "売上&foo;原価",
+            "案件",
+            SHEET,
+            PART,
+            "売上&foo;原価",
+            "案件",
+        ),
+        (
+            "シート名 裸の&",
+            "売上&原価",
+            "案件",
+            SHEET,
+            PART,
+            "売上&原価",
+            "案件",
+        ),
+        (
+            "項目名 未定義",
+            "集計",
+            "案件&foo;番号",
+            SHEET,
+            PART,
+            "集計",
+            "案件&foo;番号",
+        ),
+        (
+            "項目名 裸の&",
+            "集計",
+            "案件&番号",
+            SHEET,
+            PART,
+            "集計",
+            "案件&番号",
+        ),
+        (
+            "参照先 裸の&",
+            "集計",
+            "案件",
+            "worksheets/a&b.xml",
+            "xl/worksheets/a&b.xml",
+            "集計",
+            "案件",
+        ),
+    ] {
+        let bytes = xlsx_with_raw_attrs(sheet, prop, target, part);
+        let hits = search_hits("a.xlsx", &bytes, "検証用語");
+        let mut got: Vec<_> = hits
+            .iter()
+            .map(|h| (h.sheet_or_section.as_str(), h.location.as_str()))
+            .collect();
+        got.sort_unstable();
+        let mut want = vec![(want_sheet, "A1"), ("ドキュメントプロパティ", want_prop)];
+        want.sort_unstable();
+        assert_eq!(got, want, "{case}");
+    }
 }

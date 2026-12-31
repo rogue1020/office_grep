@@ -2,8 +2,7 @@ use quick_xml::events::{BytesEnd, BytesStart};
 
 /// 属性値の XML エスケープを解除して String に変換する。
 /// Reader が手元にない場面（`XmlParseHandler` コールバック内など）向けの共通ヘルパー。
-/// free 関数 `quick_xml::escape::unescape` を使う（`Attribute::unescape_value()` 系は
-/// quick-xml 0.40 で非推奨。Reader がある箇所は `normalized_value` を使用する）。
+/// 改行とタブはそのまま残る。空白に直したい名前や参照先には [`attr_str_single_line`] を使う。
 ///
 /// quick-xml 0.42 で `Attribute::value` が `Cow<str>` になったため UTF-8 検証は不要になった。
 ///
@@ -37,6 +36,15 @@ pub(crate) fn attr_str(value: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// [`attr_str`] に加えて、値に直接書かれた改行とタブを空白 1 つに直す（XML の属性値の正規化と同じ）。
+/// シート名のように 1 行で表示する名前と、`.rels` の参照先に使う。
+///
+/// `Attribute::normalized_value` は、未定義の参照や閉じない `&` で `Err` になるため使わない
+/// （値全体が空になり、項目やシートごと検索から漏れる。DP-XML-10）。
+pub(crate) fn attr_str_single_line(value: &str) -> String {
+    attr_str(&value.replace("\r\n", " ").replace(['\r', '\n', '\t'], " "))
 }
 
 /// WordprocessingML の ST_OnOff 属性を持つ要素（`<w:strike>` / `<w:vanish>` 等）から

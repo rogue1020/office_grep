@@ -8,7 +8,7 @@ use super::xls::col_num_to_letter;
 use crate::xml_ns::FilteringReader;
 use crate::xml_util::{
     Partial, RunFilter, Tee, TextBuffer, Truncated, WmlRunState, XmlParseHandler, XmlTruncated,
-    extract_dml_paragraphs, finish, map_partial, run_xml_loop, wml_is_on,
+    attr_str_single_line, extract_dml_paragraphs, finish, map_partial, run_xml_loop, wml_is_on,
 };
 use crate::zip_util::{shorten_middle, shorten_name};
 
@@ -500,10 +500,7 @@ impl WorkbookSheetsHandler {
         let mut state = String::new();
         for attr in e.attributes().flatten() {
             let key = attr.key.local_name();
-            let val = attr
-                .normalized_value(XmlVersion::Implicit1_0)
-                .unwrap_or_default()
-                .to_string();
+            let val = attr_str_single_line(&attr.value);
             match key.as_ref() {
                 "name" => name = Some(val),
                 "id" => rid = val, // r:id → local name = "id"
@@ -2629,6 +2626,15 @@ mod tests {
         let results = parse_sheet_cells(xml, &[], true, &std::collections::HashSet::new(), false);
         assert_eq!(results.len(), 1, "非表示行の inlineStr はスキップされる");
         assert_eq!(results[0].2, "表示テキスト");
+    }
+
+    /// シート名の中の改行とタブは空白 1 つにする（結果の「場所」が複数行にならない）。
+    /// 文字参照で書かれた改行は、XML の規則どおり改行のまま残る。
+    #[test]
+    fn sheet_name_whitespace_is_normalized() {
+        let xml = "<workbook><sheets><sheet name=\"A\tB\nC\r\nD\rE&#10;F\" id=\"rId1\"/></sheets></workbook>";
+        let sheets = parse_workbook_sheets(xml).unwrap();
+        assert_eq!(sheets[0].0, "A B C D E\nF");
     }
 
     // ─── parse_workbook_sheets（非表示シート state 確認）──────

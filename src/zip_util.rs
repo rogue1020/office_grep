@@ -1,9 +1,8 @@
-use quick_xml::XmlVersion;
 use quick_xml::events::{BytesEnd, BytesRef, BytesStart};
 use std::io::Read;
 
 use crate::opc::{Kind, Package, ROOT_RELS, kind};
-use crate::xml_util::{Truncated, XmlParseHandler, finish, run_xml_loop};
+use crate::xml_util::{Truncated, XmlParseHandler, attr_str_single_line, finish, run_xml_loop};
 
 /// quick-xml 0.39 では `&entity;` / `&#NN;` が `Event::GeneralRef` として分離される。
 /// 本文に戻す文字列を返す。解決できない参照は黙って捨てず原文のまま返す
@@ -571,10 +570,7 @@ impl XmlParseHandler for CustomPropsHandler {
             let mut name = String::new();
             for attr in e.attributes().flatten() {
                 if attr.key.local_name().as_ref() == "name" {
-                    name = attr
-                        .normalized_value(XmlVersion::Implicit1_0)
-                        .unwrap_or_default()
-                        .to_string();
+                    name = attr_str_single_line(&attr.value);
                 }
             }
             self.current_name = if name.is_empty() { None } else { Some(name) };
@@ -738,11 +734,7 @@ impl RelsHandler {
         }
         let mut rel = Relationship::default();
         for attr in e.attributes().flatten() {
-            let value = || {
-                attr.normalized_value(XmlVersion::Implicit1_0)
-                    .unwrap_or_default()
-                    .to_string()
-            };
+            let value = || attr_str_single_line(&attr.value);
             match attr.key.local_name().as_ref() {
                 "Id" => rel.id = value(),
                 "Type" => rel.rel_type = value(),
@@ -1018,6 +1010,14 @@ mod tests {
         assert_eq!(map["rId2"], "worksheets/sheet2.xml");
     }
 
+    /// 参照先の中の改行とタブは空白 1 つにする
+    #[test]
+    fn parse_rels_normalizes_whitespace_in_target() {
+        let xml =
+            "<Relationships><Relationship Id=\"rId1\" Target=\"a\tb\r\nc.xml\"/></Relationships>";
+        assert_eq!(parse_rels(xml).unwrap()["rId1"], "a b c.xml");
+    }
+
     #[test]
     fn parse_rels_empty() {
         let xml = r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>"#;
@@ -1058,6 +1058,16 @@ mod tests {
     }
 
     // ─── parse_custom_props ─────────────────────────────────
+
+    /// 項目名の中の改行とタブは空白 1 つにする
+    #[test]
+    fn parse_custom_props_normalizes_whitespace_in_name() {
+        let xml = "<Properties><property name=\"文書\t番\r\n号\"><v>1</v></property></Properties>";
+        assert_eq!(
+            parse_custom_props(xml).unwrap(),
+            vec![("文書 番 号".to_string(), "1".to_string())]
+        );
+    }
 
     #[test]
     fn parse_custom_props_multiple_properties_type_agnostic() {
