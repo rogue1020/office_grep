@@ -542,10 +542,13 @@ search_odt_file(path)        search_ods_file(path)         search_odp_file(path)
     （"has character data content"。text:string-value 属性は条件が偽のときの表示テキストを
     任意に上書きするだけで、主な格納場所ではない。ODF 1.2/1.3 仕様書で直接確認済み）。
     hidden_text_skip_depth（u32）で Start/End を対称にカウントし、exclude_hidden=true かつ
-    text:is-hidden="true" の間だけ文字・空白・タブの取り込みを止める。hidden-paragraph と
+    text:is-hidden="true" の間だけ文字・空白・タブ・改行の取り込みを止める。hidden-paragraph と
     異なり段落全体ではなくインラインの一部だけを隠す。属性が無ければ非表示と判断しない点、
     text:condition を評価しない点は hidden-paragraph と同じ。text:string-value は未使用
     （インデックス対象は要素の文字データ内容のみ）
+  ※ 空白（text:s）・タブ（text:tab）・改行（text:line-break）は、3 形式とも push_whitespace()（mod.rs）が
+    文字に直す。同じ種類の要素を増やすときは、4 つのハンドラーの分岐と、
+    xml_ns.rs の一覧（DP-XML-14）にも名前を足す
   ※ スタイル（取り消し線・非表示スライド・非表示シート）は styles.rs が集める（DP-XML-15）。
     スパン・段落・セルの取り消し線は context.rs の StrikeStack が持ち、4 つのハンドラーで共用する
   ※ 3形式とも ZIP を開く→content.xml/styles.xml 読み出し→styles.xml の office:styles 収集

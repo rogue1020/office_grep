@@ -221,6 +221,7 @@ fn is_read_element(local_name: &str) -> bool {
             | "hidden-text"
             | "instrText"
             | "keywords"
+            | "line-break"
             | "master-page"
             | "master-styles"
             | "note"
@@ -479,6 +480,7 @@ fn vocabulary_of(uri: &str) -> (Vocabulary, Names) {
                         | "hidden-paragraph"
                         | "s"
                         | "tab"
+                        | "line-break"
                         | "section"
                         | "note"
                         | "note-body"
@@ -1896,6 +1898,7 @@ mod tests {
                     "hidden-paragraph",
                     "s",
                     "tab",
+                    "line-break",
                     "section",
                     "note",
                     "note-body",
@@ -1921,7 +1924,7 @@ mod tests {
                     "shapes",
                     "title",
                 ],
-                &["p", "page"],
+                &["p", "page", "line-break"],
             ),
             (
                 &odt,

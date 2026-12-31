@@ -138,10 +138,21 @@ pub(super) fn ignores_empty_element(e: &BytesStart) -> bool {
 /// 検索する用途は考えにくい。
 const MAX_SPACES_PER_ELEMENT: usize = 100;
 
+/// 段落の中で文字の代わりに使う要素（`<text:s>` の空白、`<text:tab>` のタブ、
+/// `<text:line-break>` の改行）が表す文字を `buf` に追記する。ほかの要素では何もしない。
+pub(super) fn push_whitespace(buf: &mut String, e: &BytesStart) {
+    match e.local_name().as_ref() {
+        "s" => push_spaces(buf, e),
+        "tab" => buf.push('\t'),
+        "line-break" => buf.push('\n'),
+        _ => {}
+    }
+}
+
 /// `<text:s text:c="N"/>` が表す空白を `buf` に追記する。
 /// `text:c` がない、または解釈できないときは 1 個とし、
 /// [`MAX_SPACES_PER_ELEMENT`] を超える指定はその値に切り詰める。
-pub(super) fn push_spaces(buf: &mut String, e: &BytesStart) {
+fn push_spaces(buf: &mut String, e: &BytesStart) {
     let count = e
         .attributes()
         .flatten()

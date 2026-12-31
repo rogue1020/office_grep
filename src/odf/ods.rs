@@ -440,22 +440,15 @@ impl XmlParseHandler for OdsXmlHandler<'_> {
                     self.outer_p_depth += 1;
                 }
             }
-            "s" if (self.outer_p_depth > 0 || self.inner_p_depth > 0) && !self.strike.struck() => {
+            "s" | "tab" | "line-break"
+                if (self.outer_p_depth > 0 || self.inner_p_depth > 0) && !self.strike.struck() =>
+            {
                 let target = if self.annotation_depth > 0 {
                     &mut self.inner_buf
                 } else {
                     &mut self.outer_buf
                 };
-                super::push_spaces(target, e);
-            }
-            "tab"
-                if (self.outer_p_depth > 0 || self.inner_p_depth > 0) && !self.strike.struck() =>
-            {
-                if self.annotation_depth > 0 {
-                    self.inner_buf.push('\t');
-                } else {
-                    self.outer_buf.push('\t');
-                }
+                super::push_whitespace(target, e);
             }
             _ => {}
         }
@@ -715,7 +708,7 @@ mod tests {
             r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0"><office:body><office:spreadsheet>{body}</office:spreadsheet></office:body></office:document-content>"#
         );
         let pattern = build_pattern("KEY", false, false, false).unwrap();
-        parse_ods_xml(&xml, criteria, &pattern, &Default::default())
+        parse_ods_xml(&xml, criteria, &pattern, &StyleMap::struck(&["Del"]))
             .unwrap()
             .into_iter()
             .map(|r| (r.sheet_or_section, r.location, r.full_value))
@@ -936,6 +929,24 @@ mod tests {
             cells(&body, &make_criteria()),
             found(&[("S", "図形", "KEYnote"), ("S", "A1", "KEYa")])
         );
+    }
+
+    #[test]
+    fn ods_line_breaks_separate_the_text_around_them() {
+        let p = r#"<text:p>KEY上<text:line-break/><text:span text:style-name="Del">x<text:line-break/></text:span>下</text:p>"#;
+        let body = format!(
+            r#"<table:table table:name="S"><table:shapes><draw:rect>{p}</draw:rect></table:shapes><table:table-row><table:table-cell><office:annotation>{p}</office:annotation>{p}</table:table-cell></table:table-row></table:table>"#
+        );
+        let skip = SearchCriteria {
+            skip_strikethrough: true,
+            ..make_criteria()
+        };
+        for (criteria, value) in [(make_criteria(), "KEY上\nx\n下"), (skip, "KEY上\n下")] {
+            assert_eq!(
+                cells(&body, &criteria),
+                found(&[("S", "図形", value), ("S", "A1", value), ("S", "A1", value)])
+            );
+        }
     }
 
     /// シートに直接置いた図形の文字を、シート名と「図形」を場所にして返す

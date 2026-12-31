@@ -340,8 +340,8 @@ impl XmlParseHandler for OdtXmlHandler<'_> {
                     self.outer.push_depth();
                 }
             }
-            // --- 空白とタブ ---
-            "s" | "tab" => {
+            // --- 空白・タブ・改行 ---
+            "s" | "tab" | "line-break" => {
                 if self.strike.struck()
                     || self.in_hidden_section()
                     || self.hidden_text_skip_depth > 0
@@ -356,11 +356,7 @@ impl XmlParseHandler for OdtXmlHandler<'_> {
                 } else {
                     return;
                 };
-                if e.local_name().as_ref() == "s" {
-                    super::push_spaces(buf, e);
-                } else {
-                    buf.push('\t');
-                }
+                super::push_whitespace(buf, e);
             }
             _ => {}
         }
@@ -1000,6 +996,34 @@ mod tests {
                 ("本文", "段落 1", "KEY本文"),
             ])
         );
+    }
+
+    #[test]
+    fn odt_line_breaks_separate_the_text_around_them() {
+        let skip = SearchCriteria {
+            skip_strikethrough: true,
+            exclude_hidden: true,
+            ..make_criteria()
+        };
+        let body = r#"<text:p>KEY上<text:line-break/>下<office:annotation><text:p>KEY注<text:line-break/>釈</text:p></office:annotation></text:p>"#;
+        assert_eq!(
+            hits(body, &make_criteria()),
+            found(&[
+                ("コメント", "段落 1", "KEY注\n釈"),
+                ("本文", "段落 1", "KEY上\n下"),
+            ])
+        );
+        // 取り消し線・隠しテキストの中の改行は出さない
+        for body in [
+            r#"<text:p>KEY<text:span text:style-name="Del">x<text:line-break/></text:span>z</text:p>"#,
+            r#"<text:p>KEY<text:hidden-text text:is-hidden="true">x<text:line-break/></text:hidden-text>z</text:p>"#,
+        ] {
+            assert_eq!(
+                hits(body, &skip),
+                found(&[("本文", "段落 1", "KEYz")]),
+                "{body}"
+            );
+        }
     }
 
     #[test]

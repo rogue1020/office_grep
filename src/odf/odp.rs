@@ -203,7 +203,7 @@ impl XmlParseHandler for OdpXmlHandler<'_> {
                     page.outer_p_depth += 1;
                 }
             }
-            "s" | "tab" if !page.strike.struck() => {
+            "s" | "tab" | "line-break" if !page.strike.struck() => {
                 let buf = if page.annotation_depth > 0 {
                     // 段落の外なら、次の段落の開始で消える
                     &mut page.inner_buf
@@ -212,11 +212,7 @@ impl XmlParseHandler for OdpXmlHandler<'_> {
                 } else {
                     return;
                 };
-                if e.local_name().as_ref() == "s" {
-                    super::push_spaces(buf, e);
-                } else {
-                    buf.push('\t');
-                }
+                super::push_whitespace(buf, e);
             }
             _ => {}
         }
@@ -365,11 +361,10 @@ impl XmlParseHandler for OdpMasterHandler<'_> {
             "p" | "h" if self.in_master > 0 => {
                 self.p_depth += 1;
             }
-            "s" if self.in_master > 0 && self.p_depth > 0 && !self.strike.struck() => {
-                super::push_spaces(&mut self.p_buf, e);
-            }
-            "tab" if self.in_master > 0 && self.p_depth > 0 && !self.strike.struck() => {
-                self.p_buf.push('\t');
+            "s" | "tab" | "line-break"
+                if self.in_master > 0 && self.p_depth > 0 && !self.strike.struck() =>
+            {
+                super::push_whitespace(&mut self.p_buf, e);
             }
             _ => {}
         }
@@ -668,13 +663,16 @@ mod tests {
     }
 
     #[test]
-    fn odp_spaces_tabs_and_strikethrough_in_body_comment_and_master() {
-        let p = r#"<text:p>KEY<text:s text:c="2"/><text:tab/><text:span text:style-name="Plain">a</text:span><text:span text:style-name="Del">x<text:s/><text:tab/></text:span>z</text:p>"#;
+    fn odp_spaces_tabs_breaks_and_strikethrough_in_body_comment_and_master() {
+        let p = r#"<text:p>KEY<text:s text:c="2"/><text:tab/><text:span text:style-name="Plain">a</text:span><text:line-break/><text:span text:style-name="Del">x<text:s/><text:tab/><text:line-break/></text:span>z</text:p>"#;
         let skip = SearchCriteria {
             skip_strikethrough: true,
             ..make_criteria()
         };
-        for (criteria, value) in [(make_criteria(), "KEY  \tax \tz"), (skip, "KEY  \taz")] {
+        for (criteria, value) in [
+            (make_criteria(), "KEY  \ta\nx \t\nz"),
+            (skip, "KEY  \ta\nz"),
+        ] {
             for (xml, master, section) in [
                 (format!("<draw:page>{p}</draw:page>"), false, "スライド1"),
                 (

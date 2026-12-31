@@ -205,7 +205,7 @@ fn empty_elements_give_same_hits_as_start_end_pairs() {
             ods_parts(&format!(
                 r#"{ods_cols}<table:table-row/>{}"#,
                 ods_row(
-                    r#"<table:table-cell/><table:covered-table-cell table:number-columns-repeated="2"/><table:table-cell><text:p>KEY<text:s text:c="2"/><text:tab/>x</text:p></table:table-cell>"#
+                    r#"<table:table-cell/><table:covered-table-cell table:number-columns-repeated="2"/><table:table-cell><text:p>KEY<text:s text:c="2"/><text:tab/><text:line-break/>x</text:p></table:table-cell>"#
                 ),
             )),
             exclude_hidden(),
@@ -215,7 +215,7 @@ fn empty_elements_give_same_hits_as_start_end_pairs() {
             "odt",
             odf_parts(
                 "text",
-                r#"<text:section text:display="none"/><text:p>KEY<text:s/><text:tab/>a</text:p><text:p>KEY hidden<text:hidden-paragraph text:is-hidden="true"/></text:p><table:table table:name="T"><table:table-row/><table:table-row><table:table-cell/><table:table-cell><text:p>KEYcell</text:p></table:table-cell></table:table-row></table:table>"#,
+                r#"<text:section text:display="none"/><text:p>KEY<text:s/><text:tab/><text:line-break/>a</text:p><text:p>KEY hidden<text:hidden-paragraph text:is-hidden="true"/></text:p><table:table table:name="T"><table:table-row/><table:table-row><table:table-cell/><table:table-cell><text:p>KEYcell</text:p></table:table-cell></table:table-row></table:table>"#,
             ),
             exclude_hidden(),
         ),
@@ -224,7 +224,7 @@ fn empty_elements_give_same_hits_as_start_end_pairs() {
             "odp",
             odf_parts(
                 "presentation",
-                r#"<draw:page/><draw:page><draw:frame><draw:text-box><text:p>KEY<text:s/><text:tab/>a</text:p></draw:text-box></draw:frame></draw:page>"#,
+                r#"<draw:page/><draw:page><draw:frame><draw:text-box><text:p>KEY<text:s/><text:tab/><text:line-break/>a</text:p></draw:text-box></draw:frame></draw:page>"#,
             ),
             default_criteria(),
         ),
