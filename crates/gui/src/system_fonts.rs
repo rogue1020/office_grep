@@ -4,15 +4,20 @@
 //! egui の既定フォントだけで起動する。
 
 use std::ffi::OsString;
-use std::io::Read as _;
 use std::os::windows::ffi::OsStringExt as _;
+use std::os::windows::io::AsRawHandle as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use windows_sys::Win32::Foundation::MAX_PATH;
+use windows_sys::Win32::Foundation::{CloseHandle, MAX_PATH};
+use windows_sys::Win32::System::Memory::{
+    CreateFileMappingW, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READONLY,
+    UnmapViewOfFile,
+};
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 
-/// 1 ファイルとして読み込む上限。これを超えるファイルは使わない。
+/// 1 ファイルの大きさの上限。これを超えるファイルは使わない。
 const MAX_FONT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// 読み込みを試す日本語フォント。
@@ -90,14 +95,17 @@ pub fn windows_fonts_dir() -> Option<PathBuf> {
 
 /// `dir` から、使える候補を優先順に読み込む。戻り値は `(登録名, フォント)`。
 ///
-/// 全部読むとメモリを約 38MB 使うため、補完が要らない候補を 1 つ読んだら打ち切る。
+/// ファイルはメモリにマップしたまま使うので、`dir` には、一般ユーザーが中身を
+/// 書き換えられないフォルダを渡す（DP-UI-18）。
+///
+/// 候補を全部登録する必要はないので、補完が要らない候補を 1 つ読んだら打ち切る。
 pub fn load(dir: &Path, candidates: &[Candidate]) -> Vec<(String, egui::FontData)> {
     let mut loaded = Vec::new();
     for candidate in candidates {
-        let Some(bytes) = read_limited(&dir.join(candidate.file)) else {
+        let Some(file) = MappedFile::open(&dir.join(candidate.file)) else {
             continue;
         };
-        let data = candidate.font_data(egui::FontData::from_owned(bytes));
+        let data = candidate.font_data(egui::FontData::from_blob(Arc::new(file), 0));
         if !has_glyphs(data.clone(), &['あ', '漢']) {
             continue;
         }
@@ -109,15 +117,65 @@ pub fn load(dir: &Path, candidates: &[Candidate]) -> Vec<(String, egui::FontData
     loaded
 }
 
-/// ファイル全体を読む。読めないときと、[`MAX_FONT_BYTES`] を超えるときは `None`。
-fn read_limited(path: &Path) -> Option<Vec<u8>> {
-    let file = std::fs::File::open(path).ok()?;
-    // 読みながらバッファを広げると、捨てた分のメモリがプロセスに残るので、先に確保する。
-    // ファイルの大きさは確保する量の目安にだけ使い、読む量は `take` で制限する。
-    let size = file.metadata().ok()?.len();
-    let mut bytes = Vec::with_capacity(size.min(MAX_FONT_BYTES) as usize);
-    file.take(MAX_FONT_BYTES + 1).read_to_end(&mut bytes).ok()?;
-    (bytes.len() as u64 <= MAX_FONT_BYTES).then_some(bytes)
+/// 読み取り専用でメモリにマップしたファイル。
+///
+/// フォントは起動中ずっと使うので、丸ごと読むとその大きさだけメモリを占める。マップすると、
+/// 使った部分だけが読み込まれ、メモリが足りないときは OS が捨てられる。
+struct MappedFile {
+    view: MEMORY_MAPPED_VIEW_ADDRESS,
+    len: usize,
+}
+
+// SAFETY: マップした範囲は読み取り専用で、`MappedFile` を破棄するまで有効。
+unsafe impl Send for MappedFile {}
+// SAFETY: 同上。
+unsafe impl Sync for MappedFile {}
+
+impl MappedFile {
+    /// マップできないとき、空のとき、[`MAX_FONT_BYTES`] を超えるときは `None`。
+    fn open(path: &Path) -> Option<Self> {
+        let file = std::fs::File::open(path).ok()?;
+        let size = file.metadata().ok()?.len();
+        if size == 0 || size > MAX_FONT_BYTES {
+            return None;
+        }
+        let len = usize::try_from(size).ok()?;
+        // SAFETY: `file` は開いたまま。大きさ 0 の指定は、ファイル全体を表す。
+        let mapping = unsafe {
+            CreateFileMappingW(
+                file.as_raw_handle(),
+                std::ptr::null(),
+                PAGE_READONLY,
+                0,
+                0,
+                std::ptr::null(),
+            )
+        };
+        if mapping.is_null() {
+            return None;
+        }
+        // SAFETY: `mapping` は有効なハンドル。ファイルが `len` より短くなっていれば失敗する。
+        let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, len) };
+        // SAFETY: 有効なハンドルを 1 回だけ閉じる。マップした範囲は、閉じた後も有効。
+        unsafe { CloseHandle(mapping) };
+        (!view.Value.is_null()).then_some(Self { view, len })
+    }
+}
+
+impl AsRef<[u8]> for MappedFile {
+    fn as_ref(&self) -> &[u8] {
+        // SAFETY: `len` バイトのマップに成功している。マップ中のファイルは Windows が
+        // 短くさせないので、範囲は有効なまま。フォントフォルダのファイルを書き換えるには
+        // 管理者の権限が要るので、起動中に中身が変わることは想定しない。
+        unsafe { std::slice::from_raw_parts(self.view.Value.cast::<u8>(), self.len) }
+    }
+}
+
+impl Drop for MappedFile {
+    fn drop(&mut self) {
+        // SAFETY: `MapViewOfFile` が返したアドレスを 1 回だけ解放する。
+        unsafe { UnmapViewOfFile(self.view) };
+    }
 }
 
 /// `chars` のすべてに字形があるか。解析できないフォントは false。
@@ -158,6 +216,25 @@ fn has_glyphs(data: egui::FontData, chars: &[char]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// マップした中身がファイルと同じで、破棄するとファイルを手放すこと。
+    /// マップ中のファイルは短くできないことを、手放したかどうかの判定に使う。
+    #[test]
+    fn mapped_file_has_the_same_bytes_and_is_released_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("font.bin");
+        let content: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &content).unwrap();
+        let shorten = || {
+            let file = std::fs::OpenOptions::new().write(true).open(&path)?;
+            file.set_len(1)
+        };
+        let mapped = MappedFile::open(&path).unwrap();
+        assert_eq!(mapped.as_ref(), content);
+        assert!(shorten().is_err(), "マップ中なのに短くできた");
+        drop(mapped);
+        shorten().unwrap();
+    }
 
     /// テストで正常なフォントとして使うデータ。
     const NOTO: &[u8] = include_bytes!("../../../assets/NotoSansJP.ttf");

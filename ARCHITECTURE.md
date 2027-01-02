@@ -173,7 +173,7 @@ main.rs
 | egui-notify | トースト通知ウィジェット（検索完了・保存成功・保存エラー・コピー）。自前実装はアニメーション/スタッキング実装コストが高く、外部クレートに委ねる方が合理的（2026-07-23 検討・現状維持） |
 | egui_table | 仮想スクロールテーブル（rerun-io 製。結果テーブル・全件連続表示）。仮想スクロールの自作は高コストで代替クレートも実質デファクトのため代替なし（2026-07-23 検討・現状維持） |
 | rfd | ネイティブのファイル/フォルダ選択ダイアログと、起動失敗のメッセージ（DP-UI-13） |
-| windows-sys | 結果を保存するときの置き換え・削除の確認（`confirm_overwrite()`）。`rfd::MessageDialog` は既定のボタンを選べないため、`MessageBoxW` を `MB_DEFBUTTON2` 付きで直接呼ぶ。ファイル・フォルダを開く処理（`shell_open.rs`。DP-UI-14）と、フォントフォルダの取得（`system_fonts.rs`。DP-UI-18）でも使う。`rfd` と同じ系列の版に揃える |
+| windows-sys | 結果を保存するときの置き換え・削除の確認（`confirm_overwrite()`）。`rfd::MessageDialog` は既定のボタンを選べないため、`MessageBoxW` を `MB_DEFBUTTON2` 付きで直接呼ぶ。ファイル・フォルダを開く処理（`shell_open.rs`。DP-UI-14）と、フォントフォルダの取得とフォントのメモリマップ（`system_fonts.rs`。DP-UI-18）でも使う。`rfd` と同じ系列の版に揃える |
 | mimalloc | GUI の exe のメモリの割り当て（DP-ASYNC-3）。C のソースを同梱し、ビルド時にコンパイルする |
 | zip | ZIP展開（Office形式はすべてZIPベース） |
 | quick-xml | XLSX/DOCX/PPTX の XMLストリーム解析（属性値の読み方は DP-XML-10）。直接依存は `encoding` feature なし。0.42 で全 API が `&[u8]` から `&str` ベースへ移行したため、タグ名比較は `local_name().as_ref() == "tag"`（文字列リテラル）で書く。0.41 以前の `b"tag"` 形式は使わない。`fastxml`（DOM/XPath/XSD検証ライブラリ）・`anyxml`（SAX/StAX/DOM/XPathを備えるフル仕様準拠パーサー）への置き換えを検討したが、fastxml は内部で `quick-xml ^0.37` をラップしているだけで quick-xml 依存自体は解消されず（直接依存の0.42・間接依存の0.41に続く3世代目の quick-xml が増えるだけ）、anyxml は初版公開が2025年と日が浅い新興クレート（最新の0.15.0も2026-08-31公開。累計DL数が quick-xml の桁違いに少なく実績なし）かつ `anyxml-datetime`/`anyxml-base64` 等 office_grep の用途に不要な子クレート群を引き込むため、いずれも不採用。`libxml`（libxml2 への FFI バインディング）も検討したが、C言語実装のため `.cargo/config.toml` の `crt-static` によるセットアップ不要のシングルバイナリ配布方針と衝突し、ビルドに `vcpkg`/`bindgen`(Clang/LLVM) が新たに必要になる上、safe Rust で得ていたメモリ安全性の保証も弱まるため不採用（2026-09-14 検討） |
@@ -1916,12 +1916,14 @@ TextEdit の内側の余白は、0.36 ではウィジェット内の固定値 `(
 
 **結論**: Noto Sans JP、BIZ UDPGothic、Yu Gothic UI、MS PGothic の順に試し、使えるものを登録する。BIZ UDPGothic は収録字数が約 11,600 と少ないので、次に使える候補も登録して不足する字を補う。それ以外の候補は、1 つ登録したら打ち切る。同梱していた約 9.6MB の分だけ exe が小さくなる（実測は `docs/PERFORMANCE.md`「日本語フォントの読み込み」）。
 **順序の理由**: Noto Sans JP は、以前同梱していたフォントと同じ書体なので先頭に置く。BIZ UDPGothic は、egui で描いて見比べたときに Noto Sans JP に近い濃さだった。Microsoft のフォント一覧では、Yu Gothic と MS Gothic は Windows 10 と 11 の標準のフォントで、BIZ UDPGothic は日本語の追加フォント。Noto Sans JP は一覧に載っていないので、入っている前提にしない。メイリオは、egui で描くと欧文と上下にずれ、日本語の追加フォントでもあるので候補に入れていない。
-**壊れ方**: epaint は解析できないフォントを登録すると panic する（0.37.0 の `family.rs`）。そのため、登録の前に `has_glyphs` がそのフォントだけで「あ」「漢」をレイアウトし、panic するもの、字形の無いものを飛ばす。`catch_unwind` を使うので、リリースのプロファイルを `panic = "abort"` にすると、壊れたフォントで起動できなくなる。打ち切らずに 4 つとも読むと、フォントのデータだけで約 38MB のメモリを使う。
+**壊れ方**: epaint は解析できないフォントを登録すると panic する（0.37.0 の `family.rs`）。そのため、登録の前に `has_glyphs` がそのフォントだけで「あ」「漢」をレイアウトし、panic するもの、字形の無いものを飛ばす。`catch_unwind` を使うので、リリースのプロファイルを `panic = "abort"` にすると、壊れたフォントで起動できなくなる。
+**メモリマップで読む理由**: フォントは起動中ずっと保持するので、`Vec` に読むと、ファイルの大きさ（Noto Sans JP で約 9.6MB）だけ private のメモリが増える。`MappedFile` は読み取り専用でマップするので増えず、使わない部分は OS が捨てられる（実測は `docs/PERFORMANCE.md`「日本語フォントの読み込み」）。マップ中のファイルは Windows が短くさせない。中身の書き換えは防げないが、フォントフォルダへの書き込みには管理者の権限が要るので許容する。
+**メモリマップのトレードオフ**: ファイルを開けても、ディスクの故障などで中身を読めないときは、次の候補へ進まずにアプリが終了する。マップした範囲の読み取りの失敗は Windows の例外（`EXCEPTION_IN_PAGE_ERROR`）になり、`catch_unwind` では捕まえられない。まれな故障で、exe 自身の読み込みでも同じことが起こるので許容する。
 **検出できない壊れ方**: Noto Sans JP のファイルの後半だけが欠けていると、字形は読めるので飛ばされず、太さの指定が効かない極細の字で表示される（2027-01-02 に、ファイルを途中で切って確認）。起動はでき、Windows のフォントが途中で欠けることはまれなので、検査を足していない。
 **フォルダの求め方**: `GetSystemWindowsDirectoryW` の結果に `Fonts` を付ける。環境変数 `windir`・`SystemRoot` は、起動する側が別のフォルダに差し替えられるので使わない。1 ファイルの上限は 64MB。
-**トレードオフ**: 日本語の見た目が PC によって変わる。4 つとも使えない PC では日本語が □ になる（起動はする）。フォントのデータをヒープに読むので、起動直後のメモリが増える。
+**トレードオフ**: 日本語の見た目が PC によって変わる。4 つとも使えない PC では日本語が □ になる（起動はする）。
 **テスト用のフォント**: 列幅などのテストの結果が PC のフォントで変わらないように、`#[cfg(test)]` では `assets/NotoSansJP.ttf` を使う。ほかの候補を使ったときの画面の収まりは、自動テストでは検査していない。
-**回帰テスト**: `system_fonts.rs` の `loading_stops_after_a_font_that_needs_no_supplement` / `unusable_fonts_are_skipped`、`theme.rs` の `default_fonts_are_used_when_no_japanese_font_is_usable`。
+**回帰テスト**: `system_fonts.rs` の `loading_stops_after_a_font_that_needs_no_supplement` / `unusable_fonts_are_skipped` / `mapped_file_has_the_same_bytes_and_is_released_on_drop`、`theme.rs` の `default_fonts_are_used_when_no_japanese_font_is_usable`。
 
 ### ビルド・依存管理
 
