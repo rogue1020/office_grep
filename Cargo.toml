@@ -26,7 +26,7 @@ repository   = "https://github.com/rogue1020/office_grep"
 [workspace.dependencies]
 # --- パーサー層（office_grep）---
 zip         = "9"
-quick-xml   = "0.42"
+quick-xml   = "0.43"
 calamine    = { version = "0.41", features = ["chrono"] }
 rayon       = "1"
 regex       = "1"
