@@ -96,6 +96,12 @@ impl SearchController {
         self.is_searching
     }
 
+    /// 検索スレッドの `SearchMsg::Done` をまだ受け取っていないか。
+    /// キャンセルすると `is_running()` はすぐ `false` になるが、スレッドは処理中のファイルを終えるまで動く。
+    pub fn is_awaiting_done(&self) -> bool {
+        self.receiver.is_some()
+    }
+
     /// テスト専用: 検索中フラグだけを立てる。
     /// `start()` は実際にバックグラウンドスレッドを起動するため、
     /// 「検索中の状態」だけを再現したいテストではこちらを使う。

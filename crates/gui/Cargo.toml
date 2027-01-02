@@ -30,6 +30,7 @@ eframe      = { workspace = true }
 egui-notify = { workspace = true }
 egui_inbox  = { workspace = true }
 egui_table  = { workspace = true }
+mimalloc    = { workspace = true }
 rfd         = { workspace = true }
 windows-sys = { workspace = true }
 chrono      = { workspace = true }
@@ -37,3 +38,5 @@ chrono      = { workspace = true }
 [dev-dependencies]
 egui_kittest = { workspace = true }
 tempfile     = { workspace = true }
+# memory.rs のテストが、プロセスのメモリ使用量を読むのに使う
+windows-sys  = { workspace = true, features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }

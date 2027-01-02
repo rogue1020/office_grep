@@ -72,7 +72,7 @@ office_grep/                  ← workspace root ＝ office_grep (lib)
   assets/                     埋め込みフォント
   crates/gui/src/             main.rs / app.rs / input_panel.rs / results_toolbar.rs /
                               results_view.rs / detail_pane.rs / theme.rs / widgets.rs /
-                              startup_error.rs / test_support.rs（#[cfg(test)]）
+                              startup_error.rs / memory.rs / test_support.rs（#[cfg(test)]）
 ```
 
 **分割の理由**（2026-08-28 実測、数値は今後の変更で増減する）: 分割前は `src/main.rs` が `src/lib.rs` と同じ全モジュールを `mod` で
@@ -173,6 +173,7 @@ main.rs
 | egui_table | 仮想スクロールテーブル（rerun-io 製。結果テーブル・全件連続表示）。仮想スクロールの自作は高コストで代替クレートも実質デファクトのため代替なし（2026-07-23 検討・現状維持） |
 | rfd | ネイティブのファイル/フォルダ選択ダイアログと、起動失敗のメッセージ（DP-UI-13） |
 | windows-sys | 結果を保存するときの置き換え・削除の確認（`confirm_overwrite()`）。`rfd::MessageDialog` は既定のボタンを選べないため、`MessageBoxW` を `MB_DEFBUTTON2` 付きで直接呼ぶ。ファイル・フォルダを開く処理（`shell_open.rs`。DP-UI-14）でも使う。`rfd` と同じ系列の版に揃える |
+| mimalloc | GUI の exe のメモリの割り当て（DP-ASYNC-3）。C のソースを同梱し、ビルド時にコンパイルする |
 | zip | ZIP展開（Office形式はすべてZIPベース） |
 | quick-xml | XLSX/DOCX/PPTX の XMLストリーム解析（属性値の読み方は DP-XML-10）。直接依存は `encoding` feature なし。0.42 で全 API が `&[u8]` から `&str` ベースへ移行したため、タグ名比較は `local_name().as_ref() == "tag"`（文字列リテラル）で書く。0.41 以前の `b"tag"` 形式は使わない。`fastxml`（DOM/XPath/XSD検証ライブラリ）・`anyxml`（SAX/StAX/DOM/XPathを備えるフル仕様準拠パーサー）への置き換えを検討したが、fastxml は内部で `quick-xml ^0.37` をラップしているだけで quick-xml 依存自体は解消されず（直接依存の0.42・間接依存の0.41に続く3世代目の quick-xml が増えるだけ）、anyxml は初版公開が2025年と日が浅い新興クレート（最新の0.15.0も2026-08-31公開。累計DL数が quick-xml の桁違いに少なく実績なし）かつ `anyxml-datetime`/`anyxml-base64` 等 office_grep の用途に不要な子クレート群を引き込むため、いずれも不採用。`libxml`（libxml2 への FFI バインディング）も検討したが、C言語実装のため `.cargo/config.toml` の `crt-static` によるセットアップ不要のシングルバイナリ配布方針と衝突し、ビルドに `vcpkg`/`bindgen`(Clang/LLVM) が新たに必要になる上、safe Rust で得ていたメモリ安全性の保証も弱まるため不採用（2026-09-14 検討） |
 | calamine | .xls (BIFF) 読み取り。0.40 を使う（`XlsOptions::max_cells` が要る）。0.39 未満は不可（RUSTSEC-2026-0628。壊れたファイルでのパニックと巨大な確保をまとめて直した版）。0.39 で CFB の処理が自前実装から `cfb` クレートに移り、鎖の循環はエラーになる。DIFAT は `lib.rs` の `open_internal` が既出のセクタを記録して重複を弾き、FAT は `internal/alloc.rs` の `validate` が同じセクタを 2 度指すエントリを弾く（`internal/chain.rs` は開始セクタへの戻りしか見ず、FAT の途中から輪に入る形は `validate` の検査に頼っている）。BIFF8 の Dimensions による `cells.reserve` も 8192 セルで頭打ちになった。残るのは、離れた位置のセルで配列を大きくする経路（利用者向けの説明は `docs/KNOWN_LIMITATIONS.md`）: `Xls` は開く時点で全シートを密な配列にして保持し（`parse_workbook`）、確保量はセル数ではなく、実在するセルの外接範囲で決まる。宣言された寸法（Dimensions）が効くのは上の `reserve` だけなので、寸法を検査しても塞げない。0.40 の `XlsOptions::max_cells` はブック全体の累計（値と数式の配列、空セルを含む）で、各シートの配列を確保する前に判定する。当方は calamine の既定（1 億セル）より低い 4,000 万セル（`excel/xls.rs::MAX_XLS_CELLS`）を指定し、超えるブックはスキップ一覧に載せる。上限の内側では、約 3,998 万セルの合成ファイルでピーク約 2.4GiB を確保する（2026-12-16、release のテストバイナリで実測。`worksheet_range` がシートの配列を複製する分を含む）。並列に開くと積み上がる。確保の失敗はパニックではなくプロセスの異常終了で、`catch_unwind` でも止まらない。0.37 で zip 9系に統一され、zip の重複共存はない（zip 8系は RUSTSEC-2026-0367〜0369 の対象のため、直接依存も 9 に上げた）。quick-xml は直接依存・calamine とも 0.42 で、0.41 が残るのは wayland-scanner（Linux/Wayland 限定チェーンのため Windows ビルドでは未使用）だけ（`cargo tree -i quick-xml@0.41.0 --target all`、2026-10-21 確認）。かつて wayland-scanner 経由で残存していた quick-xml 0.39.4（RUSTSEC-2026-0194/0195 の対象）はツリーから消えており、`deny.toml` の ignore も不要になっている |
@@ -200,7 +201,7 @@ main.rs
 | `proptest` | 1 | `office_grep` | 性質テスト（`matcher::property_tests`）。`default-features = false, features = ["std"]` で、既定の `fork` / `timeout`（`rusty-fork`）は引き込まない。失敗した入力は `proptest-regressions/` に保存されるので git 管理に含める |
 
 上表（実行時依存）のうち GUI 層に属するのは egui / eframe / egui-notify /
-egui_inbox / egui_table / rfd で、それ以外はすべてパーサー層。`windows-sys` と `chrono` は
+egui_inbox / egui_table / rfd / mimalloc で、それ以外はすべてパーサー層。`windows-sys` と `chrono` は
 両方から参照される。バージョンはルート `Cargo.toml` の `[workspace.dependencies]` に集約。
 
 ---
@@ -253,6 +254,7 @@ UI フォーム入力・表示制御・ファイル保存通知のみを保持�
 | `search_elapsed_secs` | `Option<f64>` | 検索にかかった秒数（完了・中断の時点で確定）。結果ツールバーの表示用 |
 | `result_filename_filter` | `String` | 結果のファイル名絞り込み文字列（結果ツールバーの欄） |
 | `open_path` / `open_office` | `fn` ポインタ | ファイル・フォルダ／Office を開く処理。テストが記録用の関数に差し替える（`test_support`） |
+| `release_memory` | `fn` ポインタ | 検索スレッドが終わったときに空いたメモリを OS へ返す処理（DP-ASYNC-3）。テストが差し替える |
 | `csv_inbox` | `egui_inbox::UiInbox<CsvResult>` | CSV 保存スレッドと、ファイル・フォルダを開くスレッドからの通知チャネル（保存の成功/エラー/条件保存/開けなかった理由）。旧 `Arc<Mutex>` 2本を統合 |
 | `toasts` | `egui_notify::Toasts` | トースト通知ウィジェット（検索完了、CSV保存成功・エラー、コピーなど）。左下に出し、下の余白は `draw_app` がステータスバーの高さから毎フレーム決める（右上は検索ボタンなど、右下は詳細ペイン下端のボタンを隠すため）。egui-notify は文を折り返さないので、通知は `show_timed_toast`・`show_error_toast`・`show_copied_toast`（`app.rs`）から出す。文を折り返し、時間で消える通知を同時に 1 件までにするため（保存エラーを「❌」で閉じた後、通知がすべて消えるまでは 2 件になりうる） |
 | `office_opener` | `OfficeOpener` | Excel/PowerPoint 起動ヘルパー（起動時に初期化済み） |
@@ -285,7 +287,8 @@ egui に非依存の検索ライフサイクル管理層。単体テスト可能
 | フィールド/メソッド | 意味 |
 |-------------------|------|
 | `results` | 表示中の検索結果（絞り込み前）。型は `SharedResults`（`result.rs`。`Arc<Vec<MatchResult>>` を包み、共有中に変更したときだけ複製する）。「結果を保存」が複製せずに参照を持つため（DP-UI-15） |
-| `is_running()` | バックグラウンド検索実行中かどうか |
+| `is_running()` | バックグラウンド検索実行中かどうか（キャンセルするとすぐ `false`） |
+| `is_awaiting_done()` | 検索スレッドの `Done` をまだ受け取っていないか（キャンセル後もスレッドが終わるまで `true`） |
 | `start(criteria)` | バックグラウンド検索を開始（新 cancel_flag 生成・チャネル作成・スレッド起動） |
 | `cancel()` | cancel_flag を true に + is_searching = false（status_message は AppState 側でセット） |
 | `poll()` | try_recv() でメッセージ回収・内部状態更新（results に蓄積）。この呼び出しで `Done` を処理したら `true` |
@@ -651,6 +654,7 @@ normalize_zip_path(rels_path, target) -> String   ← ZIP 内パス文字列を�
 eframe::App::update() 毎フレーム
   └─ AppState::poll_receiver()
        ├─ SearchController::poll() に委譲（SearchMsg 処理・results 蓄積）
+       ├─ poll() が true なら、空いたメモリを OS へ返す（キャンセルした検索も。DP-ASYNC-3）
        ├─ poll() が true なら経過秒を確定し、エラーが無ければ完了ステータスとトーストを出す（キャンセルした検索は除く）
        └─ csv_inbox.read(ui) で CSV 保存通知を回収 → toasts でトースト表示
 
@@ -1322,6 +1326,16 @@ ods は `<text:p>` の表示文字列を読むため、この項目の対象外�
 #### DP-ASYNC-2: **タイムアウトスレッド漏れ**
 
 詳細は「非同期処理の仕組み」節のタイムアウト説明を参照（既知の制限）。
+
+#### DP-ASYNC-3: **割り当てには mimalloc を使い、検索が終わるたびに空きメモリを OS へ返す**（`crates/gui/src/memory.rs`）
+
+**結論**: GUI の exe の `#[global_allocator]` を mimalloc にする。`AppState::poll_receiver()` は、`SearchController::poll()` が `true`（検索スレッドの完了）を返すたびに `memory::release_unused()` を呼ぶ。キャンセルした検索でも呼ぶ。
+**例外（次の検索が終わるまで残りうる）**: キャンセルの直後に次の検索を始め、前の検索のスレッドより先に終わったとき。`start()` が受信側を差し替えるので、前の検索の完了は受け取らない。タイムアウトで放棄したスレッド（DP-ASYNC-2）が、検索の完了より後に終わったときも同じ。残るのは次の検索までなので、終了の検知は足していない。
+**理由**: 検索は多数のスレッドが小さな確保と解放を繰り返すので、割り当ての速さが検索時間に出る（実測値は `docs/PERFORMANCE.md`「メモリの割り当て（mimalloc）」）。
+**壊れ方**: mimalloc は、終わったスレッドが使っていたメモリを抱え続ける。`release_unused()` を呼ばないと、検索中の最大量に近いメモリが次の検索まで残る。完了を受け取るのは画面の更新のときなので、キャンセルの直後に再描画を止めても同じことが起きる。`draw_app()` は、`SearchController::is_awaiting_done()` が `false` になるまで再描画を続ける。
+**採らなかった選択肢**: 環境変数 `MIMALLOC_PURGE_DELAY=0`（解放のたびに OS へ返す）でも残らないが、短い PDF が多いフォルダなどで検索が遅くなる。
+**トレードオフ**: 検索中の最大メモリは増える。ビルドに C コンパイラが要る。タイムアウトを無制限にしていて、読み終わらないファイルがあるときは、キャンセルしても次の検索を始めるまで 100ms ごとの再描画が続く。
+**回帰テスト**: `memory.rs` の `memory_of_finished_threads_goes_back_to_the_os`、`app.rs` の `keeps_repainting_after_cancel_until_done_arrives` / `releases_memory_once_when_done_arrives_even_after_cancel`。
 
 ### PDF
 

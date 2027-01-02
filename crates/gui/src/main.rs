@@ -3,6 +3,7 @@
 mod app;
 mod detail_pane;
 mod input_panel;
+mod memory;
 mod results_toolbar;
 mod results_view;
 mod startup_error;

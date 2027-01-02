@@ -513,6 +513,8 @@ pub struct AppState {
     pub(crate) text_edit_focused_at_frame_start: bool,
     /// ファイル・フォルダを開く処理（テストで差し替える）。
     pub(crate) open_path: fn(&std::path::Path, CsvSender),
+    /// 検索スレッドが終わったときに、空いたメモリを OS へ返す処理。
+    release_memory: fn(),
     /// Office ファイルを開く処理（テストで差し替える。引数は開く対象と read_only）。
     pub(crate) open_office:
         fn(&office_grep::office_opener::OfficeOpener, &std::path::Path, bool, CsvSender),
@@ -563,6 +565,9 @@ impl Default for AppState {
             selected: None,
             text_edit_focused_at_frame_start: false,
             open_path: default_open_path,
+            release_memory: || {
+                crate::memory::release_unused();
+            },
             open_office: default_open_office,
             csv_inbox: egui_inbox::UiInbox::new(),
             // 右上は検索ボタン・参照・メニュー（狭い幅ではフォルダ欄も）を、右下は詳細ペイン下端の
@@ -599,7 +604,11 @@ impl AppState {
     fn poll_receiver(&mut self, ui: &egui::Ui) {
         // 検索メッセージ処理を SearchController に委譲。
         // キャンセルした検索の Done は後から届くので、完了の処理はしない
-        let completed = self.search.poll() && !self.search.was_cancelled();
+        let done = self.search.poll();
+        if done {
+            (self.release_memory)();
+        }
+        let completed = done && !self.search.was_cancelled();
 
         // Done 後の経過秒の確定と、ステータスメッセージの組み立て
         if completed {
@@ -1225,8 +1234,7 @@ pub(crate) fn draw_app(ui: &mut egui::Ui, state: &mut AppState) {
     // - 描画より前: 「保存 (N 件)」ボタン（入力パネル）は CentralPanel の結果テーブルより
     //   先に描画されるため、テーブル側で計算していると1フレーム古い値を読む。
     // - Escape 中断より後: `cancel()` が `is_running()` を即座に false にするので、
-    //   ここより前で計算すると「並べ替え保留」のまま1フレーム古い並びが残る
-    //   （`request_repaint_after` は `is_running()` が false になった後なので発火しない）。
+    //   ここより前で計算すると「並べ替え保留」のまま1フレーム古い並びが残る。
     //   検索の正常完了は `poll_receiver` が先行するので元から影響しない。
     state.refresh_view_order();
 
@@ -1271,8 +1279,8 @@ pub(crate) fn draw_app(ui: &mut egui::Ui, state: &mut AppState) {
         }
     });
 
-    // 検索中は再描画を継続
-    if state.search.is_running() {
+    // 検索中と、キャンセル後に検索スレッドが終わるまでは再描画を継続（Done を受け取るため）
+    if state.search.is_running() || state.search.is_awaiting_done() {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(100));
     }
@@ -2891,6 +2899,59 @@ mod tests {
         assert_eq!(h.state().search.status_message, message);
         assert_eq!(h.state().search_elapsed_secs, elapsed);
         assert!(h.state().toasts.is_empty(), "完了の通知は出さない");
+    }
+
+    #[test]
+    fn releases_memory_once_when_done_arrives_even_after_cancel() {
+        thread_local! {
+            static CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        for cancel in [false, true] {
+            CALLS.set(0);
+            let mut state = state_with_one_excel_hit();
+            state.release_memory = || CALLS.set(CALLS.get() + 1);
+            let tx = state.search.open_channel_for_test();
+            if cancel {
+                state.cancel_search();
+            }
+            let mut h = app_harness(default_window(), state);
+            h.step();
+            assert_eq!(CALLS.get(), 0, "Done の前（キャンセル: {cancel}）");
+
+            tx.send(SearchMsg::Done).unwrap();
+            h.run_steps(3);
+            assert_eq!(CALLS.get(), 1, "Done の後（キャンセル: {cancel}）");
+        }
+    }
+
+    /// キャンセルしても、検索スレッドは処理中のファイルを終えるまで動いている。再描画が止まると、
+    /// 次の操作があるまで Done を受け取れず、`memory::release_unused` も呼ばれない。
+    #[test]
+    fn keeps_repainting_after_cancel_until_done_arrives() {
+        fn repaint_delay(h: &egui_kittest::Harness<'_, AppState>) -> std::time::Duration {
+            h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay
+        }
+        let mut state = state_with_one_excel_hit();
+        let tx = state.search.open_channel_for_test();
+        state.cancel_search();
+        let mut h = app_harness(default_window(), state);
+        // 起動直後のレイアウトとアニメーションによる再描画が終わるまで進める
+        h.run_steps(60);
+        let limit = std::time::Duration::from_millis(100);
+        assert!(
+            repaint_delay(&h) <= limit,
+            "Done を待つ間の再描画までの時間: {:?}",
+            repaint_delay(&h)
+        );
+
+        tx.send(SearchMsg::Done).unwrap();
+        h.run_steps(60);
+        assert!(h.state().search.search_done);
+        assert!(
+            repaint_delay(&h) > limit,
+            "Done の後も再描画が続いている: {:?}",
+            repaint_delay(&h)
+        );
     }
 
     #[test]

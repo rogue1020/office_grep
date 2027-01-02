@@ -103,7 +103,7 @@ cargo build --release
 **必要環境:**
 - Rust 1.100 以上
 - Windows（Windows 10 以降推奨）
-- Visual Studio Build Tools（C コンパイラ、`winreg` クレートのビルドに必要）
+- Visual Studio Build Tools（C コンパイラ、`winreg` と `mimalloc` クレートのビルドに必要）
 
 詳細は [CONTRIBUTING.md](CONTRIBUTING.md) を参照してください。
 
