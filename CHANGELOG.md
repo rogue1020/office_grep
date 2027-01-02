@@ -2,6 +2,26 @@
 
 ---
 
+## 2027-01-02 CI の二重コンパイルをなくし、calamine 0.41 と互換更新を入れた
+
+**背景:** CI の Build（`cargo build`）と Test（`cargo test`）で、dev-dependencies の feature の有無が変わり、`pdf_oxide` や `eframe` などを 2 回コンパイルしていた。依存が変わった回の `check` ジョブは約 10 分かかり、そのうち約 3 分 30 秒が Test での再コンパイルだった（`docs/PERFORMANCE.md`「テスト実行時間」）。
+
+**変更:**
+
+- CI の Build を `cargo build --all-targets` にした。配布するビルドと同じ feature でコンパイルできることは、`cargo check` のステップで確かめる。
+- CI のキャッシュの保存を main だけにした。PR で保存したキャッシュはその PR でしか使えず、リポジトリの上限（10 GB）を圧迫するため。
+- calamine を 0.40 から 0.41 に上げた。.xls の途中で切れたレコードなどでのパニックが直った。BIFF5 以前（Excel 95 以前）の .xls で、表示形式を読み違えて日付と判定されていた数値セルは、格納された数値で検索されるようになった。
+- semver 互換の依存をまとめて更新した（`cc`・`thiserror`・`uuid`・`zstd` など）。`pdf_oxide` は 0.3.78 のままにした（新しい 0.3.83 の試用で、120 ページの PDF の検索が遅くなったため）。
+- calamine の組み込み書式の扱いについて、実装と食い違っていた記述を直した（`ARCHITECTURE.md` DP-PARSER-14、`docs/KNOWN_LIMITATIONS.md`）。
+
+**トレードオフ:** 配布するビルドと同じ feature の構成では、CI はコード生成とリンクをしなくなった。その構成でリンクまで通すのは、リリースのワークフローになる。
+
+**確認:** ローカルで、`cargo build --all-targets` の後の `cargo test` が依存を再コンパイルしないことと、全テストの成功を確かめた。
+
+**未確認:** CI で短くなった時間。BIFF5 以前の .xls の変化（calamine のソースと変更履歴で確認し、実ファイルでは試していない）。
+
+---
+
 ## 2027-01-02 メモリの割り当てに mimalloc を使い、検索を速くした
 
 **変更:**
