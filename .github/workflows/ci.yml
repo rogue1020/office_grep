@@ -30,12 +30,24 @@ jobs:
           components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # PR で保存したキャッシュは、その PR でしか使えない。1 件約 1 GB あり、リポジトリの
+          # 上限（10 GB）を圧迫するので、全ブランチから読める main でだけ保存する。
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      # --all-targets を外さない。外すと dev-dependencies の feature が入らず、Test と依存クレートの
+      # feature が変わって、pdf_oxide や eframe などを Test でもう一度コンパイルすることになる。
       - name: Build
-        run: cargo build --locked
+        run: cargo build --locked --all-targets
 
       - name: Test
         run: cargo test --locked
+
+      # 上の 2 つは dev-dependencies の feature も有効になるので、製品のコードがその feature に
+      # 頼っていても通る。配布するビルドと同じ feature で、コンパイルできることを確かめる
+      # （コード生成とリンクはしない。その構成でリンクまで通すのは release.yml）。
+      - name: Check without dev-dependencies
+        run: cargo check --locked
 
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
