@@ -59,14 +59,14 @@ jobs:
         run: |
           cargo about generate about.hbs --workspace --output-file license.html
 
-      # exe だけが単体で渡ると、Apache-2.0（サードパーティクレート）と OFL 1.1
-      # （同梱フォント）が求めるライセンス文書が欠ける。ライセンス文書を exe と同じ
+      # exe だけが単体で渡ると、Apache-2.0 などのサードパーティクレートのライセンスが
+      # 求める文書が欠ける。ライセンス文書を exe と同じ
       # フォルダに入れた ZIP を配布物にする。SHA256 は ZIP 自体のハッシュ。
       - name: Package
         run: |
           dir="office_grep-${GITHUB_REF_NAME}-windows-x64"
           mkdir "$dir"
-          cp target/release/office_grep.exe LICENSE-MIT LICENSE-APACHE license.html THIRD_PARTY_NOTICES.txt assets/NotoSansJP-OFL.txt "$dir/"
+          cp target/release/office_grep.exe LICENSE-MIT LICENSE-APACHE license.html THIRD_PARTY_NOTICES.txt "$dir/"
           7z a -tzip "$dir.zip" "$dir"
           sha256sum "$dir.zip" > SHA256SUMS.txt
           cat SHA256SUMS.txt

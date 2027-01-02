@@ -214,8 +214,8 @@ egui_kittest でウィンドウのレイアウト回帰とウィジェットの 
 **共通部品は `crates/gui/src/test_support.rs`（`#[cfg(test)]`）にある。** 各モジュールの
 テストはここから使う。主なもの:
 
-- `app_harness(size, state)`: ハーネスを組み立てる。本番と同じフォント
-  （`theme::configure_context`）を積み、`with_size` でウィンドウサイズを固定する。
+- `app_harness(size, state)`: ハーネスを組み立てる。本番と同じ設定
+  （`theme::configure_context`。日本語フォントだけは `assets/NotoSansJP.ttf`。`ARCHITECTURE.md` DP-UI-18）を積み、`with_size` でウィンドウサイズを固定する。
 - `default_window()` / `min_window()`: サイズ。`app.rs` の `DEFAULT_WINDOW_SIZE` /
   `MIN_WINDOW_SIZE` と同一（テスト側に literal を書かない）。
 - `state_with_hits(&[(ファイル名, 件数)])`: 各ファイルに n 件ずつヒットを積んだ完了済みの状態。

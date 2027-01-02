@@ -7,6 +7,7 @@ mod memory;
 mod results_toolbar;
 mod results_view;
 mod startup_error;
+mod system_fonts;
 #[cfg(test)]
 mod test_support;
 mod theme;

@@ -3175,7 +3175,7 @@ mod tests {
     /// ヘッダーは `ui.button()` 描画なので左右の button_padding を伴い、
     /// ソート中の列にはさらにインジケータ（" ▼"）が付く。目測や
     /// 「全角 1 文字 = フォントサイズ px」という概算では取りこぼすため、
-    /// 本番と同一のフォント（NotoSansJP）とテキストスタイルで galley を実測する。
+    /// テスト用の日本語フォント（NotoSansJP）と本番のテキストスタイルで galley を実測する。
     #[test]
     fn default_column_widths_fit_their_headers() {
         let ctx = egui::Context::default();

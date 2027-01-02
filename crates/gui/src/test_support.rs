@@ -1,7 +1,7 @@
 //! kittest の共通ハーネスと fixture（テスト専用）。各 UI モジュールのテストから使う。
 use crate::app::{AppState, DEFAULT_WINDOW_SIZE, MIN_WINDOW_SIZE, draw_app};
 
-/// 本番と同じフォント・配色を積んだハーネスを組み立てる。
+/// 本番と同じ設定を適用したハーネスを組み立てる（日本語フォントだけはテスト用の NotoSansJP）。
 ///
 /// `configure_fonts_and_text_styles` はフォントアトラスを作り直すので、
 /// 毎フレーム呼ぶと遅く不安定になる。初回フレームだけ実行する。

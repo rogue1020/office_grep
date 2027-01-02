@@ -69,10 +69,11 @@ office_grep/                  ← workspace root ＝ office_grep (lib)
   src/lib.rs                  18 モジュール
   tests/integration/          統合テスト（main.rs が束ねる 1 バイナリ。共通ヘルパーは common.rs）
   tests/match_memory.rs       照合で確保するメモリの量のテスト（単独のバイナリ）
-  assets/                     埋め込みフォント
+  assets/                     テスト用の日本語フォントとそのライセンス（exe には含めない。DP-UI-18）
   crates/gui/src/             main.rs / app.rs / input_panel.rs / results_toolbar.rs /
                               results_view.rs / detail_pane.rs / theme.rs / widgets.rs /
-                              startup_error.rs / memory.rs / test_support.rs（#[cfg(test)]）
+                              startup_error.rs / memory.rs / system_fonts.rs /
+                              test_support.rs（#[cfg(test)]）
 ```
 
 **分割の理由**（2026-08-28 実測、数値は今後の変更で増減する）: 分割前は `src/main.rs` が `src/lib.rs` と同じ全モジュールを `mod` で
@@ -172,7 +173,7 @@ main.rs
 | egui-notify | トースト通知ウィジェット（検索完了・保存成功・保存エラー・コピー）。自前実装はアニメーション/スタッキング実装コストが高く、外部クレートに委ねる方が合理的（2026-07-23 検討・現状維持） |
 | egui_table | 仮想スクロールテーブル（rerun-io 製。結果テーブル・全件連続表示）。仮想スクロールの自作は高コストで代替クレートも実質デファクトのため代替なし（2026-07-23 検討・現状維持） |
 | rfd | ネイティブのファイル/フォルダ選択ダイアログと、起動失敗のメッセージ（DP-UI-13） |
-| windows-sys | 結果を保存するときの置き換え・削除の確認（`confirm_overwrite()`）。`rfd::MessageDialog` は既定のボタンを選べないため、`MessageBoxW` を `MB_DEFBUTTON2` 付きで直接呼ぶ。ファイル・フォルダを開く処理（`shell_open.rs`。DP-UI-14）でも使う。`rfd` と同じ系列の版に揃える |
+| windows-sys | 結果を保存するときの置き換え・削除の確認（`confirm_overwrite()`）。`rfd::MessageDialog` は既定のボタンを選べないため、`MessageBoxW` を `MB_DEFBUTTON2` 付きで直接呼ぶ。ファイル・フォルダを開く処理（`shell_open.rs`。DP-UI-14）と、フォントフォルダの取得（`system_fonts.rs`。DP-UI-18）でも使う。`rfd` と同じ系列の版に揃える |
 | mimalloc | GUI の exe のメモリの割り当て（DP-ASYNC-3）。C のソースを同梱し、ビルド時にコンパイルする |
 | zip | ZIP展開（Office形式はすべてZIPベース） |
 | quick-xml | XLSX/DOCX/PPTX の XMLストリーム解析（属性値の読み方は DP-XML-10）。直接依存は `encoding` feature なし。0.42 で全 API が `&[u8]` から `&str` ベースへ移行したため、タグ名比較は `local_name().as_ref() == "tag"`（文字列リテラル）で書く。0.41 以前の `b"tag"` 形式は使わない。`fastxml`（DOM/XPath/XSD検証ライブラリ）・`anyxml`（SAX/StAX/DOM/XPathを備えるフル仕様準拠パーサー）への置き換えを検討したが、fastxml は内部で `quick-xml ^0.37` をラップしているだけで quick-xml 依存自体は解消されず（直接依存の0.42・間接依存の0.41に続く3世代目の quick-xml が増えるだけ）、anyxml は初版公開が2025年と日が浅い新興クレート（最新の0.15.0も2026-08-31公開。累計DL数が quick-xml の桁違いに少なく実績なし）かつ `anyxml-datetime`/`anyxml-base64` 等 office_grep の用途に不要な子クレート群を引き込むため、いずれも不採用。`libxml`（libxml2 への FFI バインディング）も検討したが、C言語実装のため `.cargo/config.toml` の `crt-static` によるセットアップ不要のシングルバイナリ配布方針と衝突し、ビルドに `vcpkg`/`bindgen`(Clang/LLVM) が新たに必要になる上、safe Rust で得ていたメモリ安全性の保証も弱まるため不採用（2026-09-14 検討） |
@@ -1018,7 +1019,7 @@ egui_table はこの線（列幅のつまみ）を `noninteractive.bg_stroke` �
 `table_column_line_is_softer_than_outlines_but_visible` が値を、`column_lines_use_the_table_line_color` が実際に
 描かれた縦線の色を固定する。
 
-UI の記号は、同梱フォント（`assets/NotoSansJP.ttf`）か egui の既定フォントに字形のあるものに限る（無い字は □ で描かれる）。`theme.rs` のテスト `ui_symbols_have_glyphs` が、本番コードの文字列リテラルから記号を集めて字形の有無を検査する。
+UI の記号は、実行時に読み込む日本語フォントの候補（DP-UI-18）のどれを使っても、egui の既定フォントと合わせて字形のあるものに限る（無い字は □ で描かれる）。`theme.rs` のテスト `ui_symbols_have_glyphs` と `ui_symbols_have_glyphs_with_each_installed_font` が、本番コードの文字列リテラルから記号を集めて字形の有無を検査する。後者は、テストを実行する PC に無いフォントを飛ばす。
 
 `theme.rs` の `#[cfg(test)]` テストが WCAG（Web Content Accessibility Guidelines）のコントラスト比基準を検証する（通常テキスト 4.5:1、
 UI コンポーネント境界 3:1）。半透明色は `blend_over()` で背景と合成してから測る。
@@ -1857,10 +1858,10 @@ TextEdit の内側の余白は、0.36 ではウィジェット内の固定値 `(
 **トレードオフ**: 戻すのは行の `Ui` だけで、セルはそれを継いでからセルの矩形に縮めるので、セルの外へははみ出さない。0.11 がクリップを狭めた理由である、端を越えたスクロール（ラバーバンド）中の隙間には、行の帯が描かれることがある（Windows のホイールでは起きず、タッチのドラッグだけ）。
 **回帰テスト**: `double_click_on_a_column_border_does_not_open_the_file`、`focused_group_header_file_name_keeps_focus_when_the_folder_name_toggles`。
 
-#### DP-UI-12: **同梱の日本語フォントは太さ（`wght`）を明示する**
+#### DP-UI-12: **Noto Sans JP は太さ（`wght`）を明示する**
 
-**結論**: `assets/NotoSansJP.ttf` は可変フォントで、既定の太さは最も細い wght 100（Thin）。`theme.rs::noto_sans_jp` が `FontTweak::coords` で wght 400（Regular）を指定する。
-**壊れ方**: 指定しないと、同梱フォントで描く字（主に日本語）が極細になる。欧文は egui 既定のフォント（Ubuntu-Light、Hack）で描かれるので太さが変わらず、差に気づきにくい。ライトテーマでは特に読みにくい。`theme.rs` のコントラスト比のテストは色の値だけを見るので、この問題を検出できない。
+**結論**: Windows の `NotoSansJP-VF.ttf` は可変フォントで、既定の太さは最も細い wght 100（Thin）。`system_fonts.rs::CANDIDATES` の `weight` で wght 400（Regular）を指定し、`Candidate::font_data` が `FontTweak::coords` に入れる。
+**壊れ方**: 指定しないと、このフォントで描く字（主に日本語）が極細になる。欧文は egui 既定のフォント（Ubuntu-Light、Hack）で描かれるので太さが変わらず、差に気づきにくい。ライトテーマでは特に読みにくい。`theme.rs` のコントラスト比のテストは色の値だけを見るので、この問題を検出できない。
 **トレードオフ**: フォントの設定はテーマ共通なので、ダークテーマの日本語も太くなり、Ubuntu-Light より重く見える。
 **太さを変えるとき**: 文字送りは太さで変わりうる（HVAR あり）。wght 100 → 400 で GUI のソースに現れる字の幅は変わらないことを確認済みだが、ベトナム語のラテン文字など文書側の一部の字は変わる。行の高さは変わらない（MVAR なし）。
 **回帰テスト**: `japanese_font_is_drawn_heavier_than_the_thin_default_weight`。
@@ -1910,6 +1911,17 @@ TextEdit の内側の余白は、0.36 ではウィジェット内の固定値 `(
 **開閉する部品**: `set_expanded` で開閉状態を付けた部品には、UI Automation の `Invoke` が公開されず、操作は `Expand` / `Collapse` で届く。egui 0.37 はこの 2 つを処理しないので、部品の側で `has_accesskit_action_request` を見て開閉する。要求は次のフレームでまとめて処理されるので、複数の部品への要求が同じフレームに届いても、すべて反映する。処理しないと、状態は読めても操作できない部品になる。
 **コスト**: 2026-12-28 の release の実測で、exe は 29.9 MB から 30.4 MB になった。10 万件の結果をスクロールしたときの CPU 時間は、操作 1 回あたり 2.2〜3.1 ms から 4.2〜5.6 ms に増え、ウィンドウの応答時間（中央値 7〜8 ms）は変わらなかった。egui は UI Automation のクライアントが接続するまでノードを作らないが、この計測ではクライアントの接続を排除しておらず、接続が無いときの CPU 時間は分けて測れていない。ノードは表示中の行の分だけ作られる（10 万件で約 100 個）。
 **回帰テスト**: `results_toolbar.rs` の `assistive_technology_can_expand_and_collapse_a_header` / `requests_to_several_headers_in_one_frame_all_take_effect` / `assistive_technology_can_expand_a_header_outside_the_visible_rows`。feature の有無はテストで検出できないので、exe で確かめる。
+
+#### DP-UI-18: **日本語フォントは exe に同梱せず、Windows のフォントを優先順に読み込む**（`system_fonts.rs` / `theme.rs::font_definitions`）
+
+**結論**: Noto Sans JP、BIZ UDPGothic、Yu Gothic UI、MS PGothic の順に試し、使えるものを登録する。BIZ UDPGothic は収録字数が約 11,600 と少ないので、次に使える候補も登録して不足する字を補う。それ以外の候補は、1 つ登録したら打ち切る。同梱していた約 9.6MB の分だけ exe が小さくなる（実測は `docs/PERFORMANCE.md`「日本語フォントの読み込み」）。
+**順序の理由**: Noto Sans JP は、以前同梱していたフォントと同じ書体なので先頭に置く。BIZ UDPGothic は、egui で描いて見比べたときに Noto Sans JP に近い濃さだった。Microsoft のフォント一覧では、Yu Gothic と MS Gothic は Windows 10 と 11 の標準のフォントで、BIZ UDPGothic は日本語の追加フォント。Noto Sans JP は一覧に載っていないので、入っている前提にしない。メイリオは、egui で描くと欧文と上下にずれ、日本語の追加フォントでもあるので候補に入れていない。
+**壊れ方**: epaint は解析できないフォントを登録すると panic する（0.37.0 の `family.rs`）。そのため、登録の前に `has_glyphs` がそのフォントだけで「あ」「漢」をレイアウトし、panic するもの、字形の無いものを飛ばす。`catch_unwind` を使うので、リリースのプロファイルを `panic = "abort"` にすると、壊れたフォントで起動できなくなる。打ち切らずに 4 つとも読むと、フォントのデータだけで約 38MB のメモリを使う。
+**検出できない壊れ方**: Noto Sans JP のファイルの後半だけが欠けていると、字形は読めるので飛ばされず、太さの指定が効かない極細の字で表示される（2027-01-02 に、ファイルを途中で切って確認）。起動はでき、Windows のフォントが途中で欠けることはまれなので、検査を足していない。
+**フォルダの求め方**: `GetSystemWindowsDirectoryW` の結果に `Fonts` を付ける。環境変数 `windir`・`SystemRoot` は、起動する側が別のフォルダに差し替えられるので使わない。1 ファイルの上限は 64MB。
+**トレードオフ**: 日本語の見た目が PC によって変わる。4 つとも使えない PC では日本語が □ になる（起動はする）。フォントのデータをヒープに読むので、起動直後のメモリが増える。
+**テスト用のフォント**: 列幅などのテストの結果が PC のフォントで変わらないように、`#[cfg(test)]` では `assets/NotoSansJP.ttf` を使う。ほかの候補を使ったときの画面の収まりは、自動テストでは検査していない。
+**回帰テスト**: `system_fonts.rs` の `loading_stops_after_a_font_that_needs_no_supplement` / `unusable_fonts_are_skipped`、`theme.rs` の `default_fonts_are_used_when_no_japanese_font_is_usable`。
 
 ### ビルド・依存管理
 

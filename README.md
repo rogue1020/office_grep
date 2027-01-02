@@ -121,7 +121,6 @@ OfficeGrep 自身のソースコードは **MIT OR Apache-2.0** のデュアル�
 - `LICENSE-MIT` / `LICENSE-APACHE`: OfficeGrep 自身のライセンス
 - `license.html`: サードパーティクレートのライセンス（リリースビルド時に生成）
 - `THIRD_PARTY_NOTICES.txt`: 依存クレートが取り込んでいる他プロジェクトのコードの表示（`subsetter` が取り込んだコードの MIT と、AccessKit が取り込んだ Chromium のコードの BSD。それぞれの配布元の文書から転記）
-- `NotoSansJP-OFL.txt`: 埋め込みフォントのライセンス（SIL OFL 1.1。[assets/NotoSansJP-OFL.txt](assets/NotoSansJP-OFL.txt) と同じもの）
 
 ZIP のハッシュ（SHA256）は、同じ Release の `SHA256SUMS.txt` で確認できます。
 

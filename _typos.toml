@@ -9,6 +9,8 @@ extend-ignore-re = [
   'fo:[a-z]',
   # NFD テストの文字列 "caf\u{e9}"
   'caf\\u\{e9\}',
+  # TrueType のテーブル名（字形の開始位置の表）
+  'b"loca"',
 ]
 
 [default.extend-words]

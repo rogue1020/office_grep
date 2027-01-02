@@ -9,42 +9,56 @@
 
 use egui::Color32;
 
+use crate::system_fonts;
+
 /// CUDO 推奨の緑 (#03AF7A)。P型/D型でも「緑」として識別しやすい。
 pub const CUD_GREEN: Color32 = Color32::from_rgb(3, 175, 122);
 
 /// 結果テーブル本文のフォントサイズ。
 ///
-/// `TextStyle::Body` と揃える。日本語（NotoSansJP）は同ポイントでも欧文より
+/// `TextStyle::Body` と揃える。日本語フォントは同ポイントでも欧文より
 /// 字面が小さく見えるため、最も長時間読まれるテーブルだけ小さいのは逆行する。
 pub const TABLE_FONT_SIZE: f32 = 14.0;
 
-/// 同梱の日本語フォント。可変フォントで既定の太さは Thin（wght 100）なので、Regular を指定する。
-fn noto_sans_jp() -> egui::FontData {
-    egui::FontData::from_static(include_bytes!("../../../assets/NotoSansJP.ttf")).tweak(
-        egui::FontTweak {
-            coords: egui::epaint::text::VariationCoords::new([(b"wght", 400.0)]),
-            ..Default::default()
-        },
-    )
+/// egui の既定フォントに、日本語フォントを優先順に足した定義を作る。
+/// Proportional では欧文フォントの次、Monospace では末尾に入れる。
+fn font_definitions_from(japanese: Vec<(String, egui::FontData)>) -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::default();
+    for (position, (name, data)) in japanese.into_iter().enumerate() {
+        fonts.font_data.insert(name.clone(), data.into());
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .insert(1 + position, name.clone());
+        fonts
+            .families
+            .entry(egui::FontFamily::Monospace)
+            .or_default()
+            .push(name);
+    }
+    fonts
 }
 
-/// 本番で登録するフォント定義。
+/// 本番で登録するフォント定義。日本語フォントは Windows のものを読み込み、
+/// 1 つも使えなければ egui の既定のままにする。
+#[cfg(not(test))]
 fn font_definitions() -> egui::FontDefinitions {
-    let mut fonts = egui::FontDefinitions::default();
-    fonts
-        .font_data
-        .insert("NotoSansJP".to_owned(), noto_sans_jp().into());
-    fonts
-        .families
-        .entry(egui::FontFamily::Proportional)
-        .or_default()
-        .insert(1, "NotoSansJP".to_owned());
-    fonts
-        .families
-        .entry(egui::FontFamily::Monospace)
-        .or_default()
-        .push("NotoSansJP".to_owned());
-    fonts
+    let japanese = system_fonts::windows_fonts_dir()
+        .map(|dir| system_fonts::load(&dir, &system_fonts::CANDIDATES))
+        .unwrap_or_default();
+    font_definitions_from(japanese)
+}
+
+/// テストで登録するフォント定義。テストの結果が PC に入っているフォントで変わらないように、
+/// リポジトリの NotoSansJP を使う。本番のビルドには含まれない。
+#[cfg(test)]
+fn font_definitions() -> egui::FontDefinitions {
+    let noto = &system_fonts::CANDIDATES[0];
+    let data = noto.font_data(egui::FontData::from_static(include_bytes!(
+        "../../../assets/NotoSansJP.ttf"
+    )));
+    font_definitions_from(vec![(noto.name.to_owned(), data)])
 }
 
 /// フォントとテキストスタイルを登録する。
@@ -372,7 +386,7 @@ mod tests {
         ink(&fonts) - before
     }
 
-    /// 同梱フォントの既定は Thin なので、太さの指定が本番のフォント定義から抜けたり、
+    /// NotoSansJP の既定の太さは Thin なので、太さの指定が本番のフォント定義から抜けたり、
     /// 描画に効かなくなったりすると、日本語のインクの量が既定と同じになる。
     #[test]
     fn japanese_font_is_drawn_heavier_than_the_thin_default_weight() {
@@ -411,7 +425,7 @@ mod tests {
             ),
             ("main.rs", include_str!("main.rs")),
         ];
-        // 日本語として同梱フォントで描ける範囲（記号ではなく本文の文字）。
+        // 日本語フォントで描ける範囲（記号ではなく本文の文字）。
         let is_text = |c: char| {
             c.is_ascii()
                 || matches!(c as u32,
@@ -453,11 +467,77 @@ mod tests {
     }
 
     /// UI に出す記号（本番コードの文字列リテラルから自動で集める）のすべてに、
-    /// 本番と同じフォント構成で字形があること。無いと □ で描かれる。
+    /// テストで使うフォント構成（NotoSansJP）で字形があること。無いと □ で描かれる。
     #[test]
     fn ui_symbols_have_glyphs() {
+        assert_ui_symbols_have_glyphs(font_definitions(), "NotoSansJP");
+    }
+
+    /// 実行時に読み込む候補のそれぞれでも、UI の記号に字形があること。
+    /// この PC に無いフォントの組は飛ばす。
+    #[test]
+    fn ui_symbols_have_glyphs_with_each_installed_font() {
+        let [noto, biz, yu_gothic, ms_gothic] = &system_fonts::CANDIDATES;
+        let dir = system_fonts::windows_fonts_dir().expect("フォントフォルダ");
+        // BIZ UDPGothic は単独では使わないので、補完する Yu Gothic UI と組み合わせる。
+        for set in [&[noto][..], &[biz, yu_gothic], &[yu_gothic], &[ms_gothic]] {
+            if let Some(absent) = set.iter().find(|c| !dir.join(c.file).exists()) {
+                eprintln!("{} がこの PC に無いので飛ばす", absent.file);
+                continue;
+            }
+            let japanese: Vec<_> = set
+                .iter()
+                .flat_map(|c| system_fonts::load(&dir, std::slice::from_ref(*c)))
+                .collect();
+            let label = set.iter().map(|c| c.name).collect::<Vec<_>>().join(" + ");
+            assert_eq!(japanese.len(), set.len(), "{label}: 読み込めない");
+            assert_ui_symbols_have_glyphs(font_definitions_from(japanese), &label);
+        }
+    }
+
+    #[test]
+    fn japanese_fonts_are_registered_in_priority_order() {
+        let data = || egui::FontData::from_static(&[]);
+        let fonts = font_definitions_from(vec![
+            ("first".to_owned(), data()),
+            ("second".to_owned(), data()),
+        ]);
+        let default = egui::FontDefinitions::default();
+        let mut proportional = default.families[&egui::FontFamily::Proportional].clone();
+        proportional.splice(1..1, ["first".to_owned(), "second".to_owned()]);
+        let mut monospace = default.families[&egui::FontFamily::Monospace].clone();
+        monospace.extend(["first".to_owned(), "second".to_owned()]);
+        assert_eq!(
+            fonts.families[&egui::FontFamily::Proportional],
+            proportional
+        );
+        assert_eq!(fonts.families[&egui::FontFamily::Monospace], monospace);
+    }
+
+    /// 日本語フォントが 1 つも使えないときは egui の既定のままで、日本語を含む画面を描いても
+    /// panic しない。
+    #[test]
+    fn default_fonts_are_used_when_no_japanese_font_is_usable() {
+        let dir = tempfile::tempdir().unwrap();
+        for candidate in &system_fonts::CANDIDATES {
+            std::fs::write(dir.path().join(candidate.file), b"broken").unwrap();
+        }
+        let fonts =
+            font_definitions_from(system_fonts::load(dir.path(), &system_fonts::CANDIDATES));
+        assert_eq!(fonts, egui::FontDefinitions::default());
         let ctx = egui::Context::default();
-        configure_fonts_and_text_styles(&ctx);
+        ctx.set_fonts(fonts);
+        ctx.run_ui(Default::default(), |ui| {
+            ui.label("日本語の検索結果");
+            ui.monospace("日本語の検索結果");
+        })
+        .textures_delta
+        .clear();
+    }
+
+    fn assert_ui_symbols_have_glyphs(definitions: egui::FontDefinitions, label: &str) {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(definitions);
         // フォントの登録は次の pass の開始時に反映される。
         let mut out = ctx.run_ui(Default::default(), |_| {});
         out.textures_delta.clear(); // 破棄時の未処理チェックを避ける
@@ -517,7 +597,7 @@ mod tests {
             .clear();
         assert!(
             missing.is_empty(),
-            "字形が無く □ で描かれる記号: {missing:#?}"
+            "{label}: 字形が無く □ で描かれる記号: {missing:#?}"
         );
     }
 
