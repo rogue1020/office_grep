@@ -50,7 +50,7 @@ egui_table  = "0.11"
 mimalloc    = "3"
 rfd         = "0.18"
 # rfd と同じ系列に揃える。ここの feature は両クレートで使う分だけにし、残りは各メンバーで足す
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 # --- dev ---
 tempfile      = "3"
