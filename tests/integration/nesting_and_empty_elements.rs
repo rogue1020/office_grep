@@ -799,3 +799,203 @@ fn odt_empty_hidden_text_inside_hidden_text_keeps_exclusion() {
         [hit("本文", "段落 1", "KEYc")]
     );
 }
+
+// ─── `mc:AlternateContent` の重複 ────────────────────────────────
+
+const MC_NS: &str = r#"xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:v="urn:schemas-microsoft-com:vml""#;
+
+/// Word と同じ構造の、`mc:Choice`（DrawingML）と `mc:Fallback`（VML）のテキストボックスを持つ run
+fn alternate_txbx_run(choice: &str, fallback: &str) -> String {
+    format!(
+        r#"<w:r><mc:AlternateContent {MC_NS}><mc:Choice Requires="wps"><w:drawing><wps:txbx><w:txbxContent>{choice}</w:txbxContent></wps:txbx></w:drawing></mc:Choice><mc:Fallback><w:pict><v:shape><v:textbox><w:txbxContent>{fallback}</w:txbxContent></v:textbox></v:shape></w:pict></mc:Fallback></mc:AlternateContent></w:r>"#
+    )
+}
+
+fn docx_body_hits(body: &str) -> Vec<Hit> {
+    search("docx", &docx_parts(body), "KEY", &default_criteria())
+}
+
+#[test]
+fn docx_fallback_same_as_choice_is_not_repeated() {
+    let inner = wp("KEY箱1") + &wp("KEY箱2");
+    let body = format!(
+        "<w:p><w:r><w:t>KEY前</w:t></w:r>{}<w:r><w:t>後</w:t></w:r></w:p>{}",
+        alternate_txbx_run(&inner, &inner),
+        wp("KEY次")
+    );
+    assert_eq!(
+        docx_body_hits(&body),
+        [
+            hit("本文", "段落1", "KEY箱1"),
+            hit("本文", "段落2", "KEY箱2"),
+            hit("本文", "段落3", "KEY前後"),
+            hit("本文", "段落4", "KEY次"),
+            hit("本文", "テキストボックス", "KEY箱1KEY箱2"),
+        ]
+    );
+}
+
+#[test]
+fn docx_fallback_different_from_choice_is_kept() {
+    for (choice, fallback, expected) in [
+        (String::new(), wp("KEY旧"), vec!["KEY旧", "KEY外"]),
+        (wp("KEY新"), wp("KEY旧"), vec!["KEY新", "KEY旧", "KEY外"]),
+        // 一部だけ同じときは、すべて残す
+        (
+            wp("KEY新"),
+            wp("KEY新") + &wp("KEY旧"),
+            vec!["KEY新", "KEY新", "KEY旧", "KEY外"],
+        ),
+    ] {
+        let body = format!(
+            "<w:p>{}<w:r><w:t>KEY外</w:t></w:r></w:p>",
+            alternate_txbx_run(&choice, &fallback)
+        );
+        assert_eq!(docx_body_values(&body, &default_criteria()), expected);
+    }
+}
+
+#[test]
+fn docx_fallback_text_in_run_is_kept_when_choice_has_no_text() {
+    // 文字を属性のコードで表す `w16se:symEx`（絵文字）は読まないので、`Fallback` の `w:t` を残す
+    let body = format!(
+        r#"<w:p><w:r><w:t>KEY</w:t></w:r><w:r><mc:AlternateContent {MC_NS}><mc:Choice Requires="w16se"><w16se:symEx xmlns:w16se="http://schemas.microsoft.com/office/word/2015/wordml/symex" w16se:font="Segoe UI Emoji" w16se:char="1F60A"/></mc:Choice><mc:Fallback><w:t>😊</w:t></mc:Fallback></mc:AlternateContent></w:r></w:p>"#
+    );
+    assert_eq!(docx_body_values(&body, &default_criteria()), ["KEY😊"]);
+}
+
+#[test]
+fn docx_same_textbox_in_separate_alternate_contents_is_kept() {
+    let boxed = alternate_txbx_run(&wp("KEY箱"), &wp("KEY箱"));
+    // 2 つ目は Fallback しか持たない。1 つ目の Choice と比べてはならない
+    let fallback_only = format!(
+        "<w:r><mc:AlternateContent {MC_NS}><mc:Fallback><w:pict><v:textbox><w:txbxContent>{}</w:txbxContent></v:textbox></w:pict></mc:Fallback></mc:AlternateContent></w:r>",
+        wp("KEY箱")
+    );
+    assert_eq!(
+        docx_body_values(
+            &format!("<w:p>{boxed}</w:p><w:p>{boxed}</w:p><w:p>{fallback_only}</w:p>"),
+            &default_criteria()
+        ),
+        ["KEY箱", "KEY箱", "KEY箱"]
+    );
+}
+
+#[test]
+fn docx_choice_inside_fallback_does_not_remove_itself() {
+    // Fallback の中に Choice を直接置いた、不正な並び
+    let body = format!(
+        "<mc:AlternateContent {MC_NS}><mc:Fallback>{}<mc:Choice>{}</mc:Choice></mc:Fallback></mc:AlternateContent>",
+        wp("KEY1"),
+        wp("KEY2")
+    );
+    assert_eq!(
+        docx_body_values(&body, &default_criteria()),
+        ["KEY1", "KEY2"]
+    );
+}
+
+#[test]
+fn docx_nested_alternate_content_is_not_repeated() {
+    let inner = format!(
+        "<w:p>{}</w:p>",
+        alternate_txbx_run(&wp("KEY内"), &wp("KEY内"))
+    );
+    let body = format!("<w:p>{}</w:p>", alternate_txbx_run(&inner, &inner));
+    assert_eq!(docx_body_values(&body, &default_criteria()), ["KEY内"]);
+}
+
+#[test]
+fn docx_table_in_fallback_same_as_choice_is_not_repeated() {
+    let table = |t: &str| format!("<w:tbl><w:tr><w:tc>{}</w:tc></w:tr></w:tbl>", wp(t));
+    let body = |choice: &str, fallback: &str| {
+        format!(
+            "{}<w:p>{}</w:p>{}",
+            table("KEY先"),
+            alternate_txbx_run(&table(choice), &table(fallback)),
+            table("KEY後")
+        )
+    };
+    let cells = |body: &str| -> Vec<(String, String)> {
+        docx_body_hits(body)
+            .into_iter()
+            .filter(|h| h.1.starts_with('表'))
+            .map(|h| (h.1, h.2))
+            .collect()
+    };
+    let cell = |n: usize, t: &str| (format!("表{n}[行1列1]"), t.to_string());
+    assert_eq!(
+        cells(&body("KEY箱", "KEY箱")),
+        [cell(1, "KEY先"), cell(2, "KEY箱"), cell(3, "KEY後")]
+    );
+    assert_eq!(
+        cells(&body("KEY新", "KEY旧")),
+        [
+            cell(1, "KEY先"),
+            cell(2, "KEY新"),
+            cell(3, "KEY旧"),
+            cell(4, "KEY後")
+        ]
+    );
+}
+
+#[test]
+fn docx_table_in_textbox_in_cell_keeps_outer_cell_position() {
+    let table = |t: &str| format!("<w:tbl><w:tr><w:tc>{}</w:tc></w:tr></w:tbl>", wp(t));
+    let body = |choice: &str, fallback: &str| {
+        format!(
+            "<w:tbl><w:tr><w:tc>{}</w:tc><w:tc><w:p><w:r><w:t>KEY前</w:t></w:r>{}<w:r><w:t>後</w:t></w:r></w:p></w:tc><w:tc>{}</w:tc></w:tr></w:tbl>{}",
+            wp("KEY左"),
+            alternate_txbx_run(&table(choice), &table(fallback)),
+            wp("KEY右"),
+            table("KEY次")
+        )
+    };
+    let cells = |body: &str| -> Vec<(String, String)> {
+        docx_body_hits(body)
+            .into_iter()
+            .filter(|h| h.1.starts_with('表'))
+            .map(|h| (h.1, h.2))
+            .collect()
+    };
+    let cell = |at: &str, t: &str| (at.to_string(), t.to_string());
+    let left = cell("表1[行1列1]", "KEY左");
+    let rest = [
+        cell("表1[行1列2]", "KEY前後"),
+        cell("表1[行1列3]", "KEY右"),
+        cell("表2[行1列1]", "KEY次"),
+    ];
+    let same = [
+        vec![left.clone(), cell("表1[行1列1]", "KEY箱")],
+        rest.to_vec(),
+    ]
+    .concat();
+    assert_eq!(cells(&body("KEY箱", "KEY箱")), same);
+    let different = [
+        vec![
+            left,
+            cell("表1[行1列1]", "KEY新"),
+            cell("表1[行1列1]", "KEY旧"),
+        ],
+        rest.to_vec(),
+    ]
+    .concat();
+    assert_eq!(cells(&body("KEY新", "KEY旧")), different);
+}
+
+#[test]
+fn docx_header_fallback_same_as_choice_is_not_repeated() {
+    let mut parts = docx_parts(&wp("本文"));
+    parts.push((
+        "word/header1.xml",
+        format!(
+            r#"<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><w:p>{}</w:p></w:hdr>"#,
+            alternate_txbx_run(&wp("KEY箱"), &wp("KEY箱"))
+        ),
+    ));
+    let values: Vec<String> = search("docx", &parts, "KEY", &default_criteria())
+        .into_iter()
+        .map(|h| h.2)
+        .collect();
+    assert_eq!(values, ["KEY箱"]);
+}

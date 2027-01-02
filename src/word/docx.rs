@@ -1,6 +1,7 @@
 use quick_xml::events::{BytesEnd, BytesStart};
 use regex::Regex;
 use std::collections::HashSet;
+use std::ops::Range;
 use std::path::Path;
 use zip::ZipArchive;
 
@@ -14,6 +15,74 @@ use crate::xml_util::{
 };
 use crate::zip_util::{Archive, MAX_TOTAL_BYTES, PartFailures, read_package_doc_props};
 
+/// `mc:AlternateContent` の `mc:Choice` と `mc:Fallback` が、ハンドラーの結果のどこからどこまでかを記録する。
+///
+/// Word はテキストボックスを、新しい形式（`Choice`）と古い形式（`Fallback`）の両方で書くので、
+/// 同じ内容が 2 回集まる。ハンドラーは `Fallback` の終了で両方の範囲を比べ、同じなら `Fallback` の分を捨てる。
+/// `Fallback` にしか文字がないこともあるので、`Choice` があるだけでは捨てない
+/// （`ARCHITECTURE.md` DP-XML-18）。
+///
+/// `M` は結果の位置。捨てるのは残す範囲と同じ内容だけで、別の名前空間の同じ名前の要素があっても
+/// 文字は漏れない。このため `xml_ns.rs` の一覧には `AlternateContent`・`Choice` を足していない。
+struct AlternateRanges<M> {
+    /// 開いている `mc:AlternateContent` ごとの記録
+    open: Vec<AlternateFrame<M>>,
+}
+
+struct AlternateFrame<M> {
+    /// 直前の `mc:Choice` の範囲。`mc:Fallback` の終了で取り出す
+    choice: Option<Range<M>>,
+    /// 最後に始まった `mc:Choice` か `mc:Fallback` の開始位置
+    start: M,
+}
+
+impl<M: Copy + PartialOrd> AlternateRanges<M> {
+    fn new() -> Self {
+        Self { open: Vec::new() }
+    }
+
+    /// 要素の開始で呼ぶ。`now` は結果の今の位置
+    fn on_start(&mut self, local_name: &str, now: M) {
+        match local_name {
+            "AlternateContent" => self.open.push(AlternateFrame {
+                choice: None,
+                start: now,
+            }),
+            "Choice" | "Fallback" => {
+                if let Some(frame) = self.open.last_mut() {
+                    frame.start = now;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 要素の終了で呼ぶ。`mc:Fallback` の終了なら、比べる `mc:Choice` の範囲と、`mc:Fallback` の開始位置を返す
+    fn on_end(&mut self, local_name: &str, now: M) -> Option<(Range<M>, M)> {
+        match local_name {
+            "AlternateContent" => {
+                self.open.pop();
+            }
+            "Choice" => {
+                if let Some(frame) = self.open.last_mut() {
+                    frame.choice = Some(frame.start..now);
+                }
+            }
+            "Fallback" => {
+                let frame = self.open.last_mut()?;
+                // 比べるのは 1 回だけにする。`Fallback` を入れ子にした細工で、同じ範囲を何度も比べないため
+                let choice = frame.choice.take()?;
+                // `Fallback` の中に `Choice` があると範囲が重なり、残す分まで捨ててしまう
+                if choice.end <= frame.start {
+                    return Some((choice, frame.start));
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
 // 状態遷移:
 // <w:tbl>        → 段落の状態を退避し、in_table をインクリメント（ネスト対応）。0を超える間は
 //                  <w:p> を段落として扱わない（extract_table_cells 側の責務）
@@ -24,6 +93,7 @@ use crate::zip_util::{Archive, MAX_TOTAL_BYTES, PartFailures, read_package_doc_p
 //   text          → run.in_t のとき WmlRunState に蓄積
 // </w:p>         → in_table==0 のとき para_buf を paragraphs に push して、段落の状態を戻す
 // </w:tbl>       → in_table をデクリメントして、段落の状態を戻す
+// </mc:Fallback> → 中の段落が直前の <mc:Choice> と同じなら、paragraphs から捨てる
 struct ParagraphHandler {
     paragraphs: Vec<String>,
     in_para: bool,
@@ -32,6 +102,7 @@ struct ParagraphHandler {
     para_buf: TextBuffer,
     /// 入れ子に入る前の段落の状態（`in_para`, `para_buf`）
     outer: Vec<(bool, TextBuffer)>,
+    alternates: AlternateRanges<usize>,
 }
 
 impl ParagraphHandler {
@@ -43,6 +114,7 @@ impl ParagraphHandler {
             run: WmlRunState::new(filter),
             para_buf: TextBuffer::default(),
             outer: Vec::new(),
+            alternates: AlternateRanges::new(),
         }
     }
 
@@ -60,6 +132,8 @@ impl ParagraphHandler {
 
 impl XmlParseHandler for ParagraphHandler {
     fn on_start(&mut self, e: &BytesStart<'_>) {
+        self.alternates
+            .on_start(e.local_name().as_ref(), self.paragraphs.len());
         match e.local_name().as_ref() {
             "tbl" => {
                 self.save_paragraph();
@@ -83,6 +157,13 @@ impl XmlParseHandler for ParagraphHandler {
         }
     }
     fn on_end(&mut self, e: &BytesEnd<'_>) {
+        if let Some((choice, fallback)) = self
+            .alternates
+            .on_end(e.local_name().as_ref(), self.paragraphs.len())
+            && self.paragraphs[choice] == self.paragraphs[fallback..]
+        {
+            self.paragraphs.truncate(fallback);
+        }
         match e.local_name().as_ref() {
             "tbl" => {
                 self.in_table = self.in_table.saturating_sub(1);
@@ -129,6 +210,7 @@ pub fn extract_paragraphs(
 // </w:tbl>       → in_table をデクリメント、0 になったとき table_idx++
 //                  frames が残っていればポップして外側の行/列カウンターを復元する
 //                  （ネストした表を抜けた後も外側セルのテキスト収集を継続するため）
+// </mc:Fallback> → 中の表が直前の <mc:Choice> と同じなら results から捨て、table_idx を戻す
 struct TableCellFrame {
     row_idx: usize,
     col_idx: usize,
@@ -148,6 +230,8 @@ struct TableCellHandler {
     run: WmlRunState,
     cell_buf: TextBuffer,
     frames: Vec<TableCellFrame>,
+    /// 位置は (`results` の長さ, `table_idx`)
+    alternates: AlternateRanges<(usize, usize)>,
 }
 
 impl TableCellHandler {
@@ -163,12 +247,27 @@ impl TableCellHandler {
             run: WmlRunState::new(filter),
             cell_buf: TextBuffer::default(),
             frames: Vec::new(),
+            alternates: AlternateRanges::new(),
         }
+    }
+
+    /// `choice` の範囲と、`fallback` から後ろのセルが同じか。表の番号は、それぞれの先頭から数えて比べる
+    fn is_same_cells(&self, choice: &Range<(usize, usize)>, fallback: (usize, usize)) -> bool {
+        let choice_cells = &self.results[choice.start.0..choice.end.0];
+        let fallback_cells = &self.results[fallback.0..];
+        choice_cells.len() == fallback_cells.len()
+            && choice_cells.iter().zip(fallback_cells).all(|(c, f)| {
+                (c.0 - choice.start.1, c.1, c.2, &c.3) == (f.0 - fallback.1, f.1, f.2, &f.3)
+            })
     }
 }
 
 impl XmlParseHandler for TableCellHandler {
     fn on_start(&mut self, e: &BytesStart<'_>) {
+        self.alternates.on_start(
+            e.local_name().as_ref(),
+            (self.results.len(), self.table_idx),
+        );
         match e.local_name().as_ref() {
             // --- テーブル境界 ---
             "tbl" => {
@@ -214,6 +313,14 @@ impl XmlParseHandler for TableCellHandler {
         }
     }
     fn on_end(&mut self, e: &BytesEnd<'_>) {
+        if let Some((choice, fallback)) = self.alternates.on_end(
+            e.local_name().as_ref(),
+            (self.results.len(), self.table_idx),
+        ) && self.is_same_cells(&choice, fallback)
+        {
+            self.results.truncate(fallback.0);
+            self.table_idx = fallback.1;
+        }
         match e.local_name().as_ref() {
             // --- セル確定: results に追記して列カウンターを進める ---
             "tc" if self.in_row => {
@@ -1008,6 +1115,73 @@ mod tests {
         assert_eq!(
             extract_table_cells(xml, RunFilter::default()).unwrap(),
             vec![(0, 0, 0, "X".to_string())]
+        );
+    }
+
+    // `mc:Choice` と同じ `mc:Fallback` を捨てる処理（`AlternateRanges`）。
+    // 実際の構造での確認は `tests/integration/nesting_and_empty_elements.rs`
+
+    /// `C[..]` を `mc:Choice`、`F[..]` を `mc:Fallback`、`A[..]` を `mc:AlternateContent` にし、ほかの文字は `item` で要素にする
+    fn alternate_xml(layout: &str, item: impl Fn(char) -> String) -> String {
+        let mut open = Vec::new();
+        let mut xml = String::from("<body>");
+        for c in layout.chars() {
+            match c {
+                'A' | 'C' | 'F' => open.push(match c {
+                    'A' => "AlternateContent",
+                    'C' => "Choice",
+                    _ => "Fallback",
+                }),
+                '[' => xml += &format!("<{}>", open.last().unwrap()),
+                ']' => xml += &format!("</{}>", open.pop().unwrap()),
+                _ => xml += &item(c),
+            }
+        }
+        xml + "</body>"
+    }
+
+    #[test]
+    fn fallback_is_dropped_only_when_same_as_choice() {
+        for (layout, expected) in [
+            // (要素の並び, 残る段落と表)
+            ("xA[C[yz]F[yz]]w", "xyzw"),
+            ("xA[C[y]F[z]]w", "xyzw"),
+            ("xA[C[y]F[yz]]w", "xyyzw"),
+            ("xA[C[]F[y]]w", "xyw"),
+            ("xA[F[y]]w", "xyw"),
+            // 前の `mc:AlternateContent` の `mc:Choice` とは比べない
+            ("A[C[y]F[y]]A[F[y]]", "yy"),
+            // 内側を閉じた後は、外側の `mc:Choice` と比べる
+            ("A[C[A[C[y]F[y]]]F[A[C[y]F[y]]]]w", "yw"),
+            // `mc:Fallback` の中の `mc:Choice` は、残す分と範囲が重なる
+            ("A[F[xC[y]]]w", "xyw"),
+            // 1 つの `mc:Choice` と比べるのは 1 回だけ（入れ子の数だけ比べると、処理時間が延びる）
+            ("A[C[y]F[y]F[y]]w", "yyw"),
+            ("A[C[y]F[F[y]]]w", "yw"),
+        ] {
+            let p = |c| format!("<p><r><t>{c}</t></r></p>");
+            let paragraphs =
+                extract_paragraphs(&alternate_xml(layout, p), RunFilter::default()).unwrap();
+            assert_eq!(paragraphs.concat(), expected, "段落: {layout}");
+
+            let tbl = |c| format!("<tbl><tr><tc>{}</tc></tr></tbl>", p(c));
+            let cells =
+                extract_table_cells(&alternate_xml(layout, tbl), RunFilter::default()).unwrap();
+            let expected: Vec<_> = expected
+                .chars()
+                .enumerate()
+                .map(|(i, c)| (i, 0, 0, c.to_string()))
+                .collect();
+            assert_eq!(cells, expected, "表: {layout}");
+        }
+    }
+
+    #[test]
+    fn fallback_table_with_different_position_is_kept() {
+        let xml = "<body><AlternateContent><Choice><tbl><tr><tc><p><r><t>X</t></r></p></tc></tr></tbl></Choice><Fallback><tbl><tr><tc/><tc><p><r><t>X</t></r></p></tc></tr></tbl></Fallback></AlternateContent></body>";
+        assert_eq!(
+            extract_table_cells(xml, RunFilter::default()).unwrap(),
+            [(0, 0, 0, "X".to_string()), (1, 0, 1, "X".to_string())]
         );
     }
 

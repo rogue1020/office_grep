@@ -469,6 +469,7 @@ search_docx(path)
     失われない（frames がない場合、ネスト表の開始/終了で外側セルの蓄積が破棄・未 push になる）。
   ※ テキストボックスは段落の中に段落が入れ子になる。ParagraphHandler は外側の段落の状態を退避し、
     前後の文字をつないだ 1 段落として、中の段落より後に返す（DP-XML-13）。
+    <mc:Choice> と <mc:Fallback> に同じ段落・表がある場合は、1 回だけ返す（DP-XML-18）。
   ※ w:moveFrom/w:moveTo（変更履歴の移動）は通常の <w:t>（<w:delText> ではない）を使うため、
     特別扱いなしに ParagraphHandler で拾われる。移動元・移動先の両方に同じテキストが
     出現するため、検索結果には同じ移動文が2箇所（移動元段落・移動先段落）でヒットする
@@ -1630,6 +1631,15 @@ sharedStrings が `</si>` で run を連結するのと粒度を揃えないと�
 **打ち切り**: 途中で切れた XML では、すべてのハンドラーの部分結果に同じ原因を付けて返す。同じパートの理由は 1 件にまとまる（DP-PARSER-16）ので、警告は増えない。
 **トレードオフ**: すべての種類の結果を同時に持つので、ピークメモリは増える。本文が約 49MB の細工した docx で測った範囲では、倍率は最大 1.68 倍（71MB から 120MB）、増加量は最大 67MB（124MB から 191MB）だった。パートの展開サイズの上限（`docs/SECURITY.md` S-2）は変わらないので、増加を許容した（2026-12-28 ユーザー決定）。
 **対象外**: グラフ（`extract_chart_texts()`）、xlsx の `styles.xml`・`workbook.xml`、xlsx の図形は、今も複数回解析する。
+
+#### DP-XML-18: **docx の段落と表のセルは、`mc:Fallback` の内容が `mc:Choice` と同じときだけ捨てる**（`word/docx.rs::AlternateRanges`）
+
+**結論**: `ParagraphHandler` と `TableCellHandler` は、`mc:Choice` と `mc:Fallback` のそれぞれで集めた段落（表のセル）を `</mc:Fallback>` で比べ、すべて同じなら `mc:Fallback` の分を捨てる。1 つでも違えば両方を残す。比べる相手は、同じ `mc:AlternateContent` の中の直前の `mc:Choice` だけ。表のセルは、表の番号を `mc:Choice`・`mc:Fallback` の先頭から数え直して比べ、捨てたときは表の番号も戻す。
+**壊れ方**: Word はテキストボックスを、DrawingML（`mc:Choice`）と VML（`mc:Fallback`）の両方で書く。両方を集めると、同じ段落が 2 回ヒットし、後ろの「段落 N」「表 N」の番号もずれる。
+**`mc:Choice` があるだけでは捨てない理由**: `mc:Fallback` にしか文字がないことがある。たとえば `mc:Choice` が、文字を属性のコードで表す `w16se:symEx`（絵文字）で、`mc:Fallback` が `w:t` の場合（Word が実際にこう書くかは、実ファイルでも仕様書でも確認していない）。中身を見ずに捨てると、こうした文字が通知なしに検索から漏れる。図形の名前と代替テキスト（DP-XML-11）は、比べずに `mc:Fallback` を読まない。
+**細工への耐性**: 捨てるのは、残す範囲と同じ内容だけなので、`mc:Choice` と同じ名前の別の要素を置いても文字は漏れない。そのため `xml_ns.rs` の要素名の一覧（DP-XML-14）に `AlternateContent`・`Choice` を足していない。`mc:Fallback` の中に `mc:Choice` があると 2 つの範囲が重なるので、そのときは捨てない。1 つの `mc:Choice` と比べるのは 1 回だけにする。`mc:Fallback` を深く入れ子にした細工で、同じ範囲を入れ子の数だけ比べると、処理時間が大きく延びるため（9,000 段・40MB の XML で、1 回に限る前は約 60 秒かかった）。
+**残る限界**: (1) テキストボックスの文字は、本文の段落としても、種別「テキストボックス」としても返る（2027-01-02 ユーザー決定で変えない）。(2) 段落の途中の文字（`mc:Choice` と `mc:Fallback` の直下の `w:t`）と、表のセルの中にあるテキストボックスの文字は、比べずに両方をつなぐ。フィールドコードと、変更履歴で削除された文字も、両方を返す。(3) 表の中の行やセルを `mc:AlternateContent` で包んだ場合は、行と列の番号が違うので、内容が同じでも両方を返す。
+**回帰テスト**: `tests/integration/nesting_and_empty_elements.rs` の `docx_*fallback*`・`docx_*alternate_content*`・`docx_table_in_textbox_in_cell_keeps_outer_cell_position`、`word/docx.rs` の `fallback_*`。
 
 ### 結果テーブルの並べ替え・絞り込み
 

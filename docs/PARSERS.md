@@ -38,6 +38,7 @@
 - docx・pptx・xlsx のパートは、名前が通常と違っていても `_rels` の種類から探して検索する。pptx のスライド番号は、スライドの並び順（`p:sldIdLst`）の番号（探し方と限界: `ARCHITECTURE.md` DP-PARSER-18）。
 - docx に本文のパート（`word/document.xml`）が無いときは、ヘッダー・コメントなど他のパートを検索し、警告にする（`ARCHITECTURE.md` DP-PARSER-16）。
 - xlsx / docx / pptx の図形名・図形の代替テキストは、`mc:Fallback` の中を読まない（`mc:Choice` と同じ図形の二重ヒットを避ける）。「非表示…を除く」が ON のときは、`hidden` が付いた図形も除く。非表示にしたグループの中の図形と docx の変更履歴で削除された図形は対象外（仕組みと限界: `ARCHITECTURE.md` DP-XML-11）。
+- docx の本文などの段落と表のセルは、`mc:Fallback` の内容が `mc:Choice` とすべて同じときだけ捨て、違うときは両方を検索する（仕組みと限界: `ARCHITECTURE.md` DP-XML-18）。
 - 本文・属性の数値文字参照（`&#12354;`）は文字に戻して検索する。未定義の実体参照と、制御文字を指す参照は書かれたままの形で残す。CDATA の中身も検索する（`ARCHITECTURE.md` DP-XML-10）。
 - docx・pptx・xlsx で、あるはずのない位置の要素（セルの中のセル、段落の中の段落など）は中身も検索せず、扱わない種類の要素の直下に書かれた文字も検索しない（仕組みと限界: `ARCHITECTURE.md` DP-XML-14）。
 - xlsx で名前が空のシートは、場所の欄に `シート1` のように workbook.xml での順番を表示する。この代わりの名前は、シート名の検索の対象にしない（`ARCHITECTURE.md` DP-XLSX-9）。
